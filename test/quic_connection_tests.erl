@@ -784,6 +784,19 @@ ticket_from_an_unverified_connection_is_not_used_test() ->
     quic_connection:close(Pid, normal),
     timer:sleep(100).
 
+%% No early keys are derived under a cipher the connection excludes.
+ticket_cipher_no_longer_allowed_gives_no_early_keys_test() ->
+    Ticket = make_test_session_ticket(<<"127.0.0.1">>),
+    Opts = #{
+        session_ticket => Ticket,
+        server_name => <<"127.0.0.1">>,
+        ciphers => [aes_256_gcm, chacha20_poly1305]
+    },
+    {ok, Pid} = quic_connection:start_link("127.0.0.1", quic_test_silent_peer:port(), Opts, self()),
+    ?assertEqual(false, quic_connection:has_early_keys(Pid)),
+    quic_connection:close(Pid, normal),
+    timer:sleep(100).
+
 %% Before the handshake completes the connection can't know whether the
 %% server accepted early data; the accessor returns `unknown`.
 early_data_accepted_unknown_pre_handshake_test() ->

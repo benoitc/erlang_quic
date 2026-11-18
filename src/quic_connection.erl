@@ -1312,13 +1312,17 @@ init_client_state(Host, Opts, Owner, SCID, DCID, RemoteAddr, Sock, LocalAddr) ->
     %% A ticket is offered only to the server, ALPN and hash it was
     %% issued for (RFC 9846 Section 4.7.1), and only under the
     %% verification it was issued under.
-    SessionTicket = offered_ticket(
-        ticket_for_trust(
-            upgrade_ticket(maps:get(session_ticket, Opts, undefined)), ticket_trust(Opts)
+    Ciphers = maps:get(ciphers, Opts, default_cipher_preference()),
+    SessionTicket = ticket_for_ciphers(
+        offered_ticket(
+            ticket_for_trust(
+                upgrade_ticket(maps:get(session_ticket, Opts, undefined)), ticket_trust(Opts)
+            ),
+            ServerName,
+            AlpnList,
+            Ciphers
         ),
-        ServerName,
-        AlpnList,
-        maps:get(ciphers, Opts, default_cipher_preference())
+        Ciphers
     ),
 
     %% Extract external PSK (RFC 9846 §4.3.11). Mutually exclusive
@@ -3104,6 +3108,18 @@ resumable(
         lists:any(fun(C) -> quic_crypto:cipher_to_hash(C) =:= Hash end, Ciphers);
 resumable(_Ticket, _ServerName, _AlpnList, _Ciphers) ->
     false.
+
+%% 0-RTT data is protected with the cipher of the connection that got
+%% the ticket. When that cipher is no longer one this connection
+%% allows, the ticket still resumes, under a suite of the same hash,
+%% but carries no early data.
+ticket_for_ciphers(#session_ticket{cipher = Cipher} = Ticket, Ciphers) ->
+    case lists:member(Cipher, Ciphers) of
+        true -> Ticket;
+        false -> Ticket#session_ticket{max_early_data = 0}
+    end;
+ticket_for_ciphers(undefined, _Ciphers) ->
+    undefined.
 
 %% A resumed handshake carries no certificate, so a ticket stands in
 %% for the authentication of the connection that got it. When the

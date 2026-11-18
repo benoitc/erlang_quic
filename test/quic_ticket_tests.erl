@@ -61,8 +61,24 @@ ticket_without_a_verification_record_test() ->
     ?assertEqual(undefined, usable(Upgraded, #{})),
     ?assertEqual(Upgraded, usable(Upgraded, #{verify => false})).
 
+%% 0-RTT data would go out under the ticket's cipher, so a ticket whose
+%% cipher the connection no longer allows resumes without early data.
+ticket_with_a_cipher_no_longer_allowed_test() ->
+    Ticket = (create_test_ticket(<<"example.com">>))#session_ticket{verified_by = unverified},
+    ?assertEqual(aes_128_gcm, Ticket#session_ticket.cipher),
+    Opts = #{verify => false},
+    ?assertEqual(Ticket, usable(Ticket, Opts)),
+    ?assertEqual(Ticket, usable(Ticket, Opts#{ciphers => [aes_256_gcm, aes_128_gcm]})),
+    ?assertEqual(
+        Ticket#session_ticket{max_early_data = 0},
+        usable(Ticket, Opts#{ciphers => [aes_256_gcm, chacha20_poly1305]})
+    ).
+
 usable(Ticket, Opts) ->
-    quic_connection:ticket_for_trust(Ticket, quic_connection:ticket_trust(Opts)).
+    quic_connection:ticket_for_ciphers(
+        quic_connection:ticket_for_trust(Ticket, quic_connection:ticket_trust(Opts)),
+        maps:get(ciphers, Opts, quic_connection:default_cipher_preference())
+    ).
 
 %% RFC 9846 Section 4.7.1: a client uses a ticket for 7 days at most,
 %% whatever lifetime the server gave it.

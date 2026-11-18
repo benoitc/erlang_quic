@@ -205,6 +205,9 @@ All notable changes to this project will be documented in this file.
   host name checked the certificate against the address the name
   resolved to instead of the name. An unset `server_name` now leaves
   the host name in place, whether the key is absent or `undefined`.
+- A client sent 0-RTT data under the cipher of the session ticket also
+  when the `ciphers` option no longer allowed that cipher. Such a
+  ticket now resumes without early data.
 
 ## [3.4.0] - 2026-12-13
 
