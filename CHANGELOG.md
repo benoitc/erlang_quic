@@ -176,6 +176,10 @@ All notable changes to this project will be documented in this file.
 - A key log created through `SSLKEYLOGFILE` got the permissions the
   process umask allowed. A file the library creates is now readable by
   its owner only; an existing file keeps its mode.
+- A listener with `require_client_cert` and external PSKs let a client
+  holding a PSK in without a certificate. A PSK handshake carries no
+  client certificate, so such a listener no longer takes external
+  PSKs: the client is asked for its certificate in a full handshake.
 
 ## [3.4.0] - 2026-12-13
 

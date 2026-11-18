@@ -30,6 +30,7 @@
     psk_ke_handshake/1,
     psk_callback_lookup/1,
     cert_and_psk_coexist/1,
+    psk_does_not_stand_in_for_a_required_client_cert/1,
     unknown_identity_psk_only/1,
     unknown_identity_with_cert_falls_through/1,
     bad_binder_is_fatal/1,
@@ -53,6 +54,7 @@ all() ->
         psk_ke_handshake,
         psk_callback_lookup,
         cert_and_psk_coexist,
+        psk_does_not_stand_in_for_a_required_client_cert,
         unknown_identity_psk_only,
         unknown_identity_with_cert_falls_through,
         bad_binder_is_fatal,
@@ -175,6 +177,25 @@ unknown_identity_with_cert_falls_through(_Config) ->
         Conn = connect_plain(Server),
         ok = echo_roundtrip(Conn, <<"fallback">>),
         quic:close(Conn, normal)
+    after
+        stop_server(Server)
+    end.
+
+%% `require_client_cert' makes a client certificate mandatory. A PSK
+%% handshake carries none (RFC 9846 Section 4.4.2), so a client holding
+%% a valid PSK and no certificate is not let in on the PSK.
+psk_does_not_stand_in_for_a_required_client_cert(_Config) ->
+    {Cert, _Key} = quic_test_echo_server:cert_and_key(),
+    {ok, Server} = start_psk_server(#{
+        psks => #{?IDENTITY => ?SECRET},
+        with_cert => true,
+        require_client_cert => true,
+        cacerts => [Cert]
+    }),
+    try
+        ?assertMatch(
+            {error, _}, try_connect(Server, #{external_psk => {?IDENTITY, ?SECRET}})
+        )
     after
         stop_server(Server)
     end.

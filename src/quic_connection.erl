@@ -8356,7 +8356,7 @@ process_tls_message(
             ),
             %% Server's order, steered to SHA-256 by a known external PSK.
             #conn_cfg{cipher_preference = CipherPref, psk_config = PskConfig} = State#state.cfg,
-            KnownPsk = quic_tls_negotiation:known_external_psk(ClientHelloInfo, PskConfig),
+            KnownPsk = offered_external_psk(ClientHelloInfo, PskConfig, State),
             Cipher = quic_tls_negotiation:select_cipher(
                 CipherSuites, CipherPref, external_psk_hash(KnownPsk)
             ),
@@ -9135,6 +9135,16 @@ parse_alert({duplicate_extension, _}) -> {?TLS_ALERT_ILLEGAL_PARAMETER, illegal_
 parse_alert(psk_not_last) -> {?TLS_ALERT_ILLEGAL_PARAMETER, illegal_parameter};
 parse_alert(missing_extension) -> {?TLS_ALERT_MISSING_EXTENSION, missing_extension};
 parse_alert(_) -> {?TLS_ALERT_DECODE_ERROR, decode_error}.
+
+%% A PSK handshake has no client certificate (RFC 9846 Section 4.4.2),
+%% so a listener that requires one takes no external PSK: it answers
+%% with a full handshake that asks for the certificate.
+offered_external_psk(_ClientHelloInfo, _PskConfig, #state{
+    cfg = #conn_cfg{require_client_cert = true}
+}) ->
+    none;
+offered_external_psk(ClientHelloInfo, PskConfig, _State) ->
+    quic_tls_negotiation:known_external_psk(ClientHelloInfo, PskConfig).
 
 %% External PSKs are SHA-256 (RFC 9846 §4.3.11).
 external_psk_hash({ok, _KnownPsk}) -> sha256;
