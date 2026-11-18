@@ -197,6 +197,10 @@ All notable changes to this project will be documented in this file.
   otherwise, and for tickets stored by earlier versions when
   verification is on, the handshake is a full one. The
   `#session_ticket{}` record has a new last field, `verified_by`.
+- `quic:get_server_info/1` returned the listener's options with its
+  private key and PSKs, and the registry table it reads is open to
+  every process on the node. Both now hold the options with those
+  values redacted.
 
 ## [3.4.0] - 2026-12-13
 
