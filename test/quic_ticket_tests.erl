@@ -30,6 +30,40 @@ ticket_store_roundtrip_test() ->
     {ok, Retrieved} = quic_ticket:lookup_ticket(<<"example.com">>, Store1),
     ?assertEqual(<<"example.com">>, Retrieved#session_ticket.server_name).
 
+%% A ticket stands in for the authentication of the connection that
+%% got it, so one from an unverified connection, or from one checked
+%% against other trust anchors, is not offered where the server is to
+%% be verified.
+ticket_from_an_unverified_connection_test() ->
+    Ticket = (create_test_ticket(<<"example.com">>))#session_ticket{verified_by = unverified},
+    ?assertEqual(undefined, usable(Ticket, #{})),
+    ?assertEqual(undefined, usable(Ticket, #{cacerts => [<<"ca">>]})),
+    ?assertEqual(Ticket, usable(Ticket, #{verify => false})).
+
+ticket_from_a_verified_connection_test() ->
+    System = (create_test_ticket(<<"example.com">>))#session_ticket{verified_by = system},
+    ?assertEqual(System, usable(System, #{})),
+    ?assertEqual(undefined, usable(System, #{cacerts => [<<"ca">>]})),
+    Private = System#session_ticket{
+        verified_by = quic_connection:ticket_trust(#{cacerts => [<<"ca">>]})
+    },
+    ?assertEqual(Private, usable(Private, #{cacerts => [<<"ca">>]})),
+    ?assertEqual(undefined, usable(Private, #{cacerts => [<<"other">>]})),
+    ?assertEqual(undefined, usable(Private, #{})).
+
+%% A ticket stored before it recorded how the server was verified.
+ticket_without_a_verification_record_test() ->
+    Old = erlang:delete_element(
+        record_info(size, session_ticket), create_test_ticket(<<"example.com">>)
+    ),
+    Upgraded = quic_connection:upgrade_ticket(Old),
+    ?assertEqual(undefined, Upgraded#session_ticket.verified_by),
+    ?assertEqual(undefined, usable(Upgraded, #{})),
+    ?assertEqual(Upgraded, usable(Upgraded, #{verify => false})).
+
+usable(Ticket, Opts) ->
+    quic_connection:ticket_for_trust(Ticket, quic_connection:ticket_trust(Opts)).
+
 %% RFC 9846 Section 4.7.1: a client uses a ticket for 7 days at most,
 %% whatever lifetime the server gave it.
 ticket_used_for_seven_days_at_most_test_() ->

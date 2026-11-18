@@ -613,7 +613,13 @@
 
     %% The server's transport parameters that 0-RTT data must respect
     %% (RFC 9000 Section 7.4.1); without them no 0-RTT is attempted
-    transport_params :: map() | undefined
+    transport_params :: map() | undefined,
+
+    %% How the client authenticated the server it got the ticket from:
+    %% `unverified', or the trust anchors its certificate was checked
+    %% against (`system', or a digest of the `cacerts'). `undefined' in
+    %% a ticket stored before this field.
+    verified_by :: unverified | system | binary() | undefined
 }).
 
 %% Connection ID Entry for CID Pool (RFC 9000 Section 5.1)

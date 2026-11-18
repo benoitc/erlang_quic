@@ -1310,9 +1310,12 @@ init_client_state(Host, Opts, Owner, SCID, DCID, RemoteAddr, Sock, LocalAddr) ->
     LossState = quic_loss:new(),
 
     %% A ticket is offered only to the server, ALPN and hash it was
-    %% issued for (RFC 9846 Section 4.7.1).
+    %% issued for (RFC 9846 Section 4.7.1), and only under the
+    %% verification it was issued under.
     SessionTicket = offered_ticket(
-        upgrade_ticket(maps:get(session_ticket, Opts, undefined)),
+        ticket_for_trust(
+            upgrade_ticket(maps:get(session_ticket, Opts, undefined)), ticket_trust(Opts)
+        ),
         ServerName,
         AlpnList,
         maps:get(ciphers, Opts, default_cipher_preference())
@@ -3102,10 +3105,36 @@ resumable(
 resumable(_Ticket, _ServerName, _AlpnList, _Ciphers) ->
     false.
 
-%% A ticket stored before tickets kept transport parameters.
+%% A resumed handshake carries no certificate, so a ticket stands in
+%% for the authentication of the connection that got it. When the
+%% server is to be verified, it is offered only under the same trust
+%% anchors.
+ticket_for_trust(#session_ticket{} = Ticket, unverified) ->
+    Ticket;
+ticket_for_trust(#session_ticket{verified_by = Trust} = Ticket, Trust) ->
+    Ticket;
+ticket_for_trust(_Ticket, _Trust) ->
+    undefined.
+
+%% What a connection with these options checks the server against, as
+%% recorded in the tickets it receives.
+ticket_trust(Opts) ->
+    case normalize_verify(maps:get(verify, Opts, true)) of
+        false -> unverified;
+        true -> trust_digest(maps:get(cacerts, Opts, undefined))
+    end.
+
+trust_digest(undefined) -> system;
+trust_digest(CaCerts) -> crypto:hash(sha256, term_to_binary(lists:usort(CaCerts))).
+
+connection_trust(#state{cfg = #conn_cfg{verify = false}}) -> unverified;
+connection_trust(#state{cfg = #conn_cfg{cacerts = CaCerts}}) -> trust_digest(CaCerts).
+
+%% A ticket stored before the record got its last fields.
 upgrade_ticket(Ticket) when is_tuple(Ticket), element(1, Ticket) =:= session_ticket ->
-    case tuple_size(Ticket) =:= record_info(size, session_ticket) - 1 of
-        true -> erlang:append_element(Ticket, undefined);
+    Missing = record_info(size, session_ticket) - tuple_size(Ticket),
+    case Missing =:= 1 orelse Missing =:= 2 of
+        true -> list_to_tuple(tuple_to_list(Ticket) ++ lists:duplicate(Missing, undefined));
         false -> Ticket
     end;
 upgrade_ticket(Ticket) ->
@@ -8918,7 +8947,8 @@ process_tls_message(
                 received_at = erlang:system_time(second),
                 cipher = Cipher,
                 alpn = ALPN,
-                transport_params = remembered_transport_params(State#state.transport_params)
+                transport_params = remembered_transport_params(State#state.transport_params),
+                verified_by = connection_trust(State)
             },
 
             %% Store ticket

@@ -190,6 +190,13 @@ All notable changes to this project will be documented in this file.
 - A peer's CertificateVerify was accepted in any signature scheme the
   library supports, also one `signature_algs` left out. Both client
   and server now refuse a scheme they did not offer.
+- A client used a session ticket from a connection that had not
+  verified the server, or had checked it against other trust anchors,
+  on a connection set to verify. A ticket now records how the server
+  was authenticated and is offered only under the same verification;
+  otherwise, and for tickets stored by earlier versions when
+  verification is on, the handshake is a full one. The
+  `#session_ticket{}` record has a new last field, `verified_by`.
 
 ## [3.4.0] - 2026-12-13
 
