@@ -214,6 +214,9 @@ All notable changes to this project will be documented in this file.
 - A server took an empty external PSK, from `psks` or `psk_callback`,
   as a credential, which any client can match. An empty secret now
   counts as no PSK for that identity, as it already does on the client.
+- QUIC distribution logged the first bytes of messages between nodes:
+  of every incoming message at debug level, and of the data at hand in
+  three warnings. The log entries now carry sizes only.
 
 ## [3.4.0] - 2026-12-13
 

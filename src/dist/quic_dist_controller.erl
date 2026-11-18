@@ -1555,13 +1555,8 @@ pending_total(SendQueues) ->
 
 %% @private
 log_routing_fatal(Reason, Data) ->
-    Head = binary:part(Data, 0, min(32, byte_size(Data))),
     ?LOG_WARNING(
-        #{
-            what => dist_routing_fatal,
-            reason => Reason,
-            first_bytes => Head
-        },
+        #{what => dist_routing_fatal, reason => Reason, size => byte_size(Data)},
         ?QUIC_LOG_META
     ).
 
@@ -1690,14 +1685,7 @@ deliver_complete_messages(DHandle, Buffer, Remaining, Deliver, Sid) ->
         <<Length:32/big-unsigned, Rest/binary>> when byte_size(Rest) >= Length ->
             %% We have a complete message - extract payload only
             <<Payload:Length/binary, Tail/binary>> = Rest,
-            logger:debug(
-                #{
-                    what => complete_message,
-                    length => Length,
-                    payload_first_bytes => binary:part(Payload, 0, min(16, byte_size(Payload)))
-                },
-                ?QUIC_LOG_META
-            ),
+            logger:debug(#{what => complete_message, length => Length}, ?QUIC_LOG_META),
             try
                 %% Pass ONLY the payload (no length header) to the
                 %% delivery fn. Production default is
@@ -1739,7 +1727,6 @@ deliver_complete_messages(DHandle, Buffer, Remaining, Deliver, Sid) ->
                 #{
                     what => unexpected_buffer_state,
                     buffer_size => byte_size(Buffer),
-                    first_bytes => binary:part(Buffer, 0, min(20, byte_size(Buffer))),
                     looks_like_etf => (byte_size(Buffer) >= 1 andalso binary:first(Buffer) =:= 131)
                 },
                 ?QUIC_LOG_META
@@ -1817,12 +1804,7 @@ handle_control_data(
             %% In connected state, control stream should only have tick frames
             %% Any other data is unexpected - log and ignore to avoid corruption
             ?LOG_WARNING(
-                #{
-                    what => unexpected_control_data,
-                    size => byte_size(Data),
-                    first_bytes => binary:part(Data, 0, min(20, byte_size(Data)))
-                },
-                ?QUIC_LOG_META
+                #{what => unexpected_control_data, size => byte_size(Data)}, ?QUIC_LOG_META
             ),
             {keep_state, State};
         _ when byte_size(Buffer) + byte_size(Data) > ?QUIC_DIST_HANDSHAKE_BUFFER_MAX ->
