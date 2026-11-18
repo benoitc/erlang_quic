@@ -8632,8 +8632,13 @@ process_tls_message(
     #state{cfg = #conn_cfg{role = client}, hs = #hs{tls_state = ?TLS_AWAITING_CERT_VERIFY}} = State
 ) ->
     case quic_tls:parse_certificate_verify(Body) of
-        {ok, #{algorithm := Alg}} -> server_certificate_verify(Alg, Body, OriginalMsg, State);
-        {error, Reason} -> refuse_message(Reason, State)
+        {ok, #{algorithm := Alg}} ->
+            case cert_verify_scheme_offered(Alg, State) of
+                true -> server_certificate_verify(Alg, Body, OriginalMsg, State);
+                false -> unoffered_signature_scheme(Alg, State)
+            end;
+        {error, Reason} ->
+            refuse_message(Reason, State)
     end;
 %% Client receives server's Finished
 process_tls_message(
@@ -9041,8 +9046,11 @@ process_tls_message(
     case quic_tls:parse_certificate_verify(Body) of
         {error, Reason} ->
             refuse_message(Reason, State);
-        {ok, _} ->
-            case quic_tls:verify_certificate_verify(Body, PeerCert, TranscriptHash, client) of
+        {ok, #{algorithm := Alg}} ->
+            case
+                cert_verify_scheme_offered(Alg, State) andalso
+                    quic_tls:verify_certificate_verify(Body, PeerCert, TranscriptHash, client)
+            of
                 true ->
                     Transcript = <<
                         ((State#state.hs)#hs.tls_transcript)/binary, OriginalMsg/binary
@@ -9094,6 +9102,19 @@ server_certificate(Certs, Transcript, State) ->
         false ->
             State1
     end.
+
+%% RFC 9846 Section 4.5.2: the scheme of a CertificateVerify is one the
+%% receiver offered in signature_algorithms: the configured list, or
+%% the default when none is configured.
+cert_verify_scheme_offered(Alg, #state{cfg = #conn_cfg{tls_sig_algs = undefined}}) ->
+    lists:member(code_to_sig_alg(Alg), quic_tls_negotiation:default_sig_algs());
+cert_verify_scheme_offered(Alg, #state{cfg = #conn_cfg{tls_sig_algs = SigAlgs}}) ->
+    lists:member(code_to_sig_alg(Alg), SigAlgs).
+
+unoffered_signature_scheme(Alg, State) ->
+    ?LOG_ERROR(#{what => cert_verify_scheme_not_offered, scheme => Alg}, ?QUIC_LOG_META),
+    notify_owner({error, {tls_alert, illegal_parameter}}, State),
+    send_tls_alert(?TLS_ALERT_ILLEGAL_PARAMETER, State).
 
 %% Client: the server's CertificateVerify, decoded, signed with Alg.
 server_certificate_verify(Alg, Body, OriginalMsg, State) ->

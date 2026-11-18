@@ -137,7 +137,7 @@ default_groups() -> [x25519].
 %% @private Default advertised signature schemes, identical to the
 %% historical hardcoded ClientHello list.
 default_sig_algs() ->
-    [ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256, rsa_pkcs1_sha256, ed25519].
+    quic_tls_negotiation:default_sig_algs().
 
 %% @private Named-group atom to RFC 9846 §4.3.7 wire code.
 group_to_code(x25519) -> ?GROUP_X25519;

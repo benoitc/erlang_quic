@@ -187,6 +187,9 @@ All notable changes to this project will be documented in this file.
 - A refused `external_psk` or `psks` setting for QUIC distribution was
   repeated, secret included, in the error the node stops with. The
   error now names the setting and what is wrong with it.
+- A peer's CertificateVerify was accepted in any signature scheme the
+  library supports, also one `signature_algs` left out. Both client
+  and server now refuse a scheme they did not offer.
 
 ## [3.4.0] - 2026-12-13
 

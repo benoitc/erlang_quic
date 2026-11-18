@@ -22,8 +22,15 @@
     negotiate_alpn/2,
     extract_group_key/2,
     group_atom/1,
-    select_key_share_group/3
+    select_key_share_group/3,
+    default_sig_algs/0
 ]).
+
+%% @doc The signature schemes offered in signature_algorithms when the
+%% `signature_algs' option is not set.
+-spec default_sig_algs() -> [atom()].
+default_sig_algs() ->
+    [ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256, rsa_pkcs1_sha256, ed25519].
 
 %% @doc Server: select a cipher suite from the client's list.
 %%
