@@ -132,6 +132,26 @@ bad_app_env_test_() ->
             ]
     end}.
 
+%% A PSK setting that is refused is not repeated in the error: the
+%% reason reaches the node's startup diagnostics.
+bad_psk_error_leaves_the_secret_out_test_() ->
+    {setup, fun pki/0, fun cleanup_pki/1, fun(Pki) ->
+        Base = file_creds(Pki),
+        Secret = <<"psk-secret-marker">>,
+        [
+            {Title, fun() ->
+                {error, {bad_config, {Key, _}}} = Result = listen(early, Base ++ [{Key, Value}]),
+                Text = iolist_to_binary(io_lib:format("~p", [Result])),
+                ?assertEqual(nomatch, binary:match(Text, Secret))
+            end}
+         || {Title, Key, Value} <- [
+                {"external_psk unknown mode", external_psk, {<<"id">>, Secret, [bogus]}},
+                {"external_psk malformed", external_psk, {<<"id">>, Secret, bogus, extra}},
+                {"psks not a map", psks, [{<<"id">>, Secret}]}
+            ]
+        ]
+    end}.
+
 bad_boot_flag_test_() ->
     {setup, fun pki/0, fun cleanup_pki/1, fun(Pki) ->
         Base = file_creds(Pki),

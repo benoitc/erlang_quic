@@ -184,6 +184,9 @@ All notable changes to this project will be documented in this file.
   `cacerts => undefined`, and certificates were then checked against
   the operating system's trust store instead of the file. `undefined`
   now counts as no `cacerts`.
+- A refused `external_psk` or `psks` setting for QUIC distribution was
+  repeated, secret included, in the error the node stops with. The
+  error now names the setting and what is wrong with it.
 
 ## [3.4.0] - 2026-12-13
 

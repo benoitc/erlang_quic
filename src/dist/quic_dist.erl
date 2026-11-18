@@ -573,23 +573,24 @@ validate_psks(Map) when is_map(Map) ->
         true -> Map;
         false -> error({bad_config, {psks, malformed_entries}})
     end;
-validate_psks(Other) ->
-    error({bad_config, {psks, Other}}).
+validate_psks(_Other) ->
+    error({bad_config, {psks, malformed}}).
 
 %% @private
 validate_external_psk(undefined) ->
     undefined;
 validate_external_psk({Id, Secret}) when is_binary(Id), is_binary(Secret) ->
     {Id, Secret};
-validate_external_psk({Id, Secret, [_ | _] = Modes} = Ext) when
+validate_external_psk({Id, Secret, [_ | _] = Modes}) when
     is_binary(Id), is_binary(Secret)
 ->
     case lists:all(fun(M) -> lists:member(M, [psk_dhe_ke, psk_ke]) end, Modes) of
         true -> {Id, Secret, Modes};
-        false -> error({bad_config, {external_psk, Ext}})
+        false -> error({bad_config, {external_psk, invalid_psk_mode}})
     end;
-validate_external_psk(Other) ->
-    error({bad_config, {external_psk, Other}}).
+validate_external_psk(_Other) ->
+    %% The value is left out of the error: it holds the secret.
+    error({bad_config, {external_psk, malformed}}).
 
 %% @private
 %% Parse psk_callback config. Accepts literal anonymous funs,
