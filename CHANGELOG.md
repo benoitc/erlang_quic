@@ -208,6 +208,9 @@ All notable changes to this project will be documented in this file.
 - A client sent 0-RTT data under the cipher of the session ticket also
   when the `ciphers` option no longer allowed that cipher. Such a
   ticket now resumes without early data.
+- A status or crash report of an HTTP/3 connection included the header
+  fields, request paths and body data the connection held, which can
+  carry credentials. The report now shows their sizes only.
 
 ## [3.4.0] - 2026-12-13
 
