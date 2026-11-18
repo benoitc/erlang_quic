@@ -274,3 +274,18 @@ ipv6_available() ->
         {error, _} ->
             false
     end.
+
+%% The name being connected to is the one checked against the
+%% certificate unless `server_name' overrides it. An options map built
+%% from defaults can carry `server_name => undefined', which is no
+%% override: the check would otherwise fall to the resolved address.
+unset_server_name_keeps_the_host_name_test() ->
+    ?assertEqual(#{server_name => <<"example.com">>}, quic_happy:with_sni(#{}, "example.com")),
+    ?assertEqual(
+        #{server_name => <<"example.com">>},
+        quic_happy:with_sni(#{server_name => undefined}, "example.com")
+    ),
+    ?assertEqual(
+        #{server_name => <<"other.example">>},
+        quic_happy:with_sni(#{server_name => <<"other.example">>}, "example.com")
+    ).

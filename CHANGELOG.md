@@ -201,6 +201,10 @@ All notable changes to this project will be documented in this file.
   private key and PSKs, and the registry table it reads is open to
   every process on the node. Both now hold the options with those
   values redacted.
+- With `server_name => undefined` in the options, a connection to a
+  host name checked the certificate against the address the name
+  resolved to instead of the name. An unset `server_name` now leaves
+  the host name in place, whether the key is absent or `undefined`.
 
 ## [3.4.0] - 2026-12-13
 

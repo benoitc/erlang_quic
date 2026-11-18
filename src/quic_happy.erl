@@ -19,7 +19,7 @@
 %% Supervisor + proc_lib entry points.
 -export([start_coordinator/1, coordinator_entry/1]).
 %% Pure helpers (exported for unit tests).
--export([interleave/2, parse_host/1]).
+-export([interleave/2, parse_host/1, with_sni/2]).
 
 -define(DEFAULT_ATTEMPT_DELAY, 250).
 -define(DEFAULT_CONNECT_TIMEOUT, 5000).
@@ -332,8 +332,10 @@ interleave(L6, []) ->
 interleave([H6 | T6], [H4 | T4]) ->
     [H6, H4 | interleave(T6, T4)].
 
+%% An unset `server_name' is no override, whether the key is absent or
+%% `undefined': the name being resolved is the one to check.
 with_sni(Opts, Name) ->
-    case maps:is_key(server_name, Opts) of
-        true -> Opts;
-        false -> Opts#{server_name => list_to_binary(Name)}
+    case maps:get(server_name, Opts, undefined) of
+        undefined -> Opts#{server_name => list_to_binary(Name)};
+        _ -> Opts
     end.
