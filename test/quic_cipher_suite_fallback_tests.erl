@@ -206,4 +206,14 @@ known_external_psk_needs_a_known_identity_test() ->
         quic_tls_negotiation:known_external_psk(CHMap, Known)
     ),
     ?assertEqual(none, quic_tls_negotiation:known_external_psk(CHMap, #{psks => #{}})),
-    ?assertEqual(none, quic_tls_negotiation:known_external_psk(CHMap, undefined)).
+    ?assertEqual(none, quic_tls_negotiation:known_external_psk(CHMap, undefined)),
+    %% An empty secret is no credential, from the table or the callback.
+    ?assertEqual(
+        none, quic_tls_negotiation:known_external_psk(CHMap, #{psks => #{<<"id">> => <<>>}})
+    ),
+    ?assertEqual(
+        none,
+        quic_tls_negotiation:known_external_psk(CHMap, #{
+            psk_callback => fun(_) -> {ok, <<>>} end
+        })
+    ).

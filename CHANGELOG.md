@@ -211,6 +211,9 @@ All notable changes to this project will be documented in this file.
 - A status or crash report of an HTTP/3 connection included the header
   fields, request paths and body data the connection held, which can
   carry credentials. The report now shows their sizes only.
+- A server took an empty external PSK, from `psks` or `psk_callback`,
+  as a credential, which any client can match. An empty secret now
+  counts as no PSK for that identity, as it already does on the client.
 
 ## [3.4.0] - 2026-12-13
 
