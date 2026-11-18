@@ -74,6 +74,19 @@ cacerts_wins_over_cacertfile_test() ->
     }),
     ?assertEqual({ok, #{cacerts => [Der], cacertfile => "/nonexistent/ca.pem"}}, Resolved).
 
+%% An options map built from defaults can carry `cacerts => undefined'.
+%% That names no anchors, so the file is read; skipping it left the
+%% connection checking against the OS trust store.
+an_undefined_cacerts_does_not_hide_the_file_test() ->
+    Der = cert_der(),
+    File = write_pem([Der]),
+    try
+        {ok, Opts} = quic_cert:resolve_cacerts(#{cacerts => undefined, cacertfile => File}),
+        ?assertEqual([Der], maps:get(cacerts, Opts))
+    after
+        file:delete(File)
+    end.
+
 a_cacertfile_becomes_cacerts_test() ->
     Der = cert_der(),
     File = write_pem([Der]),

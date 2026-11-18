@@ -108,19 +108,20 @@ check_client_auth(Opts) ->
 %%
 %% Called once where a connection or server starts, so the file is read
 %% once and a bad path fails the call that named it. An explicit
-%% `cacerts' is what the caller already resolved, so it wins.
+%% `cacerts' is what the caller already resolved, so it wins; one set to
+%% `undefined' is no `cacerts' at all.
 -spec resolve_cacerts(map()) -> {ok, map()} | {error, term()}.
 resolve_cacerts(Opts) ->
-    case {maps:is_key(cacerts, Opts), maps:get(cacertfile, Opts, undefined)} of
-        {true, _} ->
+    case {maps:get(cacerts, Opts, undefined), maps:get(cacertfile, Opts, undefined)} of
+        {undefined, undefined} ->
             {ok, Opts};
-        {false, undefined} ->
-            {ok, Opts};
-        {false, File} ->
+        {undefined, File} ->
             case cacerts_from_file(File) of
                 {ok, Ders} -> {ok, Opts#{cacerts => Ders}};
                 {error, _} = Error -> Error
-            end
+            end;
+        {_CaCerts, _} ->
+            {ok, Opts}
     end.
 
 %% @doc Read trust anchors from a PEM file as DER.

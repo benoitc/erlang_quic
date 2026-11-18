@@ -180,6 +180,10 @@ All notable changes to this project will be documented in this file.
   holding a PSK in without a certificate. A PSK handshake carries no
   client certificate, so such a listener no longer takes external
   PSKs: the client is asked for its certificate in a full handshake.
+- `cacertfile` was ignored when the options also held
+  `cacerts => undefined`, and certificates were then checked against
+  the operating system's trust store instead of the file. `undefined`
+  now counts as no `cacerts`.
 
 ## [3.4.0] - 2026-12-13
 
