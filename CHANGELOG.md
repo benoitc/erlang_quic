@@ -172,6 +172,11 @@ All notable changes to this project will be documented in this file.
   count as one expiration for the backoff. With nothing to send again,
   the probe is still a single PING.
 
+### Security
+- A key log created through `SSLKEYLOGFILE` got the permissions the
+  process umask allowed. A file the library creates is now readable by
+  its owner only; an existing file keeps its mode.
+
 ## [3.4.0] - 2026-12-13
 
 ### Added

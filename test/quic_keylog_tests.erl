@@ -12,7 +12,9 @@ keylog_test_() ->
     {foreach, fun setup/0, fun cleanup/1, [
         fun writes_a_wireshark_line/1,
         fun appends_rather_than_truncating/1,
-        fun skips_a_secret_it_cannot_match/1
+        fun skips_a_secret_it_cannot_match/1,
+        fun creates_the_file_owner_only/1,
+        fun keeps_the_mode_of_an_existing_file/1
     ]}.
 
 setup() ->
@@ -66,3 +68,24 @@ skips_a_secret_it_cannot_match({Path, _}) ->
         ok = quic_keylog:log(client_handshake, binary:copy(<<3>>, 32), <<>>),
         ?assertEqual({error, enoent}, file:read_file(Path))
     end.
+
+%% The file holds traffic secrets, so one created here is readable by
+%% its owner only, whatever the umask.
+creates_the_file_owner_only({Path, _}) ->
+    fun() ->
+        ok = quic_keylog:log(client_handshake, binary:copy(<<4>>, 32), binary:copy(<<5>>, 32)),
+        ?assertEqual(8#600, mode(Path))
+    end.
+
+keeps_the_mode_of_an_existing_file({Path, _}) ->
+    fun() ->
+        ok = file:write_file(Path, <<>>),
+        ok = file:change_mode(Path, 8#640),
+        ok = quic_keylog:log(client_handshake, binary:copy(<<4>>, 32), binary:copy(<<5>>, 32)),
+        ?assertEqual(8#640, mode(Path)),
+        ?assertMatch({ok, <<"CLIENT_HANDSHAKE", _/binary>>}, file:read_file(Path))
+    end.
+
+mode(Path) ->
+    {ok, Info} = file:read_file_info(Path),
+    element(8, Info) band 8#777.
