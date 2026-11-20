@@ -217,6 +217,12 @@ All notable changes to this project will be documented in this file.
 - QUIC distribution logged the first bytes of messages between nodes:
   of every incoming message at debug level, and of the data at hand in
   three warnings. The log entries now carry sizes only.
+- The bundled file servers, `quic_h3_server` and the interop server,
+  could be made to send a file outside the directory they serve: the
+  HTTP/3 one compared path names without resolving `..`, the interop
+  one did not check the path at all. All three handlers now resolve
+  the request path inside the directory, symbolic links included, and
+  answer 404 otherwise.
 
 ## [3.4.0] - 2026-12-13
 

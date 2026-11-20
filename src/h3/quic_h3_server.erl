@@ -21,6 +21,7 @@
 -module(quic_h3_server).
 
 -export([main/1]).
+-export([resolve_path/2]).
 
 %% Suppress dialyzer warnings for escript functions that call halt()
 -dialyzer({no_return, [main/1, run_server/1, usage/0]}).
@@ -215,8 +216,13 @@ file_handler(Conn, StreamId, Method, Path, _Headers, Docroot, Opts) ->
     end.
 
 serve_file(Conn, StreamId, Path, Docroot) ->
-    FilePath = resolve_path(Path, Docroot),
-    case file:read_file(FilePath) of
+    case resolve_path(Path, Docroot) of
+        {ok, FilePath} -> send_file(Conn, StreamId, FilePath, file:read_file(FilePath));
+        unsafe -> send_file(Conn, StreamId, Path, {error, enoent})
+    end.
+
+send_file(Conn, StreamId, FilePath, Read) ->
+    case Read of
         {ok, Content} ->
             ContentType = guess_content_type(FilePath),
             quic_h3:send_response(Conn, StreamId, 200, [
@@ -237,8 +243,15 @@ serve_file(Conn, StreamId, Path, Docroot) ->
     end.
 
 serve_file_head(Conn, StreamId, Path, Docroot) ->
-    FilePath = resolve_path(Path, Docroot),
-    case file:read_file_info(FilePath) of
+    case resolve_path(Path, Docroot) of
+        {ok, FilePath} ->
+            send_file_head(Conn, StreamId, FilePath, file:read_file_info(FilePath));
+        unsafe ->
+            send_file_head(Conn, StreamId, Path, {error, enoent})
+    end.
+
+send_file_head(Conn, StreamId, FilePath, Info) ->
+    case Info of
         {ok, FileInfo} ->
             Size = element(2, FileInfo),
             ContentType = guess_content_type(FilePath),
@@ -256,21 +269,15 @@ serve_file_head(Conn, StreamId, Path, Docroot) ->
     end.
 
 resolve_path(Path, Docroot) ->
-    %% Remove leading slash and normalize
-    CleanPath =
+    Relative =
         case Path of
             <<"/">> -> "index.html";
             <<"/", Rest/binary>> -> binary_to_list(Rest);
             _ -> binary_to_list(Path)
         end,
-    %% Security: prevent directory traversal
-    SafePath = filename:join([Docroot | string:split(CleanPath, "/", all)]),
-    %% Verify path is under docroot
-    AbsDocroot = filename:absname(Docroot),
-    AbsPath = filename:absname(SafePath),
-    case string:prefix(AbsPath, AbsDocroot) of
-        nomatch -> filename:join(Docroot, "index.html");
-        _ -> SafePath
+    case filelib:safe_relative_path(Relative, Docroot) of
+        unsafe -> unsafe;
+        Safe -> {ok, filename:join(Docroot, Safe)}
     end.
 
 guess_content_type(Path) ->
