@@ -4926,20 +4926,26 @@ gate(Space, InFlight, Size, Datagram, Payload, Frames, State) ->
 %% RFC 9000 Section 8.1: until it has validated the peer address a
 %% server may send at most three times what it has received. The limit
 %% is absolute, so unlike the congestion window it has no probe
-%% exemption.
-amp_allows(
-    {long, _Level, Packet, Pad},
-    #state{cfg = #conn_cfg{role = server}, hs = #hs{address_validated = false, dgram = Open}} =
-        State
-) ->
-    {_, Cost} = long_cost(Packet, Pad, Open),
-    ((State#state.hs)#hs.amp_tx + Cost) =< (3 * (State#state.hs)#hs.amp_rx);
-amp_allows(
-    Datagram, #state{cfg = #conn_cfg{role = server}, hs = #hs{address_validated = false}} = State
-) ->
-    ((State#state.hs)#hs.amp_tx + erlang:iolist_size(Datagram)) =< (3 * (State#state.hs)#hs.amp_rx);
+%% exemption. An address the client moved to during the handshake has
+%% its own limit until its path is validated (Section 9.3.1).
+amp_allows(Datagram, #state{cfg = #conn_cfg{role = server}} = State) ->
+    Cost = datagram_cost(Datagram, State),
+    hs_amp_allows(Cost, State) andalso Cost =< amp_room(State);
 amp_allows(_Datagram, _State) ->
     true.
+
+hs_amp_allows(Cost, #state{
+    cfg = #conn_cfg{role = server}, hs = #hs{address_validated = false, amp_tx = Tx, amp_rx = Rx}
+}) ->
+    Tx + Cost =< 3 * Rx;
+hs_amp_allows(_Cost, _State) ->
+    true.
+
+datagram_cost({long, _Level, Packet, Pad}, #state{hs = #hs{dgram = Open}}) ->
+    {_, Cost} = long_cost(Packet, Pad, Open),
+    Cost;
+datagram_cost(Datagram, _State) ->
+    erlang:iolist_size(Datagram).
 
 amp_charge(
     Size, #state{cfg = #conn_cfg{role = server}, hs = #hs{address_validated = false} = HS} = State
@@ -4968,22 +4974,25 @@ emit({long, Level, Packet, Pad}, Meta, #state{hs = #hs{dgram = Open}} = State0) 
                 {Initials, [Packet | Handshakes], Size + byte_size(Packet), Pad0 orelse Pad}
         end,
     State1 = State#state{hs = HS#hs{dgram = Dgram, amp_tx = HS#hs.amp_tx + Cost}},
-    register_now(Meta, erlang:monotonic_time(millisecond), State1);
+    register_now(Meta, erlang:monotonic_time(millisecond), charge_remote(Cost, State1));
 emit(
     Datagram,
     Meta,
     #state{cfg = #conn_cfg{role = server}, hs = #hs{address_validated = false}} = State
 ) ->
+    Size = erlang:iolist_size(Datagram),
     State1 = State#state{
         socket_state = send_and_take_socket_state(Datagram, State),
-        hs = (State#state.hs)#hs{
-            amp_tx = (State#state.hs)#hs.amp_tx + erlang:iolist_size(Datagram)
-        }
+        hs = (State#state.hs)#hs{amp_tx = (State#state.hs)#hs.amp_tx + Size}
     },
-    register_now(Meta, erlang:monotonic_time(millisecond), State1);
+    register_now(Meta, erlang:monotonic_time(millisecond), charge_remote(Size, State1));
 emit(Datagram, Meta, State) ->
     State1 = State#state{socket_state = send_and_take_socket_state(Datagram, State)},
-    register_now(Meta, erlang:monotonic_time(millisecond), State1).
+    State2 = charge_remote(erlang:iolist_size(Datagram), State1),
+    register_now(Meta, erlang:monotonic_time(millisecond), State2).
+
+charge_remote(Size, #state{remote_addr = Addr} = State) ->
+    charge_pending_path(Addr, current_via(State), Size, State).
 
 %% Only a packet in flight is tracked or charged (RFC 9002 Section 2).
 register_now({_Space, _PN, _Size, _Frames, _AckEliciting, false}, _Now, State) ->
@@ -15912,7 +15921,7 @@ send_path_challenge(
             %% Send to the specific path address (not current remote_addr)
             PacketSize = byte_size(Packet),
             case
-                amp_allows(Packet, State) andalso PacketSize =< Room andalso
+                hs_amp_allows(PacketSize, State) andalso PacketSize =< Room andalso
                     send_packet_via(Via, IP, Port, Packet, State)
             of
                 ok ->
@@ -16311,9 +16320,8 @@ close_socket_state_quietly(SocketState) ->
 
 %% Before the handshake completes there is no path validation to fall
 %% back on, and a NAT rebinding leaves the old address dead, so the
-%% server sends to wherever the newest packet came from. Until the
-%% client's first Handshake packet the anti-amplification limit covers
-%% every address alike.
+%% server sends to wherever the newest packet came from, within the
+%% anti-amplification limit of that address.
 follow_handshake_peer(RemoteAddr, Size, Before, #state{remote_addr = Current} = After) when
     RemoteAddr =/= Current
 ->
@@ -16350,8 +16358,10 @@ challenge_handshake_peer(NewAddr, Size, #state{app_keys = {_, _}, mig = Mig} = S
     },
     State2 = send_path_challenge(NewAddr, ChallengeData, State1#state.dcid, State1),
     start_path_validation_timer(State2);
-challenge_handshake_peer(NewAddr, _Size, State) ->
-    State#state{remote_addr = NewAddr}.
+challenge_handshake_peer(NewAddr, _Size, #state{hs = #hs{address_validated = false}} = State) ->
+    State#state{remote_addr = NewAddr};
+challenge_handshake_peer(_NewAddr, _Size, State) ->
+    State.
 
 %% A challenge sent during the handshake may have reached a client that
 %% could not decrypt it yet. Now that it can, the same challenge goes
