@@ -117,6 +117,15 @@ All notable changes to this project will be documented in this file.
   they did, so a client that withheld SETTINGS could make the server
   queue any number of requests. Such a request is now dropped, and the
   queue holds no more requests than the client's stream limit.
+- An HTTP/3 server kept running the handler of a request the client had
+  cancelled, so a client that sent requests and reset them at once could
+  start any number of handlers on one connection, past its stream limit.
+  The handler is now stopped, with exit reason `{shutdown, Event}`, when
+  the client resets the stream or sends STOP_SENDING, when the server
+  resets the stream for an error, or when the client closes the
+  connection. A handler that registered for its stream with
+  `set_stream_handler/3,4` keeps running and is told of a reset or
+  STOP_SENDING, as before (RFC 9114 Section 4.1.1).
 
 ## [3.3.2] - 2026-11-23
 

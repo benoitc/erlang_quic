@@ -1043,6 +1043,14 @@ once, whoever reset it, and its handler registration is dropped with it. The tra
 answers a STOP_SENDING with a RESET_STREAM carrying the same code, so
 the peer hears `{stream_reset, ...}` in turn.
 
+A request handler that has not registered for its stream hears neither,
+and is stopped instead with the exit reason `{shutdown, Event}`, Event
+being the `stream_reset` or `stop_sending` tuple above. The same happens
+when this library resets the stream for an error, and, with reason
+`{shutdown, connection_closed}`, when the peer closes the connection.
+A handler that cancels its own stream with `cancel/2,3` or closes the
+connection keeps running.
+
 ## Module Internals
 
 ### quic_h3_connection.erl
