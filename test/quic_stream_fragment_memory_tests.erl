@@ -29,6 +29,30 @@ many_one_byte_fragments_stay_within_the_buffer_cap_test_() ->
         ?assert(erts_debug:size(Peak) * erlang:system_info(wordsize) =< ?MAX_RECV_BUFFER_BYTES)
     end}.
 
+longer_chunks_at_buffered_offsets_stay_within_the_buffer_cap_test() ->
+    S0 = recv_state(1 bsl 20),
+    S1 = lists:foldl(
+        fun(Off, S) -> quic_connection:process_stream_data(?SID, Off, <<Off:8>>, false, S) end,
+        S0,
+        lists:seq(1, 600)
+    ),
+    ?assertEqual(undefined, quic_connection_test_support:close_reason(S1)),
+    {S, Peak} = longer_chunks(S1, 1, 600, binary:copy(<<0>>, 65536)),
+    ?assertMatch(
+        {transport, ?QUIC_FLOW_CONTROL_ERROR, _},
+        quic_connection_test_support:close_reason(S)
+    ),
+    Held = lists:sum([byte_size(V) || V <- gb_trees:values(Peak)]),
+    ?assert(Held =< ?MAX_RECV_BUFFER_BYTES).
+
+a_longer_chunk_at_a_buffered_offset_is_counted_test() ->
+    S0 = recv_state(1 bsl 20),
+    S1 = quic_connection:process_stream_data(?SID, 10, <<1>>, false, S0),
+    S = quic_connection:process_stream_data(?SID, 10, binary:copy(<<2>>, 1000), false, S1),
+    ?assertEqual(undefined, quic_connection_test_support:close_reason(S)),
+    ?assertEqual(1000, byte_size(gb_trees:get(10, recv_buffer(S)))),
+    ?assertEqual(1000 + 64, S#state.recv_buffer_bytes).
+
 a_small_fragment_does_not_keep_its_packet_test() ->
     S0 = recv_state(1 bsl 20),
     Packet = crypto:strong_rand_bytes(1200),
@@ -57,6 +81,15 @@ one_byte_fragments(S0, N, Max) ->
     S = quic_connection:process_stream_data(?SID, 1 + 2 * N, <<N>>, false, S0),
     case quic_connection_test_support:close_reason(S) of
         undefined -> one_byte_fragments(S, N + 1, Max);
+        _ -> {S, recv_buffer(S0)}
+    end.
+
+longer_chunks(S, Off, Max, _Data) when Off > Max ->
+    {S, recv_buffer(S)};
+longer_chunks(S0, Off, Max, Data) ->
+    S = quic_connection:process_stream_data(?SID, Off, Data, false, S0),
+    case quic_connection_test_support:close_reason(S) of
+        undefined -> longer_chunks(S, Off + 1, Max, Data);
         _ -> {S, recv_buffer(S0)}
     end.
 

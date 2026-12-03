@@ -9710,16 +9710,23 @@ process_stream_data_slow(StreamId, Offset, Data, Fin, State) ->
             B -> B
         end,
     CurrentOffset = Stream#stream_state.recv_offset,
-    IsDuplicate = Offset < CurrentOffset orelse gb_trees:is_defined(Offset, RecvBuffer),
     Highest = highest_received(Stream),
     NewBytes = max(0, EndOffset - Highest),
 
-    %% Only check buffer limit for new (non-duplicate) data
-    BufferOverflow =
-        case IsDuplicate of
-            true -> false;
-            false -> RecvBufferBytes + DataSize + ?REASSEMBLY_ENTRY_BYTES > ?MAX_RECV_BUFFER_BYTES
+    %% What buffering this frame can add, including a longer chunk that
+    %% replaces a shorter one at an offset already held.
+    BufferGrowth =
+        case Offset < CurrentOffset of
+            true ->
+                0;
+            false ->
+                case gb_trees:lookup(Offset, RecvBuffer) of
+                    {value, Existing} -> max(0, DataSize - byte_size(Existing));
+                    none -> DataSize + ?REASSEMBLY_ENTRY_BYTES
+                end
         end,
+    BufferOverflow =
+        BufferGrowth > 0 andalso RecvBufferBytes + BufferGrowth > ?MAX_RECV_BUFFER_BYTES,
 
     case {EndOffset > RecvMaxData, DataReceived + NewBytes > MaxDataLocal, BufferOverflow} of
         {true, _, _} ->
