@@ -1266,6 +1266,8 @@ create_connection(
             ),
             send_packet(Socket, SocketState, Backend, IP, Port, RetryPacket),
             ok;
+        drop ->
+            ok;
         spawn_unvalidated ->
             %% No Retry: the client's DCID is the original; no retry SCID.
             spawn_with_limit(false, DCID, undefined, Packet, DCID, Version, RemoteAddr, State);
@@ -1569,6 +1571,7 @@ handle_unknown_packet(
 %%   {send_retry, ClientSCID, Token} — emit a Retry addressed back to
 %%     ClientSCID (which we took from the Initial's SCID) carrying
 %%     Token for the client to echo back.
+%%   drop — the Token field cannot be read; no Retry, no connection.
 decide_address_validation(_Packet, _Version, _Addr, _Secret, never, _MaxAge) ->
     spawn_unvalidated;
 decide_address_validation(Packet, _Version, Addr, Secret, always, MaxAge) ->
@@ -1597,9 +1600,7 @@ decide_address_validation(Packet, _Version, Addr, Secret, always, MaxAge) ->
                     {send_retry, ClientSCID, Fresh}
             end;
         {error, _} ->
-            %% Malformed Initial — fall back to unvalidated spawn so
-            %% the connection's own decoder reports the real error.
-            spawn_unvalidated
+            drop
     end.
 
 %% Extract the Token field from a Long Header Initial packet. Also
