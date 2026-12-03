@@ -60,6 +60,12 @@ All notable changes to this project will be documented in this file.
   after the burst ended. While it is behind it now drops datagrams that
   would start new connections and keeps routing those for existing
   ones; far behind, it drops all datagrams until it has caught up.
+- The listener stops queueing datagrams at a connection that is not
+  keeping up once its mailbox passes a bound, but datagrams that arrived
+  one at a time, for example from many source ports, were queued
+  without limit, so a connection could fall far behind and the node
+  could run out of memory. The bound now applies to every datagram the
+  listener routes, and past twice the bound nothing more is queued.
 
 ## [3.3.2] - 2026-11-23
 
