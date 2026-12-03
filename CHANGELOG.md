@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- A packet that failed to decrypt before the handshake had completed
+  ended the connection, and on a client also the process that had
+  called `quic:connect/4` unless it trapped exits. The packet is now
+  dropped and counted toward the integrity limit like any other (RFC
+  9000 Section 12.2, RFC 9001 Section 6.6).
+
 ## [3.3.2] - 2026-11-23
 
 ### Added

@@ -5789,7 +5789,11 @@ count_auth_failure(_Reason, State) ->
     {ok, State}.
 
 integrity_limit(#state{app_keys = {#crypto_keys{cipher = Cipher}, _}}) ->
-    aead_integrity_limit(Cipher).
+    aead_integrity_limit(Cipher);
+integrity_limit(#state{hs = #hs{handshake_keys = {#crypto_keys{cipher = Cipher}, _}}}) ->
+    aead_integrity_limit(Cipher);
+integrity_limit(#state{}) ->
+    aead_integrity_limit(aes_128_gcm).
 
 aead_integrity_limit(aes_128_gcm) -> 1 bsl 52;
 aead_integrity_limit(aes_256_gcm) -> 1 bsl 52;
