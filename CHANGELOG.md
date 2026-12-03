@@ -223,6 +223,10 @@ All notable changes to this project will be documented in this file.
   one did not check the path at all. All three handlers now resolve
   the request path inside the directory, symbolic links included, and
   answer 404 otherwise.
+- A client with `verify => false` now checks the server's
+  CertificateVerify signature against the certificate the server
+  presents, as it does with `verify => true`; only the chain and
+  host name checks are skipped (RFC 9846 Section 4.5.2).
 
 ## [3.4.0] - 2026-12-13
 

@@ -9177,12 +9177,7 @@ server_certificate_verify(Alg, Body, OriginalMsg, State) ->
             negotiated_scheme = code_to_sig_alg(Alg)
         }
     },
-    case (State#state.cfg)#conn_cfg.verify of
-        false ->
-            Advance;
-        true ->
-            verify_server_authentication(Body, TranscriptHash, Advance, State)
-    end.
+    verify_server_authentication(Body, TranscriptHash, Advance, State).
 
 %% A handshake message the parser refused, answered with the alert it
 %% names; anything that does not decode is a decode_error (RFC 9846
@@ -14449,40 +14444,44 @@ normalize_verify(none) -> false;
 normalize_verify(_) -> true.
 
 %% Verify the server's authentication: the CertificateVerify signature
-%% (proof of leaf private-key possession), then the certificate chain
-%% and the hostname. `Advance' is the post-message state to return when
-%% authentication succeeds; on failure we close from `State' so the
-%% catch-all ignores the trailing Finished.
+%% (proof of leaf private-key possession, RFC 9846 Section 4.5.2) always,
+%% then, when `verify' is set, the certificate chain and the hostname.
+%% `Advance' is the post-message state to return when authentication
+%% succeeds; on failure we close from `State' so the catch-all ignores
+%% the trailing Finished.
 verify_server_authentication(Body, TranscriptHash, Advance, State) ->
     PeerCert = (State#state.hs)#hs.peer_cert,
     case quic_tls:verify_certificate_verify(Body, PeerCert, TranscriptHash, server) of
         true ->
-            case
-                quic_cert:validate_server(
-                    PeerCert,
-                    (State#state.hs)#hs.peer_cert_chain,
-                    (State#state.cfg)#conn_cfg.cacerts,
-                    (State#state.hs)#hs.server_name
-                )
-            of
-                ok ->
-                    Advance;
-                {error, Reason} ->
-                    ?LOG_DEBUG(
-                        #{what => server_cert_invalid, reason => Reason}, ?QUIC_LOG_META
-                    ),
-                    notify_owner({error, {certificate_invalid, Reason}}, State),
-                    %% Synchronous close event so callers waiting on
-                    %% `{closed, _}' fail fast, not after the alert
-                    %% round-trips through the state machine.
-                    notify_owner({closed, {certificate_invalid, Reason}}, State),
-                    send_tls_alert(cert_alert_code(Reason), State)
-            end;
+            verify_server_certificate(PeerCert, Advance, State);
         false ->
             ?LOG_DEBUG(#{what => server_cert_verify_failed}, ?QUIC_LOG_META),
             notify_owner({error, {certificate_invalid, bad_signature}}, State),
             notify_owner({closed, {certificate_invalid, bad_signature}}, State),
             send_tls_alert(?TLS_ALERT_DECRYPT_ERROR, State)
+    end.
+
+verify_server_certificate(_PeerCert, Advance, #state{cfg = #conn_cfg{verify = false}}) ->
+    Advance;
+verify_server_certificate(PeerCert, Advance, State) ->
+    case
+        quic_cert:validate_server(
+            PeerCert,
+            (State#state.hs)#hs.peer_cert_chain,
+            (State#state.cfg)#conn_cfg.cacerts,
+            (State#state.hs)#hs.server_name
+        )
+    of
+        ok ->
+            Advance;
+        {error, Reason} ->
+            ?LOG_DEBUG(#{what => server_cert_invalid, reason => Reason}, ?QUIC_LOG_META),
+            notify_owner({error, {certificate_invalid, Reason}}, State),
+            %% Synchronous close event so callers waiting on
+            %% `{closed, _}' fail fast, not after the alert
+            %% round-trips through the state machine.
+            notify_owner({closed, {certificate_invalid, Reason}}, State),
+            send_tls_alert(cert_alert_code(Reason), State)
     end.
 
 %% Reject a client certificate (mutual TLS) the way verify_server_authentication
