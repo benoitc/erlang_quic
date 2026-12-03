@@ -9,6 +9,13 @@ All notable changes to this project will be documented in this file.
   the owner again each time, as `{stop_sending, StreamId, ErrorCode}`.
   The owner now hears of it once per stream; a repeat changes nothing
   (RFC 9000 Sections 3.1 and 3.5).
+- New stream credit (MAX_STREAMS) for streams the peer has finished
+  was granted again at once, even while the owner was behind on its
+  mailbox. A peer opening and resetting stream after stream could fill
+  the owner's mailbox with stream events without limit. Like data
+  credit, it now waits while the owner holds more than
+  `max_owner_queue` messages and is granted once the owner catches up
+  (RFC 9000 Section 4.6).
 
 ## [3.3.2] - 2026-11-23
 
