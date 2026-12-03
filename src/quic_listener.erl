@@ -146,6 +146,13 @@
 %% Packets drained from the listener mailbox into one receive sweep.
 -define(RECV_SWEEP_MAX, 256).
 
+%% Listener mailbox length above which the socket-backend receiver drops
+%% datagrams that are not for a known connection, and above which it
+%% drops everything.
+-define(LISTENER_RECV_QUEUE_MAX, 1024).
+-define(LISTENER_RECV_QUEUE_HARD_MAX, 4096).
+-define(LISTENER_RECV_QUEUE_CHECK_INTERVAL, 16).
+
 %% TLS credentials and ALPN handed to every connection this listener
 %% starts.
 -record(listener_tls, {
@@ -445,7 +452,7 @@ handle_continue(discover_manager, {Socket, SocketState, Backend, Opts, Preferred
     {ok, {CIDConfig, DCIDLen}} = init_cid_config(Opts, ResetSecret),
 
     %% Start GRO receiver if using socket backend
-    GROReceiver = maybe_start_gro_receiver(Backend, SocketState),
+    GROReceiver = maybe_start_gro_receiver(Backend, SocketState, ConnTab, DCIDLen),
     {SendSender, SendGSOCounter} = maybe_start_shared_sender(Backend, SocketState),
 
     State = #listener_state{
@@ -548,10 +555,14 @@ get_socket_sockname(Socket, _SocketState, gen_udp) ->
     inet:sockname(Socket).
 
 %% Start GRO receiver process for socket backend
-maybe_start_gro_receiver(socket, SocketState) when SocketState =/= undefined ->
+maybe_start_gro_receiver(socket, SocketState, Conns, DCIDLen) when SocketState =/= undefined ->
     Listener = self(),
-    spawn_link(fun() -> gro_receive_loop(SocketState, Listener) end);
-maybe_start_gro_receiver(_, _) ->
+    spawn_link(fun() ->
+        gro_receive_loop(
+            SocketState, Listener, Conns, DCIDLen, ?LISTENER_RECV_QUEUE_CHECK_INTERVAL
+        )
+    end);
+maybe_start_gro_receiver(_, _, _, _) ->
     undefined.
 
 maybe_start_shared_sender(socket, SocketState) when SocketState =/= undefined ->
@@ -561,17 +572,53 @@ maybe_start_shared_sender(_, _) ->
 
 %% GRO receiver loop - runs in separate process
 %% Does blocking recvmsg calls and forwards packets to listener
-gro_receive_loop(SocketState, Listener) ->
+gro_receive_loop(SocketState, Listener, Conns, DCIDLen, Unchecked) ->
     case quic_socket:recv(SocketState, infinity) of
         {ok, {IP, Port}, Packets} ->
-            %% Send packets to listener (may be multiple with GRO)
-            Listener ! {gro_packets, IP, Port, Packets},
-            gro_receive_loop(SocketState, Listener);
+            Unchecked1 = forward_to_listener(
+                Listener, IP, Port, Packets, Conns, DCIDLen, Unchecked
+            ),
+            gro_receive_loop(SocketState, Listener, Conns, DCIDLen, Unchecked1);
         {error, closed} ->
             ok;
         {error, _Reason} ->
             %% Retry on transient errors
-            gro_receive_loop(SocketState, Listener)
+            gro_receive_loop(SocketState, Listener, Conns, DCIDLen, Unchecked)
+    end.
+
+%% The socket backend has no `{active, N}' to leave datagrams in the
+%% kernel while the listener is behind. The listener's mailbox is read
+%% once per ?LISTENER_RECV_QUEUE_CHECK_INTERVAL forwarded messages, and
+%% on every message while it is over the bound.
+forward_to_listener(Listener, IP, Port, Packets, _Conns, _DCIDLen, Unchecked) when
+    Unchecked < ?LISTENER_RECV_QUEUE_CHECK_INTERVAL
+->
+    Listener ! {gro_packets, IP, Port, Packets},
+    Unchecked + 1;
+forward_to_listener(Listener, IP, Port, Packets, Conns, DCIDLen, Unchecked) ->
+    case erlang:process_info(Listener, message_queue_len) of
+        {message_queue_len, QLen} when QLen > ?LISTENER_RECV_QUEUE_HARD_MAX ->
+            count_recv_drop(length(Packets)),
+            Unchecked;
+        {message_queue_len, QLen} when QLen > ?LISTENER_RECV_QUEUE_MAX ->
+            Routable = [P || P <- Packets, routable(P, Conns, DCIDLen)],
+            case Routable of
+                [] -> ok;
+                _ -> Listener ! {gro_packets, IP, Port, Routable}
+            end,
+            count_recv_drop(length(Packets) - length(Routable)),
+            Unchecked;
+        _ ->
+            Listener ! {gro_packets, IP, Port, Packets},
+            0
+    end.
+
+routable(Packet, Conns, DCIDLen) ->
+    case parse_packet_header(Packet, DCIDLen) of
+        {initial, DCID, _SCID, _Version, _Rest} -> ets:member(Conns, DCID);
+        {short, DCID, _Rest} -> ets:member(Conns, DCID);
+        {long, DCID, _SCID, _PacketType, _Rest} -> ets:member(Conns, DCID);
+        _ -> false
     end.
 
 %% @doc false
@@ -670,7 +717,9 @@ handle_info(
             %% GRO receiver died - restart it
             NewReceiver = maybe_start_gro_receiver(
                 State#listener_state.socket_backend,
-                State#listener_state.socket_state
+                State#listener_state.socket_state,
+                State#listener_state.connections,
+                State#listener_state.dcid_len
             ),
             {noreply, State#listener_state{gro_receiver = NewReceiver}};
         SendSender when is_pid(SendSender) ->
