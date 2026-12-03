@@ -876,8 +876,10 @@ take_dcid_run([], _DCID, _DCIDLen, Acc) ->
 %% connection's mailbox is over QueueMax, see
 %% quic_socket:recv_queue_max/1.
 send_packets_to_connection(ConnPid, Packets, RemoteAddr, QueueMax) ->
-    case erlang:process_info(ConnPid, message_queue_len) of
-        {message_queue_len, QLen} when QLen > QueueMax ->
+    case admit(ConnPid, QueueMax) of
+        all ->
+            forward_packet_chunks(ConnPid, Packets, RemoteAddr);
+        one ->
             %% Over the bound: keep one packet of the train so the peer
             %% still gets a timely (dup-)ACK carrying the loss signal,
             %% drop the rest - per-packet-ish drops beat losing whole
@@ -886,8 +888,17 @@ send_packets_to_connection(ConnPid, Packets, RemoteAddr, QueueMax) ->
             count_recv_drop(length(Packets) - 1),
             ConnPid ! {quic_packet, hd(Packets), RemoteAddr},
             ok;
-        _ ->
-            forward_packet_chunks(ConnPid, Packets, RemoteAddr)
+        none ->
+            count_recv_drop(length(Packets))
+    end.
+
+%% How much of a train a connection with this mailbox takes: all of it
+%% up to QueueMax, one packet up to twice that, none above.
+admit(ConnPid, QueueMax) ->
+    case erlang:process_info(ConnPid, message_queue_len) of
+        {message_queue_len, QLen} when QLen > 2 * QueueMax -> none;
+        {message_queue_len, QLen} when QLen > QueueMax -> one;
+        _ -> all
     end.
 
 %% Forward a train in =< ?MAX_PACKETS_PER_CONN_MSG chunks so the
@@ -1198,12 +1209,12 @@ handle_initial_packet(
     DCID,
     Version,
     RemoteAddr,
-    #listener_state{connections = Conns} = State
+    #listener_state{connections = Conns, recv_queue_max = QueueMax} = State
 ) ->
     case ets:lookup(Conns, DCID) of
         [{DCID, ConnPid}] ->
             %% Existing connection
-            send_to_connection(ConnPid, Packet, RemoteAddr);
+            send_packets_to_connection(ConnPid, [Packet], RemoteAddr, QueueMax);
         [] ->
             %% New connection
             create_connection(Packet, DCID, Version, RemoteAddr, State)
@@ -1214,11 +1225,11 @@ route_to_connection(
     DCID,
     Packet,
     RemoteAddr,
-    #listener_state{connections = Conns} = State
+    #listener_state{connections = Conns, recv_queue_max = QueueMax} = State
 ) ->
     case ets:lookup(Conns, DCID) of
         [{DCID, ConnPid}] ->
-            send_to_connection(ConnPid, Packet, RemoteAddr);
+            send_packets_to_connection(ConnPid, [Packet], RemoteAddr, QueueMax);
         [] ->
             %% Unknown connection - potentially send stateless reset
             handle_unknown_packet(DCID, Packet, RemoteAddr, State)
@@ -1228,8 +1239,13 @@ route_preferred(Socket, RemoteAddr, Packet, #listener_state{dcid_len = DCIDLen} 
     case parse_packet_header(Packet, DCIDLen) of
         {short, DCID, _Rest} ->
             case ets:lookup(State#listener_state.connections, DCID) of
-                [{DCID, ConnPid}] -> ConnPid ! {quic_packet, Packet, RemoteAddr, Socket};
-                [] -> ok
+                [{DCID, ConnPid}] ->
+                    case admit(ConnPid, State#listener_state.recv_queue_max) of
+                        none -> count_recv_drop(1);
+                        _ -> ConnPid ! {quic_packet, Packet, RemoteAddr, Socket}
+                    end;
+                [] ->
+                    ok
             end;
         _ ->
             ok
