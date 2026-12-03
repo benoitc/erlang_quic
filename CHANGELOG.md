@@ -38,6 +38,11 @@ All notable changes to this project will be documented in this file.
   hundred times the normal cost. It no longer depends on what is
   buffered. The limit on buffered CRYPTO data (RFC 9000 Section 7.5) is
   unchanged.
+- A connection remembered every packet it sent that carried only an
+  acknowledgement until the peer acknowledged it, and a peer that
+  never sends acknowledgements made that memory grow with every
+  packet it sent (RFC 9000 Section 13.2.4). At most 128 such packets
+  are now remembered; older ones are forgotten.
 
 ## [3.3.2] - 2026-11-23
 
