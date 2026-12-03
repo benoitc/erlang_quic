@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Every PATH_CHALLENGE was answered at once with its own full-size
+  datagram, outside the congestion window, so one packet carrying many
+  challenges drew as many datagrams, and they kept going out when
+  nothing was acknowledged. A packet now draws at most one answer
+  (RFC 9000 Sections 8.2.1 and 8.2.2), and an answer on the current
+  path counts against the congestion window and waits for it like any
+  other packet (RFC 9002 Section 7). At most the two latest answers
+  wait.
+
 ## [3.3.2] - 2026-11-23
 
 ### Added

@@ -670,6 +670,8 @@
     %% Transient field: set to true when a non-probing frame is processed
     %% RFC 9000 Section 9.1: Only non-probing frames trigger migration
     has_non_probing_frame = false :: boolean(),
+    %% Transient: the current packet's PATH_CHALLENGE has been answered
+    path_answered = false :: boolean(),
 
     %% Both connection ID pools and both active_connection_id_limits
     %% (RFC 9000 Section 5.1), owned by quic_cid.
