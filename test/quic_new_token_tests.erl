@@ -7,6 +7,8 @@
 
 -include_lib("eunit/include/eunit.hrl").
 -include("quic.hrl").
+-include_lib("quic/include/quic_qlog.hrl").
+-include_lib("quic/src/quic_connection_state.hrl").
 
 server_rejects_new_token_with_protocol_violation_test() ->
     %% RFC 9000 §19.7: a server MUST treat receipt of a NEW_TOKEN frame as
@@ -26,6 +28,28 @@ client_caches_new_token_keyed_by_remote_addr_test() ->
     S1 = quic_connection:process_frame(app, {new_token, <<"tok">>}, S0),
     ?assertEqual(S0, S1),
     ?assertEqual({ok, <<"tok">>}, quic_token_cache:take(Addr)).
+
+%% RFC 9000 Section 8.1: a token stands for an address the client has
+%% shown it receives at.
+server_issues_new_token_on_a_validated_address_test() ->
+    S0 = token_server(idle),
+    S1 = quic_connection:maybe_send_new_token(S0),
+    ?assertEqual(next_pn(S0) + 1, next_pn(S1)).
+
+server_issues_no_new_token_while_the_address_is_being_validated_test() ->
+    S0 = token_server(validating_peer),
+    S1 = quic_connection:maybe_send_new_token(S0),
+    ?assertEqual(next_pn(S0), next_pn(S1)).
+
+token_server(MigrationState) ->
+    #state{cfg = Cfg, mig = Mig} =
+        S = quic_connection_test_support:server_with_peer_cid(<<"peer-cid">>),
+    S#state{
+        cfg = Cfg#conn_cfg{stateless_reset_secret = secret()},
+        mig = Mig#mig{migration_state = MigrationState}
+    }.
+
+next_pn(#state{pn_app = #pn_space{next_pn = PN}}) -> PN.
 
 %%====================================================================
 %% Server-side Initial-token validation

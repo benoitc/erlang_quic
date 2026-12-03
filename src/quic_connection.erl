@@ -17435,10 +17435,13 @@ generate_stateless_reset_token(CID, #state{cfg = #conn_cfg{stateless_reset_secre
 %% client can skip the retry round-trip on a future connection.
 %% Requires a token secret; reuses the same listener-wide secret as
 %% stateless reset to avoid spawning a second knob. Only emitted on
-%% server-role connections that reached the connected state.
+%% server-role connections that reached the connected state, and not
+%% while the client's current address is still being validated.
 maybe_send_new_token(#state{cfg = #conn_cfg{role = client}} = State) ->
     State;
 maybe_send_new_token(#state{cfg = #conn_cfg{stateless_reset_secret = undefined}} = State) ->
+    State;
+maybe_send_new_token(#state{mig = #mig{migration_state = validating_peer}} = State) ->
     State;
 maybe_send_new_token(
     #state{
