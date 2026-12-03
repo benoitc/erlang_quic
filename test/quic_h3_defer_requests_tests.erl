@@ -67,6 +67,31 @@ request_not_deferred_by_default_test_() ->
         stop(Conn, Fake)
     end}.
 
+%% A request whose stream the peer reset before SETTINGS is dropped, so
+%% the queue holds no more than the open streams.
+reset_deferred_requests_are_dropped_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_server(#{defer_requests_until_settings => true}),
+        [
+            begin
+                send_request(Conn, Fake, Id, <<"/reset">>),
+                Conn ! {quic, Fake, {stream_reset, Id, 16#10c}}
+            end
+         || Id <- lists:seq(0, 396, 4)
+        ],
+        send_request(Conn, Fake, 400, <<"/">>),
+        {h3_connecting, St} = sys:get_state(Conn),
+        ?assertMatch([{400, _, _, _}], quic_h3_connection:test_deferred_requests(St)),
+        send_settings(Conn, Fake),
+        receive
+            {quic_h3, Conn, {request, 400, <<"GET">>, <<"/">>, _}} -> ok
+        after 500 -> error(no_request)
+        end,
+        _ = handler_saw(),
+        refute_request(Conn),
+        stop(Conn, Fake)
+    end}.
+
 %% A WebTransport uni stream and bidi stream that arrive before SETTINGS
 %% reach the owner after them, in arrival order.
 streams_held_until_settings_test_() ->
