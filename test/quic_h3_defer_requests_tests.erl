@@ -128,6 +128,35 @@ held_streams_are_bounded_test_() ->
         stop(Conn, Fake)
     end}.
 
+%% Each held piece is charged its payload and the overhead of keeping it.
+held_pieces_are_charged_their_overhead_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        watch_close(),
+        {Fake, Conn} = start_server(
+            wt_opts(#{defer_requests_until_settings => true, max_buffered_body => 1000})
+        ),
+        hold(Conn, Fake, 6, 20),
+        ?assertEqual({quic_close, 16#0107}, next_close()),
+        stop(Conn, Fake)
+    end}.
+
+%% A held stream the peer resets gives back its own charge, no more.
+reset_held_stream_returns_only_its_charge_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        watch_close(),
+        {Fake, Conn} = start_server(
+            wt_opts(#{defer_requests_until_settings => true, max_buffered_body => 1000})
+        ),
+        hold(Conn, Fake, 6, 9),
+        hold(Conn, Fake, 10, 0),
+        Conn ! {quic, Fake, {stream_reset, 10, 16#10c}},
+        [Conn ! {quic, Fake, {stream_data, 6, <<"x">>, false}} || _ <- lists:seq(1, 5)],
+        ?assertEqual(no_close, next_close()),
+        Conn ! {quic, Fake, {stream_data, 6, <<"x">>, false}},
+        ?assertEqual({quic_close, 16#0107}, next_close()),
+        stop(Conn, Fake)
+    end}.
+
 bad_option_value_is_rejected_test() ->
     ?assertError(
         {bad_opts, {defer_requests_until_settings, yes}},
@@ -137,6 +166,25 @@ bad_option_value_is_rejected_test() ->
 %%====================================================================
 %% Helpers
 %%====================================================================
+
+%% A WebTransport uni stream's header, then N pieces of one byte.
+hold(Conn, Fake, StreamId, N) ->
+    Conn ! {quic, Fake, {stream_data, StreamId, <<16#40, 16#54>>, false}},
+    [Conn ! {quic, Fake, {stream_data, StreamId, <<"x">>, false}} || _ <- lists:seq(1, N)],
+    ok.
+
+watch_close() ->
+    Self = self(),
+    meck:expect(quic, safe_close, fun(_, Code, _) ->
+        Self ! {quic_close, Code},
+        ok
+    end).
+
+next_close() ->
+    receive
+        {quic_close, _} = Close -> Close
+    after 200 -> no_close
+    end.
 
 start_server(Opts) ->
     Self = self(),
