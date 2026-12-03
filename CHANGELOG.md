@@ -86,6 +86,13 @@ All notable changes to this project will be documented in this file.
   Sections 8.1 and 9.3.1). A client whose address was validated by a
   token no longer has the server follow it to another address before
   the server can challenge that address.
+- A server could issue a NEW_TOKEN for an address the client had moved
+  to during the handshake and that had not yet answered a path
+  challenge, so a later connection from that address skipped address
+  validation. The server now issues no token while the client's
+  address is being validated (RFC 9000 Sections 8.1 and 8.1.3); a
+  client that moved during the handshake gets no token on that
+  connection.
 
 ## [3.3.2] - 2026-11-23
 
