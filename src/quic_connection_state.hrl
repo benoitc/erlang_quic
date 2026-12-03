@@ -338,6 +338,8 @@
     crypto_buffer = #{
         initial => gb_trees:empty(), handshake => gb_trees:empty(), app => gb_trees:empty()
     } :: map(),
+    %% Bytes held in crypto_buffer, per level
+    crypto_buffered = #{initial => 0, handshake => 0, app => 0} :: map(),
     crypto_offset = #{initial => 0, handshake => 0, app => 0} :: map(),
     %% Incomplete TLS message buffer (data that couldn't be parsed yet)
     tls_buffer = #{initial => <<>>, handshake => <<>>, app => <<>>} :: map(),
