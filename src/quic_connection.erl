@@ -5739,11 +5739,11 @@ handle_packet_loop(Data, State) ->
             %% source, our CID expectation and the datagram head/tail so
             %% a misrouted datagram, a foreign connection's packet or a
             %% stateless reset can be told apart from a key/nonce bug.
-            ?LOG_WARNING(
+            ?LOG_DEBUG(
                 #{
                     what => packet_decode_decrypt_failed,
                     role => (State#state.cfg)#conn_cfg.role,
-                    reason => Reason,
+                    reason => log_reason(Reason),
                     size => byte_size(Data),
                     source => State#state.current_packet_source,
                     scid => binhex((State#state.cfg)#conn_cfg.scid),
@@ -5771,6 +5771,16 @@ handle_packet_loop(Data, State) ->
                     handle_packet_loop(next_coalesced_packet(Data), State1)
             end
     end.
+
+%% A parser exception's term can hold the rest of the datagram.
+log_reason({malformed, Class, Error}) when is_atom(Error) ->
+    {malformed, Class, Error};
+log_reason({malformed, Class, Error}) when is_tuple(Error), is_atom(element(1, Error)) ->
+    {malformed, Class, element(1, Error)};
+log_reason({malformed, Class, _}) ->
+    {malformed, Class, other};
+log_reason(Reason) ->
+    Reason.
 
 %% RFC 9001 Section 6.6: past the AEAD's integrity limit the connection
 %% closes with AEAD_LIMIT_REACHED and processes no more packets.
@@ -6400,7 +6410,7 @@ decode_short_header_packet(Data, State) ->
             %% No remaining data after short header packet
             case decrypt_app_packet(Header, EncryptedPayload, DecryptKeys, State) of
                 {error, decryption_failed} ->
-                    ?LOG_WARNING(#{what => short_header_decryption_failed}, ?QUIC_LOG_META),
+                    ?LOG_DEBUG(#{what => short_header_decryption_failed}, ?QUIC_LOG_META),
                     %% Decryption failed - check if this is a stateless reset
                     check_stateless_reset(Data, State);
                 {error, _} = Error ->

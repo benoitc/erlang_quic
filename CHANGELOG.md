@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- A connection logged a warning for every packet it could not parse or
+  decrypt, although RFC 9001 Section 5.5 says to discard such packets.
+  For a packet that could not be parsed the warning printed the rest of
+  the datagram in full, which cost the connection hundreds of kilobytes
+  of memory per packet. These packets are now logged at debug level,
+  with the kind of failure and not the packet's bytes.
+
 ## [3.3.2] - 2026-11-23
 
 ### Added
