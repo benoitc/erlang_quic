@@ -149,6 +149,7 @@
 
 %% Exposed for tests and introspection; not part of the public H3 API.
 -export([
+    test_deferred_requests/1,
     test_discarded_uni_streams/1,
     test_stream/2,
     test_push_stream/2,
@@ -3788,7 +3789,7 @@ notify_headers_received(
     #state{defer_requests = true, settings_received = false, deferred_requests = Q} = State
 ) ->
     Req = {StreamId, Stream#h3_stream.method, Stream#h3_stream.path, Headers},
-    State#state{deferred_requests = [Req | Q]};
+    State#state{deferred_requests = [Req | live_requests(Q, State)]};
 notify_headers_received(StreamId, Headers, Stream, Owner, server, State) ->
     dispatch_request(Owner, {StreamId, Stream#h3_stream.method, Stream#h3_stream.path, Headers}),
     State;
@@ -3801,20 +3802,18 @@ dispatch_request(Owner, {StreamId, Method, Path, Headers}) ->
     Owner ! {quic_h3, self(), {request, StreamId, Method, Path, Headers}},
     invoke_handler(self(), StreamId, Method, Path, Headers).
 
-%% In arrival order, skipping streams the peer has reset meanwhile.
+%% In arrival order, skipping streams reset or ended meanwhile.
 dispatch_deferred_requests(#state{deferred_requests = []} = State) ->
     State;
-dispatch_deferred_requests(#state{deferred_requests = Q, owner = Owner, streams = Streams} = State) ->
+dispatch_deferred_requests(#state{deferred_requests = Q, owner = Owner} = State) ->
     lists:foreach(
-        fun({StreamId, _, _, _} = Req) ->
-            case Streams of
-                #{StreamId := #h3_stream{reset = true}} -> ok;
-                _ -> dispatch_request(Owner, Req)
-            end
-        end,
-        lists:reverse(Q)
+        fun(Req) -> dispatch_request(Owner, Req) end,
+        lists:reverse(live_requests(Q, State))
     ),
     State#state{deferred_requests = []}.
+
+live_requests(Q, #state{streams = Streams}) ->
+    [Req || {StreamId, _, _, _} = Req <- Q, live_stream(StreamId, Streams) =/= error].
 
 %% WebTransport draft-17 §7.1: stream headers depend on the draft the
 %% client's SETTINGS select, so the streams wait for them.
@@ -4466,6 +4465,9 @@ test_stream_data_buffers(#state{stream_data_buffers = Buffers}) ->
 
 test_stream_handlers(#state{stream_handlers = Handlers}) ->
     Handlers.
+
+test_deferred_requests(#state{deferred_requests = Q}) ->
+    Q.
 
 test_streams(#state{streams = Streams}) ->
     Streams.
