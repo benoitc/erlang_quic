@@ -7411,6 +7411,13 @@ process_frame(
                     end
             end
     end;
+%% A repeated STOP_SENDING changes nothing (RFC 9000 Sections 3.1 and 3.5).
+process_frame(
+    app,
+    {stop_sending, StreamId, _ErrorCode},
+    #state{streams = Streams} = State
+) when (map_get(StreamId, Streams))#stream_state.stop_sending_received ->
+    State;
 %% STOP_SENDING: Peer wants us to stop sending on a stream
 %% RFC 9000 Section 19.5
 process_frame(
@@ -7437,6 +7444,7 @@ process_frame(
                                     StreamId,
                                     Stream#stream_state{
                                         state = stopped,
+                                        stop_sending_received = true,
                                         % Clear queued data
                                         send_buffer = []
                                     },
@@ -7445,7 +7453,13 @@ process_frame(
                             error ->
                                 Owner ! {quic, self(), {stream_opened, StreamId}},
                                 NewStream = new_peer_stream(StreamId, State),
-                                maps:put(StreamId, NewStream#stream_state{state = stopped}, Streams)
+                                maps:put(
+                                    StreamId,
+                                    NewStream#stream_state{
+                                        state = stopped, stop_sending_received = true
+                                    },
+                                    Streams
+                                )
                         end,
                     %% Notify owner - they should stop sending and may send RESET_STREAM
                     Owner ! {quic, self(), {stop_sending, StreamId, ErrorCode}},

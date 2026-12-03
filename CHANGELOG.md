@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- A STOP_SENDING frame the peer repeated for a stream was reported to
+  the owner again each time, as `{stop_sending, StreamId, ErrorCode}`.
+  The owner now hears of it once per stream; a repeat changes nothing
+  (RFC 9000 Sections 3.1 and 3.5).
+
 ## [3.3.2] - 2026-11-23
 
 ### Added
