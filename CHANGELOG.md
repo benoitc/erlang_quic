@@ -227,6 +227,11 @@ All notable changes to this project will be documented in this file.
   CertificateVerify signature against the certificate the server
   presents, as it does with `verify => true`; only the chain and
   host name checks are skipped (RFC 9846 Section 4.5.2).
+- A certificate in `cacerts` is now taken as the issuer of other
+  certificates only when it is a CA: `basicConstraints` with `cA`
+  set, and `keyCertSign` when it has a Key Usage. A pinned end-entity
+  certificate authenticates itself only (RFC 5280 Sections 4.2.1.3
+  and 4.2.1.9).
 
 ## [3.4.0] - 2026-12-13
 

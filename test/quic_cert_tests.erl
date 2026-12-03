@@ -291,6 +291,36 @@ same_name_anchors_reason_test_() ->
         {"the old anchor has expired", ?_assertEqual(ok, Validate(Good, [R1expired, R2]))}
     ].
 
+%% A trust anchor signs other certificates only when it is a CA, with
+%% keyCertSign when it has a Key Usage (RFC 5280 Sections 4.2.1.3 and
+%% 4.2.1.9). A pinned leaf authenticates itself only.
+anchor_must_be_a_ca_to_issue_test_() ->
+    Kpin = gen_key(),
+    Kca = gen_key(),
+    Kleaf = gen_key(),
+    Pin = mint("pinned", "pinned", Kpin, Kpin, valid, leaf),
+    Forged = mint("other", "pinned", Kleaf, Kpin, valid, leaf),
+    Ca = mint("Root", "Root", Kca, Kca, valid, ca),
+    CaNoCertSign = mint("Root", "Root", Kca, Kca, valid, ca_without_cert_sign),
+    Leaf = mint("leaf", "Root", Kleaf, Kca, valid, leaf),
+    [
+        {"a pinned leaf validates itself",
+            ?_assertEqual(ok, quic_cert:validate_client(Pin, [], [Pin]))},
+        {"a client cert issued by a pinned leaf is rejected",
+            ?_assertEqual({error, unknown_ca}, quic_cert:validate_client(Forged, [], [Pin]))},
+        {"a server cert issued by a pinned leaf is rejected",
+            ?_assertEqual(
+                {error, unknown_ca}, quic_cert:validate_server(Forged, [], [Pin], undefined)
+            )},
+        {"the pinned leaf in the chain does not help",
+            ?_assertMatch({error, _}, quic_cert:validate_client(Forged, [Pin], [Pin]))},
+        {"a CA anchor issues", ?_assertEqual(ok, quic_cert:validate_client(Leaf, [], [Ca]))},
+        {"a CA anchor without keyCertSign does not issue",
+            ?_assertEqual(
+                {error, unknown_ca}, quic_cert:validate_client(Leaf, [], [CaNoCertSign])
+            )}
+    ].
+
 %%====================================================================
 %% End-to-end client behaviour
 %%====================================================================
@@ -650,7 +680,7 @@ gen_key() ->
 
 %% DER of a cert with the given subject/issuer CNs, holding `KeyPair's
 %% public key and signed by `SignKeyPair'. `Window' is `valid' or
-%% `expired'; `Kind' is `ca' or `leaf'.
+%% `expired'; `Kind' is `ca', `ca_without_cert_sign' or `leaf'.
 mint(Subject, Issuer, KeyPair, SignKeyPair, Window, Kind) ->
     TBS = #'OTPTBSCertificate'{
         version = v3,
@@ -691,6 +721,19 @@ cert_extensions(ca) ->
             extnID = ?'id-ce-keyUsage',
             critical = true,
             extnValue = [keyCertSign, cRLSign, digitalSignature]
+        }
+    ];
+cert_extensions(ca_without_cert_sign) ->
+    [
+        #'Extension'{
+            extnID = ?'id-ce-basicConstraints',
+            critical = true,
+            extnValue = #'BasicConstraints'{cA = true}
+        },
+        #'Extension'{
+            extnID = ?'id-ce-keyUsage',
+            critical = true,
+            extnValue = [cRLSign, digitalSignature]
         }
     ];
 cert_extensions(leaf) ->

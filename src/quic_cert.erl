@@ -203,11 +203,17 @@ path_cert(Der) ->
 %% head is the pairing the single-anchor lookup would have chosen (lets
 %% the server send extra or cross-signed certs above the cert that
 %% actually chains); the tail anchors lower in the served chain, or at a
-%% different trust anchor for the same cert.
+%% different trust anchor for the same cert. An anchor that is not a CA
+%% anchors only a path that is the anchor itself.
 candidate_anchorings([], _Anchors) ->
     [];
 candidate_anchorings([Cert | Rest] = SubPath, Anchors) ->
-    [{Anchor, SubPath} || Anchor <- Anchors, is_issuer(Cert, Anchor)] ++
+    [
+        {Anchor, SubPath}
+     || Anchor <- Anchors,
+        is_issuer(Cert, Anchor),
+        is_anchor_itself(SubPath, Anchor) orelse may_issue(Anchor)
+    ] ++
         candidate_anchorings(Rest, Anchors).
 
 %% The first anchoring that validates wins. Two failures say that the
@@ -281,6 +287,23 @@ is_issuer(#cert{otp = Cert}, #cert{otp = Anchor}) ->
 is_issuer(_Undecodable, _Anchor) ->
     false.
 
+is_anchor_itself([#cert{der = Der}], #cert{der = Der}) -> true;
+is_anchor_itself(_SubPath, _Anchor) -> false.
+
+%% RFC 5280 Sections 4.2.1.3 and 4.2.1.9: only a CA certificate, with
+%% keyCertSign when it has a Key Usage, signs certificates.
+may_issue(#cert{otp = Anchor}) ->
+    Extensions = extensions(Anchor),
+    case extension(?'id-ce-basicConstraints', Extensions) of
+        #'BasicConstraints'{cA = true} ->
+            case extension(?'id-ce-keyUsage', Extensions) of
+                none -> true;
+                Usage -> lists:member(keyCertSign, Usage)
+            end;
+        _ ->
+            false
+    end.
+
 %%====================================================================
 %% Key usage
 %%====================================================================
@@ -329,8 +352,9 @@ role_name(server) -> server_auth;
 role_name(client) -> client_auth.
 
 leaf_extensions(Leaf) ->
-    #'OTPCertificate'{tbsCertificate = #'OTPTBSCertificate'{extensions = Extensions}} =
-        public_key:pkix_decode_cert(Leaf, otp),
+    extensions(public_key:pkix_decode_cert(Leaf, otp)).
+
+extensions(#'OTPCertificate'{tbsCertificate = #'OTPTBSCertificate'{extensions = Extensions}}) ->
     case Extensions of
         asn1_NOVALUE -> [];
         _ -> Extensions
