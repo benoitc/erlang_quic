@@ -66,6 +66,9 @@ All notable changes to this project will be documented in this file.
   without limit, so a connection could fall far behind and the node
   could run out of memory. The bound now applies to every datagram the
   listener routes, and past twice the bound nothing more is queued.
+- With `address_validation => always`, an Initial whose Token field
+  could not be read skipped the Retry and started a connection that
+  waited out its handshake timeout. Such an Initial is now dropped.
 
 ## [3.3.2] - 2026-11-23
 

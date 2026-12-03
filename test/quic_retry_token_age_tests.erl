@@ -2,7 +2,8 @@
 %%%
 %%% A client echoes a Retry token at once, so a server accepts one only
 %%% for a short time (RFC 9000 Section 8.1.3). NEW_TOKEN tokens keep the
-%%% configured lifetime.
+%%% configured lifetime. An Initial whose Token field cannot be read gets
+%%% neither a Retry nor a connection.
 
 -module(quic_retry_token_age_tests).
 
@@ -20,6 +21,16 @@ fresh_retry_token_accepted_test() ->
 old_retry_token_refused_test() ->
     Token = quic_address_token:encode_retry(?SECRET, ?ADDR, <<"odcid123">>, now_ms() - 60000),
     ?assertMatch({send_retry, _, _}, decide(Token)).
+
+unreadable_token_dropped_test() ->
+    <<Head:23/binary, _/binary>> = initial(<<>>),
+    Overlong = <<Head/binary, 16#7f, 16#ff, 0:(1200 * 8)>>,
+    ?assertEqual(
+        drop,
+        quic_listener:decide_address_validation(
+            Overlong, ?QUIC_VERSION_1, ?ADDR, ?SECRET, always, ?MAX_AGE
+        )
+    ).
 
 decide(Token) ->
     quic_listener:decide_address_validation(
