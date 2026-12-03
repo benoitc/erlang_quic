@@ -89,7 +89,8 @@ on `inet6`, `{ip, _}` or `{ifaddr, _}`.
 | `pool_size` | integer | 1 | Number of listener processes |
 | `connection_handler` | function | - | Callback for new connections: returns `{ok, OwnerPid}`, or `{error, Reason}` to decline; a declined client is answered with CONNECTION_REFUSED |
 | `alpn_handler` | fun/2 | - | Picks each connection's owner by the negotiated ALPN; see below |
-| `max_connections` | integer or `infinity` | `infinity` | Cap on concurrent connections; a client past it is answered with CONNECTION_REFUSED |
+| `max_connections` | integer or `infinity` | `infinity` | Cap on concurrent connections; a client past it is answered with CONNECTION_REFUSED. Connections whose client address is not yet validated do not count against a client whose address is |
+| `max_unvalidated_connections` | integer or `infinity` | 1024 | Per listener, connections whose client address is not yet validated (RFC 9000 Section 8.1) past which a client without a token is sent a Retry, whatever `address_validation` says |
 
 A refused client gets CONNECTION_CLOSE in an Initial packet and stops at
 once instead of waiting for its handshake timeout (RFC 9000 Section
