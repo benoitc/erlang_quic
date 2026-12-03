@@ -27,6 +27,13 @@ All notable changes to this project will be documented in this file.
   connection that never hibernates kept it for as long as it lived.
   With `infinity` an idle connection's heap is now a few KiB.
 
+### Fixed
+- The 32 MiB limit on stream data a connection holds for reassembly
+  did not count a chunk that replaced a shorter one at the same
+  offset, so a peer could make a connection hold far more than the
+  limit. Such a chunk is now counted, and the connection is closed
+  with FLOW_CONTROL_ERROR when it would pass the limit.
+
 ## [3.3.2] - 2026-11-23
 
 ### Added
