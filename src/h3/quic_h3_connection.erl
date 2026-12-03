@@ -3858,7 +3858,7 @@ live_requests(Q, #state{streams = Streams}) ->
 %% WebTransport draft-17 §7.1: stream headers depend on the draft the
 %% client's SETTINGS select, so the streams wait for them.
 hold_stream_data(StreamId, Data, Fin, #state{held_bytes = Bytes} = State) ->
-    case Bytes + byte_size(Data) > State#state.max_buffered_body of
+    case Bytes + charge(Data) > State#state.max_buffered_body of
         true ->
             {error, {connection_error, ?H3_EXCESSIVE_LOAD, <<"streams held before SETTINGS">>},
                 State};
@@ -3866,7 +3866,7 @@ hold_stream_data(StreamId, Data, Fin, #state{held_bytes = Bytes} = State) ->
             {ok, State#state{
                 held_streams = (State#state.held_streams)#{StreamId => true},
                 held_data = [{StreamId, Data, Fin} | State#state.held_data],
-                held_bytes = Bytes + byte_size(Data)
+                held_bytes = Bytes + charge(Data)
             }}
     end.
 
@@ -3891,7 +3891,7 @@ drop_held_stream(StreamId, #state{held_streams = Held} = State) when is_map_key(
     State#state{
         held_streams = maps:remove(StreamId, Held),
         held_data = Kept,
-        held_bytes = lists:sum([byte_size(D) || {_, D, _} <- Kept])
+        held_bytes = lists:sum([charge(D) || {_, D, _} <- Kept])
     };
 drop_held_stream(_StreamId, State) ->
     State.
