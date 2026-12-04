@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- With `defer_requests_until_settings` and a `stream_type_handler`, what
+  a server holds for streams that arrive before the client's SETTINGS
+  was counted against `max_buffered_body` by payload alone, so many
+  small pieces could make one connection hold many times the limit.
+  Each held piece is now counted with the cost of keeping it, as the
+  request body buffer already was.
+
 ## [3.3.2] - 2026-11-23
 
 ### Added
