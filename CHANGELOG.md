@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- With `defer_requests_until_settings`, a request the client reset
+  before its SETTINGS arrived stayed queued and its handler ran once
+  they did, so a client that withheld SETTINGS could make the server
+  queue any number of requests. Such a request is now dropped, and the
+  queue holds no more requests than the client's stream limit.
+
 ## [3.3.2] - 2026-11-23
 
 ### Added
