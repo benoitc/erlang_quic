@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- With `address_validation => always`, an Initial whose Token field
+  could not be read skipped the Retry and started a connection that
+  waited out its handshake timeout. Such an Initial is now dropped.
+
 ## [3.3.2] - 2026-11-23
 
 ### Added
