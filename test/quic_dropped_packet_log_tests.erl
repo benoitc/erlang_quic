@@ -1,8 +1,8 @@
 %%% -*- erlang -*-
 %%%
 %%% Packets the spec says to drop (RFC 9000 Sections 17.2 and 17.2.5.1,
-%%% RFC 9001 Section 4.9) are dropped without a warning, and the warning
-%%% for a packet that fails to decrypt carries no stateless reset token.
+%%% RFC 9001 Sections 4.9 and 5.5) are dropped without a warning, and the
+%%% log of a packet that fails to decrypt carries no stateless reset token.
 
 -module(quic_dropped_packet_log_tests).
 
@@ -50,19 +50,43 @@ server_drops_zero_rtt_without_keys_without_warning_test() ->
     ?assertEqual(undefined, S#state.close_reason),
     ?assertEqual([], warnings()).
 
-undecryptable_packet_still_warns_test() ->
-    S0 = client(),
+undecryptable_packet_logged_at_debug_test() ->
+    S0 = quic_connection_test_support:state_with_pn_app(client(), 0),
     _ = captured(fun() -> handle(<<16#41, ?SCID/binary, 0:(40 * 8)>>, S0) end),
-    ?assertMatch([packet_decode_decrypt_failed], warnings()).
+    receive
+        {logged, debug, packet_decode_decrypt_failed, _} -> ok
+    after 0 -> ?assert(false)
+    end,
+    ?assertEqual([], warnings()).
 
-decrypt_warning_names_peer_cids_without_reset_tokens_test() ->
+%% The log of a packet that cannot be parsed is the same size whatever
+%% the packet's.
+unparsable_packet_log_is_bounded_test() ->
+    [{Level, Small}, {_, Large}] = [unparsable_packet_report(Size) || Size <- [300, 1200]],
+    ?assertEqual([], [B || B <- leaves(maps:get(reason, Large)), is_binary(B)]),
+    ?assertEqual(erlang:external_size(Small), erlang:external_size(Large)),
+    ?assertEqual(debug, Level).
+
+unparsable_packet_report(Size) ->
+    S0 = server(),
+    _ = captured(fun() -> handle(bad_token_length_initial(Size), S0) end),
+    receive
+        {logged, Level, packet_decode_decrypt_failed, R} -> {Level, R}
+    after 0 -> error(not_logged)
+    end.
+
+leaves(T) when is_tuple(T) -> lists:flatmap(fun leaves/1, tuple_to_list(T));
+leaves(L) when is_list(L) -> lists:flatmap(fun leaves/1, L);
+leaves(T) -> [T].
+
+decrypt_log_names_peer_cids_without_reset_tokens_test() ->
     Token = binary:copy(<<16#AB>>, 16),
-    S0 = (client())#state{
+    S0 = (quic_connection_test_support:state_with_pn_app(client(), 0))#state{
         cid_pool_state = quic_cid:set_initial_peer_cid(quic_cid:new(?SCID, 2), ?ODCID, Token)
     },
     _ = captured(fun() -> handle(<<16#41, ?SCID/binary, 0:(40 * 8)>>, S0) end),
     receive
-        {logged, warning, packet_decode_decrypt_failed, R} ->
+        {logged, debug, packet_decode_decrypt_failed, R} ->
             Text = lists:flatten(io_lib:format("~p", [R])),
             ?assertEqual(nomatch, string:find(Text, quic_connection:binhex(Token))),
             ?assertEqual([{0, quic_connection:binhex(?ODCID)}], maps:get(peer_cids, R))
@@ -142,6 +166,10 @@ client() ->
 
 cid(Len) ->
     binary:copy(<<$c>>, Len).
+
+bad_token_length_initial(Size) ->
+    Header = <<16#C0, ?QUIC_VERSION_1:32, 8, ?SCID/binary, 8, (cid(8))/binary, 1:2, 16383:14>>,
+    <<Header/binary, (binary:copy(<<16#5A>>, Size - byte_size(Header)))/binary>>.
 
 retry(RetrySCID) ->
     quic_packet:encode_retry(?ODCID, ?SCID, RetrySCID, <<"token">>, ?QUIC_VERSION_1).
