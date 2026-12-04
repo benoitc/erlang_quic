@@ -7411,6 +7411,13 @@ process_frame(
                     end
             end
     end;
+%% A repeated STOP_SENDING changes nothing (RFC 9000 Sections 3.1 and 3.5).
+process_frame(
+    app,
+    {stop_sending, StreamId, _ErrorCode},
+    #state{streams = Streams} = State
+) when (map_get(StreamId, Streams))#stream_state.stop_sending_received ->
+    State;
 %% STOP_SENDING: Peer wants us to stop sending on a stream
 %% RFC 9000 Section 19.5
 process_frame(
@@ -7437,6 +7444,7 @@ process_frame(
                                     StreamId,
                                     Stream#stream_state{
                                         state = stopped,
+                                        stop_sending_received = true,
                                         % Clear queued data
                                         send_buffer = []
                                     },
@@ -7445,7 +7453,13 @@ process_frame(
                             error ->
                                 Owner ! {quic, self(), {stream_opened, StreamId}},
                                 NewStream = new_peer_stream(StreamId, State),
-                                maps:put(StreamId, NewStream#stream_state{state = stopped}, Streams)
+                                maps:put(
+                                    StreamId,
+                                    NewStream#stream_state{
+                                        state = stopped, stop_sending_received = true
+                                    },
+                                    Streams
+                                )
                         end,
                     %% Notify owner - they should stop sending and may send RESET_STREAM
                     Owner ! {quic, self(), {stop_sending, StreamId, ErrorCode}},
@@ -9986,7 +10000,9 @@ release_withheld_credit(#state{credit_withheld = Withheld} = State) ->
         State#state{credit_withheld = sets:new([{version, 2}])},
         Withheld
     ),
-    conn_grant(State1).
+    State2 = streams_grant(bidi, State1),
+    State3 = streams_grant(uni, State2),
+    conn_grant(State3).
 
 %% MAX_DATA when the connection's headroom (limit - received) falls under
 %% half the window. The new limit is anchored on what readers have taken:
@@ -11234,26 +11250,38 @@ peer_recv_flow(_State) -> auto.
 peer_send_limit(uni_peer_initiated, _State) -> 0;
 peer_send_limit(Kind, State) -> get_peer_stream_limit(Kind, State).
 
-credit_peer_on_reclaim(StreamId, Role, State) ->
-    #state{streams_reclaimed = {Bidi, Uni}, streams_credit_step = {BidiStep, UniStep}} = State,
+credit_peer_on_reclaim(StreamId, Role, #state{streams_reclaimed = {Bidi, Uni}} = State) ->
     case stream_class(StreamId, Role) of
-        {bidi, peer} when Bidi + 1 >= BidiStep ->
-            N = State#state.max_streams_bidi_local + Bidi + 1,
-            send_frame({max_streams, bidi, N}, State#state{
-                max_streams_bidi_local = N, streams_reclaimed = {0, Uni}
-            });
-        {bidi, peer} ->
-            State#state{streams_reclaimed = {Bidi + 1, Uni}};
-        {uni, peer} when Uni + 1 >= UniStep ->
-            N = State#state.max_streams_uni_local + Uni + 1,
-            send_frame({max_streams, uni, N}, State#state{
-                max_streams_uni_local = N, streams_reclaimed = {Bidi, 0}
-            });
-        {uni, peer} ->
-            State#state{streams_reclaimed = {Bidi, Uni + 1}};
-        _ ->
-            State
+        {bidi, peer} -> streams_grant(bidi, State#state{streams_reclaimed = {Bidi + 1, Uni}});
+        {uni, peer} -> streams_grant(uni, State#state{streams_reclaimed = {Bidi, Uni + 1}});
+        _ -> State
     end.
+
+%% MAX_STREAMS once a step of reclaimed streams has piled up, unless the
+%% owner is behind; the count waits in streams_reclaimed until it is not.
+streams_grant(Dir, State) ->
+    #state{streams_reclaimed = {Bidi, Uni}, streams_credit_step = {BidiStep, UniStep}} = State,
+    Due =
+        case Dir of
+            bidi -> Bidi >= BidiStep;
+            uni -> Uni >= UniStep
+        end,
+    case Due andalso credit_allowed(State) of
+        false -> State;
+        {false, State1} -> State1;
+        {true, State1} -> send_streams_credit(Dir, State1)
+    end.
+
+send_streams_credit(bidi, #state{streams_reclaimed = {Bidi, Uni}} = State) ->
+    N = State#state.max_streams_bidi_local + Bidi,
+    send_frame({max_streams, bidi, N}, State#state{
+        max_streams_bidi_local = N, streams_reclaimed = {0, Uni}
+    });
+send_streams_credit(uni, #state{streams_reclaimed = {Bidi, Uni}} = State) ->
+    N = State#state.max_streams_uni_local + Uni,
+    send_frame({max_streams, uni, N}, State#state{
+        max_streams_uni_local = N, streams_reclaimed = {Bidi, 0}
+    }).
 
 streams_credit_step(Opts) ->
     Bidi = maps:get(max_streams_bidi, Opts, ?DEFAULT_MAX_STREAMS_BIDI),
