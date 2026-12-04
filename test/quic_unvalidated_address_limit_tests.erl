@@ -168,6 +168,37 @@ holds_data_to_a_second_address_during_the_handshake_test() ->
         ?assertEqual([], recv_all(Sock))
     end).
 
+handshake_packets_to_a_new_address_stay_within_three_times_received_test() ->
+    with_peer(fun(Peer, Sock) ->
+        S1 = hs_recv(1, 100, Peer, hs_sending(handshaking())),
+        S2 = send_crypto(S1),
+        ?assertEqual(Peer, S2#state.remote_addr),
+        ?assert(lists:sum([byte_size(D) || D <- recv_all(Sock)]) =< 300),
+        _ = hs_recv(2, 1200, Peer, S2),
+        ?assert(lists:any(fun(D) -> byte_size(D) > 1000 end, recv_all(Sock)))
+    end).
+
+budget_from_the_first_address_does_not_cover_a_new_one_test() ->
+    with_peer(fun(Peer, Sock) ->
+        #state{hs = Hs} = S0 = hs_sending(handshaking()),
+        S1 = hs_recv(1, 100, Peer, S0#state{hs = Hs#hs{address_validated = false, amp_rx = 5000}}),
+        _ = send_crypto(S1),
+        ?assert(lists:sum([byte_size(D) || D <- recv_all(Sock)]) =< 300)
+    end).
+
+validated_connection_stays_put_without_a_path_to_validate_test() ->
+    S = (handshaking())#state{app_keys = undefined},
+    ?assertEqual(
+        ?OLD, (quic_connection:challenge_handshake_peer(?SPOOFED, 1200, S))#state.remote_addr
+    ).
+
+send_crypto(State) ->
+    Frame = {crypto, 0, binary:copy(<<"c">>, 1000)},
+    quic_connection:send_handshake_packet(quic_frame:encode(Frame), [Frame], State).
+
+hs_sending(#state{hs = Hs} = State) ->
+    State#state{hs = Hs#hs{pn_handshake = #pn_space{next_pn = 0}}}.
+
 hs_recv(PN, Size, From, State) ->
     quic_connection:handle_packet(From, packet(PN, ping, Size, State), State).
 

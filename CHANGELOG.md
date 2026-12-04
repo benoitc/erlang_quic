@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- A server whose client moved to a new address during the handshake
+  sent its Initial and Handshake packets there without limit once the
+  client's first address had been validated. Until the new address is
+  validated the server now sends it at most three times what it
+  received from it, as it already did for 1-RTT packets (RFC 9000
+  Sections 8.1 and 9.3.1). A client whose address was validated by a
+  token no longer has the server follow it to another address before
+  the server can challenge that address.
+
 ## [3.3.2] - 2026-11-23
 
 ### Added
