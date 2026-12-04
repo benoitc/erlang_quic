@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Nothing bounded the connections a listener kept for clients that had
+  not yet proved their address (RFC 9000 Section 8.1). Each lasted until
+  its handshake timed out, and with `max_connections` set they counted
+  against it, so they could keep other clients out. Past 1024 such
+  connections per listener (the new `max_unvalidated_connections`
+  option), a client without a token now gets a Retry (RFC 9000 Section
+  8.1.2) even with `address_validation => never`, and these connections
+  no longer count against `max_connections` for a client whose address
+  is validated.
+
 ## [3.3.2] - 2026-11-23
 
 ### Added

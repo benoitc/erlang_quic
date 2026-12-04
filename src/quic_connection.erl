@@ -5001,8 +5001,15 @@ register_now({Space, PN, Size, Frames, AckEliciting, true}, Now, State) ->
 %% Mark the peer address validated once a server decrypts a Handshake
 %% packet from it (RFC 9000 §8.1) — lifts the amplification limit.
 amp_mark_validated(
-    handshake, #state{cfg = #conn_cfg{role = server}, hs = #hs{address_validated = false}} = State
+    handshake,
+    #state{
+        cfg = #conn_cfg{role = server, listener = Listener}, hs = #hs{address_validated = false}
+    } = State
 ) ->
+    case is_pid(Listener) of
+        true -> quic_listener:address_validated(Listener, self());
+        false -> ok
+    end,
     State#state{hs = (State#state.hs)#hs{address_validated = true}};
 amp_mark_validated(_Type, State) ->
     State.

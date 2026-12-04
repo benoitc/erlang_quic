@@ -109,6 +109,7 @@
     get_connections/1,
     register_cid/3,
     retire_cid/2,
+    address_validated/2,
     has_auth_method/1,
     validate_reset_secret/1,
     validate_lb_config/1
@@ -138,6 +139,9 @@
 %% How long a stopping listener waits for its connections to close.
 -define(CLOSE_CONNECTIONS_MS, 1000).
 -define(RETRY_TOKEN_MAX_AGE_MS, 10000).
+%% Connections whose client address is not yet validated (RFC 9000
+%% Section 8.1) past which a client without a token gets a Retry.
+-define(DEFAULT_MAX_UNVALIDATED_CONNECTIONS, 1024).
 
 -define(QUIC_LOG_META, #{
     domain => [erlang_quic, listener], report_cb => fun quic_log:format_report/2
@@ -187,6 +191,10 @@
     %% Pid -> Connection ID, for the connections this listener started,
     %% so an exit deletes by key instead of scanning `connections'
     cid_index :: ets:tid(),
+    %% The connections this listener started whose client address is not
+    %% yet validated
+    unvalidated :: ets:tid(),
+    max_unvalidated = ?DEFAULT_MAX_UNVALIDATED_CONNECTIONS :: non_neg_integer() | infinity,
     tickets_table :: ets:tid(),
     %% Whether this listener owns the ETS tables (false in pool mode)
     owns_tables = true :: boolean(),
@@ -277,6 +285,12 @@ register_cid(Listener, CID, ConnPid) ->
 -spec retire_cid(pid(), binary()) -> ok.
 retire_cid(Listener, CID) ->
     gen_server:cast(Listener, {retire_cid, CID}).
+
+%% @doc Called by a connection once it has validated its client's
+%% address (RFC 9000 Section 8.1).
+-spec address_validated(pid(), pid()) -> ok.
+address_validated(Listener, ConnPid) ->
+    gen_server:cast(Listener, {address_validated, ConnPid}).
 
 %%====================================================================
 %% gen_server callbacks
@@ -468,6 +482,10 @@ handle_continue(discover_manager, {Socket, SocketState, Backend, Opts, Preferred
         },
         connections = ConnTab,
         cid_index = ets:new(quic_cid_index, [bag, private | IndexOpts]),
+        unvalidated = ets:new(quic_unvalidated, [set, private]),
+        max_unvalidated = maps:get(
+            max_unvalidated_connections, Opts, ?DEFAULT_MAX_UNVALIDATED_CONNECTIONS
+        ),
         tickets_table = TicketTab,
         owns_tables = OwnsTables,
         reset_secret = ResetSecret,
@@ -607,6 +625,9 @@ handle_cast({retire_cid, CID}, #listener_state{connections = Conns, cid_index = 
         [{CID, ConnPid}] -> ets:delete_object(Index, {ConnPid, CID});
         [] -> ok
     end,
+    {noreply, State};
+handle_cast({address_validated, ConnPid}, #listener_state{unvalidated = Unvalidated} = State) ->
+    ets:delete(Unvalidated, ConnPid),
     {noreply, State};
 handle_cast(_Msg, State) ->
     {noreply, State}.
@@ -1067,7 +1088,10 @@ add_cid(CID, ConnPid, #listener_state{connections = Conns, cid_index = Index}) -
     ets:insert(Index, {ConnPid, CID}).
 
 %% Remove all CIDs associated with this connection
-cleanup_connection(Pid, #listener_state{connections = Conns, cid_index = Index}) ->
+cleanup_connection(Pid, #listener_state{
+    connections = Conns, cid_index = Index, unvalidated = Unvalidated
+}) ->
+    ets:delete(Unvalidated, Pid),
     lists:foreach(fun({_, CID}) -> ets:delete_object(Conns, {CID, Pid}) end, ets:take(Index, Pid)).
 
 %% Use provided ETS table or create new one for connection tracking
@@ -1252,7 +1276,17 @@ create_connection(
     } = State
 ) ->
     {IP, Port} = RemoteAddr,
-    case decide_address_validation(Packet, Version, RemoteAddr, ResetSecret, Policy, MaxAge) of
+    %% Busy, a client without a token gets a Retry rather than a
+    %% connection, unless it would be refused once validated anyway.
+    Busy =
+        (unvalidated_limit_reached(State) orelse connection_limit_reached(false, State)) andalso
+            not connection_limit_reached(true, State),
+    Policy1 =
+        case Busy of
+            true -> always;
+            false -> Policy
+        end,
+    case decide_address_validation(Packet, Version, RemoteAddr, ResetSecret, Policy1, MaxAge) of
         {send_retry, ClientSCID, RetryToken} ->
             %% Fresh server-chosen CID the client must use as DCID on
             %% its next Initial.
@@ -1266,6 +1300,8 @@ create_connection(
             ),
             send_packet(Socket, SocketState, Backend, IP, Port, RetryPacket),
             ok;
+        spawn_unvalidated when Busy ->
+            ok;
         spawn_unvalidated ->
             %% No Retry: the client's DCID is the original; no retry SCID.
             spawn_with_limit(false, DCID, undefined, Packet, DCID, Version, RemoteAddr, State);
@@ -1274,7 +1310,7 @@ create_connection(
     end.
 
 spawn_with_limit(Validated, OrigDCID, RetrySCID, Packet, DCID, Version, RemoteAddr, State) ->
-    case connection_limit_reached(State) of
+    case connection_limit_reached(Validated, State) of
         true ->
             ?LOG_DEBUG(#{what => connection_limit_reached}, ?QUIC_LOG_META),
             send_refusal(?QUIC_CONNECTION_REFUSED, Packet, DCID, Version, RemoteAddr, State);
@@ -1287,13 +1323,25 @@ spawn_with_limit(Validated, OrigDCID, RetrySCID, Packet, DCID, Version, RemoteAd
 %% Optional cap on concurrent connections (`max_connections' option,
 %% default `infinity'). The routing table holds the DCID + server CID
 %% pair per connection, so size div 2 approximates the connection count.
-connection_limit_reached(#listener_state{connections = Conns, opts = Opts}) ->
+%% A client with a validated address competes only with the other
+%% validated connections, so connections that never validate cannot
+%% hold the cap.
+connection_limit_reached(Validated, #listener_state{
+    connections = Conns, unvalidated = Unvalidated, opts = Opts
+}) ->
     case maps:get(max_connections, Opts, infinity) of
         infinity ->
             false;
+        Max when is_integer(Max), Validated ->
+            (ets:info(Conns, size) div 2) - ets:info(Unvalidated, size) >= Max;
         Max when is_integer(Max) ->
             (ets:info(Conns, size) div 2) >= Max
     end.
+
+unvalidated_limit_reached(#listener_state{max_unvalidated = infinity}) ->
+    false;
+unvalidated_limit_reached(#listener_state{unvalidated = Unvalidated, max_unvalidated = Max}) ->
+    ets:info(Unvalidated, size) >= Max.
 
 create_connection_unconditional(
     Validated,
@@ -1389,6 +1437,10 @@ create_connection_unconditional(
             %% Register connection ID
             add_cid(DCID, ConnPid, State),
             add_cid(ServerCID, ConnPid, State),
+            case Validated of
+                true -> ok;
+                false -> ets:insert(State#listener_state.unvalidated, {ConnPid})
+            end,
 
             %% The handler runs before the connection sees the packet, so
             %% ownership has moved before the handshake can complete.
@@ -1562,15 +1614,27 @@ handle_unknown_packet(
 %% Long Header off and inspects the Token field.
 %%
 %% Returns:
-%%   spawn_unvalidated — policy is `never' or token was missing on a
-%%     `never' server; pass through.
+%%   spawn_unvalidated — policy is `never' and the Initial carries no
+%%     valid Retry token; pass through.
 %%   spawn_validated   — token present + signature + addr + freshness
 %%     all validated; connection is exempt from re-validation.
 %%   {send_retry, ClientSCID, Token} — emit a Retry addressed back to
 %%     ClientSCID (which we took from the Initial's SCID) carrying
 %%     Token for the client to echo back.
-decide_address_validation(_Packet, _Version, _Addr, _Secret, never, _MaxAge) ->
-    spawn_unvalidated;
+decide_address_validation(Packet, _Version, Addr, Secret, never, MaxAge) ->
+    %% A `never' listener sends a Retry while it is busy, and the client
+    %% comes back with the token after it may have stopped being busy.
+    case parse_initial_token(Packet) of
+        {ok, Token, _ClientSCID, RetriedDCID} when Token =/= <<>> ->
+            case validate_initial_token(Secret, Token, Addr, MaxAge) of
+                {ok, #{kind := retry, odcid := OrigDCID}} ->
+                    {spawn_validated, OrigDCID, RetriedDCID};
+                _ ->
+                    spawn_unvalidated
+            end;
+        _ ->
+            spawn_unvalidated
+    end;
 decide_address_validation(Packet, _Version, Addr, Secret, always, MaxAge) ->
     case parse_initial_token(Packet) of
         {ok, <<>>, ClientSCID, ODCID} ->
