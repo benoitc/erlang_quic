@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- With `socket_backend => socket`, a listener that fell behind kept
+  queueing every datagram it read, and a burst of Initials for new
+  connections could leave it unable to accept or route anything long
+  after the burst ended. While it is behind it now drops datagrams that
+  would start new connections and keeps routing those for existing
+  ones; far behind, it drops all datagrams until it has caught up.
+
 ## [3.3.2] - 2026-11-23
 
 ### Added
