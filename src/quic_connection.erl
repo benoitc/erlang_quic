@@ -4351,8 +4351,14 @@ hold_frame(Frame, #state{ctrl_queue = {_, Q}} = State) when
         false -> enqueue_ctrl(Frame, State)
     end;
 %% Not sent yet, so not a repeat: the one PATH_RESPONSE still goes out.
-hold_frame({path_response, _} = Frame, State) ->
-    enqueue_ctrl(Frame, State);
+%% Only the two latest are held.
+hold_frame({path_response, _} = Frame, #state{ctrl_queue = {Held, Q}} = State) ->
+    case [F || {path_response, _} = F <- queue:to_list(Q)] of
+        [Oldest, _ | _] ->
+            enqueue_ctrl(Frame, State#state{ctrl_queue = {Held - 1, queue:delete(Oldest, Q)}});
+        _ ->
+            enqueue_ctrl(Frame, State)
+    end;
 hold_frame(Frame, State) ->
     case quic_loss:retransmittable_frames([Frame]) of
         [] -> State;
@@ -5333,11 +5339,10 @@ fold_opened_finish(State1, N, Elicited) ->
 opened_frames({raw, Plain}, State) ->
     decode_and_process_streaming(app, Plain, State);
 opened_frames(Frames, State) when is_list(Frames) ->
-    {ok,
-        lists:foldl(
-            fun(F, S) -> process_frame_track_probing(app, F, S) end, State, Frames
-        ),
-        Frames}.
+    NewState = lists:foldl(
+        fun(F, S) -> process_frame_track_probing(app, F, S) end, State, Frames
+    ),
+    {ok, packet_done(NewState), Frames}.
 
 %% Textbook bulk train: every packet in the run carries exactly one
 %% stream frame, all for the same stream, offsets contiguous, no FIN,
@@ -5681,7 +5686,7 @@ handle_packet_loop(Data, State) ->
             }),
 
             bump(?C_PACKETS_RECEIVED, 1, NewState),
-            State1 = process_frames_noreenbl(Type, Frames, NewState),
+            State1 = packet_done(process_frames_noreenbl(Type, Frames, NewState)),
             ?QLOG_EMIT_FRAMES_PROCESSED((State1#state.cfg)#conn_cfg.qlog_ctx, Frames),
             State2 = server_schedule_0rtt_discard(
                 Type,
@@ -6664,7 +6669,12 @@ process_frames_noreenbl(Level, [Frame | Rest], State) ->
 %% Returns {ok, State, FrameList} where FrameList is accumulated for qlog/ACK tracking
 %% This is more efficient than decode_all + process_frames for typical packets
 decode_and_process_streaming(Level, Plaintext, State) ->
-    decode_and_process_streaming(Level, Plaintext, State, []).
+    {ok, NewState, Frames} = decode_and_process_streaming(Level, Plaintext, State, []),
+    {ok, packet_done(NewState), Frames}.
+
+%% path_answered is false between packets.
+packet_done(#state{path_answered = true} = State) -> State#state{path_answered = false};
+packet_done(State) -> State.
 
 decode_and_process_streaming(Level, <<>>, State, []) ->
     %% RFC 9000 Section 12.4: a packet with zero frames is a PROTOCOL_VIOLATION.
@@ -7187,16 +7197,22 @@ process_frame(Level, {max_streams, Dir, _}, State) when Level =/= app ->
 %% PATH_CHALLENGE: Peer is probing the path, respond with PATH_RESPONSE
 %% RFC 9000 Section 8.2.2: PATH_RESPONSE MUST be sent on the path where the
 %% PATH_CHALLENGE was received (to the source address of that packet).
+%% A peer sends one PATH_CHALLENGE per packet (Section 8.2.1), so only the
+%% first in a packet is answered.
+process_frame(app, {path_challenge, _}, #state{path_answered = true} = State) ->
+    State;
 process_frame(
     app,
     {path_challenge, ChallengeData},
-    #state{cfg = #conn_cfg{role = server}, current_packet_source = {_, _} = SourceAddr} = State
+    #state{cfg = #conn_cfg{role = server}, current_packet_source = {_, _} = SourceAddr} = State0
 ) ->
+    State = State0#state{path_answered = true},
     case on_current_path(SourceAddr, State) of
         true -> send_path_response_to_addr(SourceAddr, ChallengeData, State);
         false -> answer_probe_on_new_path(SourceAddr, ChallengeData, State)
     end;
-process_frame(app, {path_challenge, ChallengeData}, State) ->
+process_frame(app, {path_challenge, ChallengeData}, State0) ->
+    State = State0#state{path_answered = true},
     %% Send PATH_RESPONSE to the address that sent the PATH_CHALLENGE
     SourceAddr = State#state.current_packet_source,
     case SourceAddr of
@@ -15978,9 +15994,22 @@ add_short_challenge(Data, Short) ->
     #state{}
 ) -> #state{}.
 send_path_response_to_addr(Addr, ResponseData, #state{current_packet_via = Via} = State) ->
-    send_path_frames(
-        Addr, Via, addr_dcid(Addr, Via, State), [{path_response, ResponseData}], State
-    ).
+    Frames = [{path_response, ResponseData}],
+    case on_path(Addr, Via, State) of
+        true -> send_path_response_in_flight(Addr, Via, Frames, State);
+        false -> send_path_frames(Addr, Via, addr_dcid(Addr, Via, State), Frames, State)
+    end.
+
+%% On the current path the answer is in flight like any other packet
+%% (RFC 9002 Sections 2 and 7), and waits for the window.
+send_path_response_in_flight(Addr, Via, Frames, State0) ->
+    case admit_in_flight(1200 - ?PACKET_OVERHEAD, State0) of
+        {ok, State1, CCState} ->
+            State = State1#state{cc_state = CCState},
+            send_path_frames(Addr, Via, addr_dcid(Addr, Via, State), Frames, true, State);
+        {blocked, State1} ->
+            hold_frames(Frames, State1)
+    end.
 
 on_current_path(Addr, #state{current_packet_via = Via} = State) ->
     on_path(Addr, Via, State).
@@ -16069,11 +16098,15 @@ is_path(_Addr, _Via, _Path) -> false.
 
 %% One 1-RTT packet of path frames to Addr through the socket of path
 %% Via, padded to 1200 bytes (RFC 9000 Section 8.2.1).
+send_path_frames(Addr, Via, DCID, Frames, State) ->
+    send_path_frames(Addr, Via, DCID, Frames, false, State).
+
 send_path_frames(
     {IP, Port},
     Via,
     DCID,
     Frames,
+    InFlight,
     #state{
         app_keys = AppKeys,
         pn_app = PNSpace,
@@ -16103,7 +16136,7 @@ send_path_frames(
             PacketSize = byte_size(Packet),
             case PacketSize =< Room andalso send_packet_via(Via, IP, Port, Packet, State) of
                 ok ->
-                    charge_pending_path(
+                    State1 = charge_pending_path(
                         {IP, Port},
                         Via,
                         PacketSize,
@@ -16113,7 +16146,9 @@ send_path_frames(
                             PacketSize,
                             State#state{pn_app = PNSpace#pn_space{next_pn = PN + 1}}
                         )
-                    );
+                    ),
+                    Meta = {app, PN, PacketSize, Frames, true, InFlight},
+                    register_now(Meta, erlang:monotonic_time(millisecond), State1);
                 %% Over the unvalidated-address limit: not sent, like a
                 %% failed send; the peer's next probe is answered.
                 false ->
