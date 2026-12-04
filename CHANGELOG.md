@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- The CPU time spent on each CRYPTO frame grew with the number of
+  out-of-order pieces of handshake data already buffered, up to several
+  hundred times the normal cost. It no longer depends on what is
+  buffered. The limit on buffered CRYPTO data (RFC 9000 Section 7.5) is
+  unchanged.
+
 ## [3.3.2] - 2026-11-23
 
 ### Added

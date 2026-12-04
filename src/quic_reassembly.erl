@@ -17,8 +17,7 @@
 -export([
     extract_contiguous_data/2,
     trim_reassembly_buffer/2,
-    keep_longest_chunk/3,
-    reassembly_buffer_bytes/1
+    keep_longest_chunk/3
 ]).
 
 -type buffer() :: gb_trees:tree(non_neg_integer(), binary()).
@@ -108,10 +107,3 @@ unshare(Data) ->
         true -> binary:copy(Data);
         false -> Data
     end.
-
-%% @doc Total bytes held in a CRYPTO reassembly buffer.
-%%
-%% Stream buffers keep a running count instead and do not need this.
--spec reassembly_buffer_bytes(buffer()) -> non_neg_integer().
-reassembly_buffer_bytes(Buffer) ->
-    lists:foldl(fun(Data, Acc) -> Acc + byte_size(Data) end, 0, gb_trees:values(Buffer)).

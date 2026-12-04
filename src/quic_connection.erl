@@ -7916,7 +7916,7 @@ buffer_crypto_data(Level, Offset, Data, State) ->
     %% Bound out-of-order CRYPTO reassembly so a peer cannot grow memory
     %% before the handshake completes (RFC 9000 §7.5). Offsets beyond the
     %% cap can never become contiguous, so reject them too.
-    BufferedBytes = quic_reassembly:reassembly_buffer_bytes(Buffer),
+    BufferedBytes = maps:get(LevelAtom, (State#state.hs)#hs.crypto_buffered, 0),
     Overflow =
         (Offset > ?MAX_CRYPTO_BUFFER_BYTES) orelse
             ((BufferedBytes + byte_size(Data)) > ?MAX_CRYPTO_BUFFER_BYTES) orelse
@@ -7956,10 +7956,8 @@ buffer_crypto_data(Level, Offset, Data, State) ->
                 end,
             %% Add data to buffer, keeping the longer chunk if the peer
             %% already sent one at this offset.
-            {NewBuffer, _} = quic_reassembly:keep_longest_chunk(Offset, Data, Buffer),
-            NewCryptoBuffer = maps:put(LevelAtom, NewBuffer, (State0#state.hs)#hs.crypto_buffer),
-
-            State1 = State0#state{hs = (State0#state.hs)#hs{crypto_buffer = NewCryptoBuffer}},
+            {NewBuffer, Added} = quic_reassembly:keep_longest_chunk(Offset, Data, Buffer),
+            State1 = store_crypto_buffer(LevelAtom, NewBuffer, Added, State0),
 
             %% Try to process contiguous data
             process_crypto_buffer(LevelAtom, State1)
@@ -7978,15 +7976,11 @@ process_crypto_buffer(Level, State) ->
             %% Update offset and remove from buffer
             NewOffset = ExpectedOffset + byte_size(Data),
             NewBuffer = gb_trees:delete(ExpectedOffset, Buffer),
-            NewCryptoBuffer = maps:put(Level, NewBuffer, (State1#state.hs)#hs.crypto_buffer),
-            NewCryptoOffset = maps:put(Level, NewOffset, (State1#state.hs)#hs.crypto_offset),
-
-            State2 = State1#state{
+            State2 = store_crypto_buffer(Level, NewBuffer, -byte_size(Data), State1#state{
                 hs = (State1#state.hs)#hs{
-                    crypto_buffer = NewCryptoBuffer,
-                    crypto_offset = NewCryptoOffset
+                    crypto_offset = maps:put(Level, NewOffset, (State1#state.hs)#hs.crypto_offset)
                 }
-            },
+            }),
 
             case crypto_level_closed(Level, State2) of
                 true -> reject_unconsumed_crypto(Level, NewOffset, State2);
@@ -8000,17 +7994,22 @@ process_crypto_buffer(Level, State) ->
             %% the offset, then retry once. Storing the trimmed buffer also
             %% stops duplicate retransmissions from accumulating against
             %% ?MAX_CRYPTO_BUFFER_BYTES and closing a healthy connection.
-            {Trimmed, _} = quic_reassembly:trim_reassembly_buffer(Buffer, ExpectedOffset),
-            State1 = State#state{
-                hs = (State#state.hs)#hs{
-                    crypto_buffer = maps:put(Level, Trimmed, (State#state.hs)#hs.crypto_buffer)
-                }
-            },
+            {Trimmed, Removed} = quic_reassembly:trim_reassembly_buffer(Buffer, ExpectedOffset),
+            State1 = store_crypto_buffer(Level, Trimmed, -Removed, State),
             case gb_trees:is_defined(ExpectedOffset, Trimmed) of
                 true -> process_crypto_buffer(Level, State1);
                 false -> State1
             end
     end.
+
+store_crypto_buffer(Level, Buffer, Delta, #state{hs = HS} = State) ->
+    #hs{crypto_buffer = Buffers, crypto_buffered = Buffered} = HS,
+    State#state{
+        hs = HS#hs{
+            crypto_buffer = maps:put(Level, Buffer, Buffers),
+            crypto_buffered = maps:update_with(Level, fun(B) -> B + Delta end, Delta, Buffered)
+        }
+    }.
 
 reject_unconsumed_crypto(Level, Offset, State) ->
     Buffer = maps:get(Level, (State#state.hs)#hs.crypto_buffer),
