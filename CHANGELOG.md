@@ -59,6 +59,14 @@ All notable changes to this project will be documented in this file.
   a loss streak.
 
 ### Fixed
+- An HTTP/3 server that sent GOAWAY still served requests the client
+  opened at or above the identifier it named, and the identifier was
+  always 4, whatever requests it had taken. The GOAWAY now names the
+  stream after the last request accepted, or 0 when there was none, and
+  a later request at or above it is reset with H3_REQUEST_REJECTED
+  without reaching the application, so the client knows it can retry it
+  elsewhere (RFC 9114 Section 5.2). WebTransport streams are not
+  refused.
 - An HTTP/3 connection held the start of each incomplete frame,
   other than DATA, until the rest arrived, up to 1 MiB per stream with no
   limit across streams. These bytes now count against

@@ -139,6 +139,8 @@ quic_h3_owner_is_not_told_after_goaway(Config) ->
         ?assertEqual(
             {error, stream_limit}, quic_h3:request(Conn, headers(), #{end_stream => false})
         ),
+        %% Both requests reached the server before its GOAWAY, so it serves them.
+        ServerConn = await(server_h3),
         ServerConn = await(server_h3),
         ok = quic_h3:goaway(ServerConn),
         receive
@@ -169,6 +171,8 @@ quic_h3_uni_open_is_told(Config) ->
 quic_h3_bidi_open_after_goaway_is_told(Config) ->
     with_h3(Config, #{notify_streams_available => true}, fun(Conn) ->
         [S1, S2] = [request(Conn) || _ <- [1, 2]],
+        %% Both requests reached the server before its GOAWAY, so it serves them.
+        ServerConn = await(server_h3),
         ServerConn = await(server_h3),
         ok = quic_h3:goaway(ServerConn),
         receive

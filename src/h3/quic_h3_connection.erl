@@ -201,7 +201,8 @@
 
     %% GOAWAY identifier we sent; the peer's is peer_goaway_id below.
     goaway_id :: stream_id() | undefined,
-    last_stream_id = 0 :: stream_id(),
+    %% Highest request stream a server accepted, if any.
+    last_stream_id :: stream_id() | undefined,
 
     %% Request streams: StreamId -> #h3_stream{}
     streams = #{} :: #{stream_id() => #h3_stream{}},
@@ -1700,9 +1701,7 @@ open_bidi_request_stream(
         end,
     case Role of
         server ->
-            {ok, NewState#state{
-                last_stream_id = max(StreamId, State#state.last_stream_id)
-            }};
+            {ok, accepted_request(StreamId, NewState)};
         client ->
             {ok, NewState}
     end.
@@ -2121,10 +2120,9 @@ forward_claimed_bidi_data(StreamId, Data, Fin, #state{owner = Owner}) ->
 %% original stream.
 fall_back_to_request_stream(StreamId, Combined, Fin, State) ->
     Buffers = State#state.bidi_type_buffers,
-    {ok, State1} = open_bidi_request_stream(StreamId, State#state{
+    handle_request_stream_data(StreamId, Combined, Fin, State#state{
         bidi_type_buffers = maps:remove(StreamId, Buffers)
-    }),
-    handle_request_stream_data(StreamId, Combined, Fin, State1).
+    }).
 
 %% Returns the direction a claimed stream was classified under, if any.
 claimed_stream_direction(StreamId, #state{
@@ -3113,21 +3111,45 @@ handle_cancel_push_client(
             {ok, State1}
     end.
 
-handle_request_stream_data(
-    StreamId,
-    Data,
-    Fin,
-    #state{streams = Streams, stream_buffers = Buffers} = State
-) ->
-    Stream0 =
-        case Streams of
-            #{StreamId := Known} -> Known;
-            _ -> new_request_stream(StreamId, State)
-        end,
+handle_request_stream_data(StreamId, Data, Fin, #state{streams = Streams} = State) ->
+    case Streams of
+        #{StreamId := Known} ->
+            read_request_stream(StreamId, Data, Fin, Known, State);
+        _ when ?IS_PEER_STREAM(StreamId, State) ->
+            new_peer_request(StreamId, Data, Fin, State);
+        _ ->
+            read_request_stream(StreamId, Data, Fin, new_request_stream(StreamId, State), State)
+    end.
+
+accepted_request(StreamId, #state{last_stream_id = Last} = State) when
+    Last =:= undefined; StreamId > Last
+->
+    State#state{last_stream_id = StreamId};
+accepted_request(_StreamId, State) ->
+    State.
+
+read_request_stream(StreamId, Data, Fin, Stream0, #state{stream_buffers = Buffers} = State) ->
     Stream = Stream0#h3_stream{received = Stream0#h3_stream.received + byte_size(Data)},
     Buffer = maps:get(StreamId, Buffers, <<>>),
     Combined = <<Buffer/binary, Data/binary>>,
     handle_request_stream_data(StreamId, Combined, Fin, Stream, State).
+
+%% Every request stream the peer opens starts here. RFC 9114 Section 5.2: a
+%% server that sent GOAWAY rejects the requests at or above its identifier,
+%% before anyone sees them.
+new_peer_request(StreamId, _Data, Fin, #state{role = server, goaway_id = GoawayId} = State) when
+    is_integer(GoawayId), StreamId >= GoawayId
+->
+    #state{quic_conn = QuicConn} = State,
+    _ = quic:reset_stream(QuicConn, StreamId, ?H3_REQUEST_REJECTED),
+    Fin orelse quic:stop_sending(QuicConn, StreamId, ?H3_REQUEST_REJECTED),
+    Rejected = (new_request_stream(StreamId, State))#h3_stream{state = closed, reset = not Fin},
+    {ok, store_stream(StreamId, Rejected, abandon_sections(StreamId, State))};
+new_peer_request(StreamId, Data, Fin, #state{role = server} = State) ->
+    State1 = accepted_request(StreamId, State),
+    read_request_stream(StreamId, Data, Fin, new_request_stream(StreamId, State1), State1);
+new_peer_request(StreamId, Data, Fin, State) ->
+    read_request_stream(StreamId, Data, Fin, new_request_stream(StreamId, State), State).
 
 handle_request_stream_data(StreamId, _Data, true, #h3_stream{state = closed}, State) ->
     %% The peer has finished a stream this side gave up on.
@@ -5874,8 +5896,11 @@ send_goaway(
     end.
 
 %% RFC 9114 §5.2 / §7.2.6: GOAWAY identifier marks the first stream/push that
-%% will NOT be processed. Server sends LastId + 4 (next client-initiated bidi).
-%% Client sends the next push ID it will refuse.
+%% will NOT be processed. Server sends LastId + 4 (next client-initiated bidi),
+%% or 0 when it processed no request. Client sends the next push ID it will
+%% refuse.
+goaway_id_to_send(#state{role = server, last_stream_id = undefined}) ->
+    0;
 goaway_id_to_send(#state{role = server, last_stream_id = LastId}) ->
     LastId + 4;
 goaway_id_to_send(#state{role = client, last_accepted_push_id = undefined}) ->

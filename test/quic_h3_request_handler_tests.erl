@@ -11,6 +11,7 @@
 -include_lib("eunit/include/eunit.hrl").
 
 -define(REQUEST_CANCELLED, 16#010c).
+-define(REQUEST_REJECTED, 16#010b).
 
 setup() ->
     meck:new(quic, [passthrough]),
@@ -147,15 +148,108 @@ finished_request_keeps_its_handler_test_() ->
     end}.
 
 %%====================================================================
+%% GOAWAY (RFC 9114 Section 5.2)
+%%====================================================================
+
+goaway_without_requests_names_zero_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_server(),
+        ok = quic_h3_connection:goaway(Conn),
+        ?assertEqual(0, goaway_sent(Conn)),
+        stop(Conn, Fake)
+    end}.
+
+goaway_names_the_stream_after_the_last_request_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_server(),
+        _ = request(Conn, Fake, 0, <<"/slow">>),
+        _ = request(Conn, Fake, 8, <<"/slow">>),
+        ok = quic_h3_connection:goaway(Conn),
+        ?assertEqual(12, goaway_sent(Conn)),
+        stop(Conn, Fake)
+    end}.
+
+%% A request at or above the identifier is reset and read no further,
+%% unseen by the owner and with no handler; one below it is still served.
+request_at_or_above_goaway_is_rejected_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_server(),
+        _ = request(Conn, Fake, 0, <<"/slow">>),
+        _ = request(Conn, Fake, 8, <<"/slow">>),
+        ok = quic_h3_connection:goaway(Conn),
+        12 = goaway_sent(Conn),
+        flush_requests(),
+        Conn ! {quic, Fake, {stream_data, 12, headers_frame(<<"/slow">>, []), false}},
+        meck:wait(quic, reset_stream, ['_', 12, ?REQUEST_REJECTED], 1000),
+        meck:wait(quic, stop_sending, ['_', 12, ?REQUEST_REJECTED], 1000),
+        Conn ! {quic, Fake, {stream_data, 12, <<0, 1, $x>>, false}},
+        _ = request(Conn, Fake, 4, <<"/slow">>),
+        receive
+            {quic_h3, Conn, {request, 4, _, _, _}} -> ok
+        after 500 -> error(late_request_not_served)
+        end,
+        ?assertEqual([], flush_requests()),
+        ?assertEqual(
+            none,
+            receive
+                {handler, P} -> P
+            after 100 -> none
+            end
+        ),
+        stop(Conn, Fake)
+    end}.
+
+%% WebTransport draft-17 Section 4.7: new WebTransport streams are
+%% allowed after GOAWAY, so a claimed stream is not rejected; a request
+%% stream the claim fun leaves is.
+wt_stream_after_goaway_is_claimed_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        Claim = fun
+            (bidi, _StreamId, 16#41) -> claim;
+            (_Dir, _StreamId, _Type) -> ignore
+        end,
+        {Fake, Conn} = start_server(#{stream_type_handler => Claim}),
+        %% the session's CONNECT stream
+        _ = request(Conn, Fake, 0, <<"/slow">>),
+        ok = quic_h3_connection:goaway(Conn),
+        4 = goaway_sent(Conn),
+        Conn ! {quic, Fake, {stream_data, 8, <<16#40, 16#41, $x>>, false}},
+        receive
+            {quic_h3, Conn, {stream_type_open, bidi, 8, 16#41}} -> ok
+        after 500 -> error(not_claimed)
+        end,
+        Conn ! {quic, Fake, {stream_data, 12, headers_frame(<<"/slow">>, []), false}},
+        meck:wait(quic, reset_stream, ['_', 12, ?REQUEST_REJECTED], 1000),
+        ?assertNot(meck:called(quic, reset_stream, ['_', 8, '_'])),
+        stop(Conn, Fake)
+    end}.
+
+%%====================================================================
 %% Helpers
 %%====================================================================
 
+goaway_sent(Conn) ->
+    receive
+        {quic_h3, Conn, {goaway_sent, Id}} -> Id
+    after 500 -> error(no_goaway_sent)
+    end.
+
+%% The requests the owner was told of so far.
+flush_requests() ->
+    receive
+        {quic_h3, _, {request, StreamId, _, _, _}} -> [StreamId | flush_requests()]
+    after 0 -> []
+    end.
+
 start_server() ->
+    start_server(#{}).
+
+start_server(Opts) ->
     Self = self(),
     Handler = fun(C, StreamId, _Method, Path, _Headers) -> handle(Self, C, StreamId, Path) end,
     Fake = spawn(fun fake_quic_loop/0),
     {ok, Conn} = gen_statem:start(
-        quic_h3_connection, {server, Fake, #{handler => Handler}, Self}, []
+        quic_h3_connection, {server, Fake, Opts#{handler => Handler}, Self}, []
     ),
     Conn ! {quic, Fake, {connected, #{}}},
     wait_state(Conn, h3_connecting, 500),

@@ -2049,9 +2049,14 @@ goaway_server_sends_next_stream_test() ->
     State = make_test_state(#{role => server, last_stream_id => 4}),
     ?assertEqual(8, quic_h3_connection:goaway_id_to_send(State)).
 
-goaway_server_sends_4_when_none_processed_test() ->
+goaway_server_sends_4_after_stream_0_test() ->
     State = make_test_state(#{role => server, last_stream_id => 0}),
     ?assertEqual(4, quic_h3_connection:goaway_id_to_send(State)).
+
+%% RFC 9114 Section 5.2: zero when no request was processed.
+goaway_server_sends_0_when_none_processed_test() ->
+    State = make_test_state(#{role => server}),
+    ?assertEqual(0, quic_h3_connection:goaway_id_to_send(State)).
 
 %% Client sends the next push ID it will refuse based on the watermark of
 %% the highest validated PUSH_PROMISE; this is independent of whether the
@@ -3968,7 +3973,7 @@ make_test_state(Overrides) ->
         settings_sent => false,
         settings_received => false,
         goaway_id => undefined,
-        last_stream_id => 0,
+        last_stream_id => undefined,
         streams => #{},
         pending_response_headers => #{},
         next_stream_id => 0,

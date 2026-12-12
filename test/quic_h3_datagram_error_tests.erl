@@ -133,7 +133,7 @@ make_state(Overrides) ->
         settings_sent => false,
         settings_received => false,
         goaway_id => undefined,
-        last_stream_id => 0,
+        last_stream_id => undefined,
         streams => #{},
         pending_response_headers => #{},
         next_stream_id => 0,
