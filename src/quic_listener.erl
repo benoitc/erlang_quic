@@ -1509,10 +1509,10 @@ create_connection_unconditional(
         version => Version
     },
 
-    ?LOG_INFO(#{what => creating_connection, dcid => DCID}, ?QUIC_LOG_META),
+    ?LOG_DEBUG(#{what => creating_connection, dcid => DCID}, ?QUIC_LOG_META),
     case quic_connection:start_server(maps:merge(Opts, ConnOpts)) of
         {ok, ConnPid} ->
-            ?LOG_INFO(#{what => connection_created, conn_pid => ConnPid}, ?QUIC_LOG_META),
+            ?LOG_DEBUG(#{what => connection_created, conn_pid => ConnPid}, ?QUIC_LOG_META),
 
             %% Register connection ID
             add_cid(DCID, ConnPid, State),
@@ -1802,7 +1802,7 @@ send_packet(_Socket, SocketState, socket, IP, Port, Packet) when SocketState =/=
         {ok, _} ->
             ok;
         {error, Reason} = Err ->
-            ?LOG_WARNING(
+            ?LOG_DEBUG(
                 #{
                     what => listener_send_failed,
                     backend => socket,
@@ -1819,7 +1819,7 @@ send_packet(Socket, _SocketState, gen_udp, IP, Port, Packet) ->
         ok ->
             ok;
         {error, Reason} = Err ->
-            ?LOG_WARNING(
+            ?LOG_DEBUG(
                 #{
                     what => listener_send_failed,
                     backend => gen_udp,

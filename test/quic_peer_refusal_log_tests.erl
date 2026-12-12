@@ -93,6 +93,23 @@ a_declined_connection_is_logged_at_debug_test_() ->
     end}.
 
 %%====================================================================
+%% Accepted connections
+%%====================================================================
+
+an_accepted_connection_is_logged_at_debug_test_() ->
+    {timeout, 30, fun() ->
+        #{server := Server} = start_server(#{}),
+        try
+            {ok, Events} = captured(fun() -> client_connected(maps:get(port, Server)) end),
+            ?assertEqual([], loud(Events)),
+            ?assertMatch([_ | _], reports(creating_connection, Events)),
+            ?assertMatch([_ | _], reports(connection_created, Events))
+        after
+            stop_server(Server)
+        end
+    end}.
+
+%%====================================================================
 %% Protocol violations
 %%====================================================================
 
@@ -246,6 +263,16 @@ client_closed(Port, Extra) ->
     {ok, Conn} = quic:connect(<<"127.0.0.1">>, Port, Opts, self()),
     true = unlink(Conn),
     wait_closed(Conn).
+
+client_connected(Port) ->
+    Opts = #{alpn => [?ALPN], server_name => <<"localhost">>, verify => verify_none},
+    {ok, Conn} = quic:connect(<<"127.0.0.1">>, Port, Opts, self()),
+    receive
+        {quic, Conn, {connected, _}} -> ok
+    after 5000 -> error(not_connected)
+    end,
+    quic:close(Conn, normal),
+    ok.
 
 wait_closed(Conn) ->
     receive

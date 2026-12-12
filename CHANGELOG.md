@@ -155,6 +155,11 @@ All notable changes to this project will be documented in this file.
   small pieces could make one connection hold many times the limit.
   Each held piece is now counted with the cost of keeping it, as the
   request body buffer already was.
+- A connection logged a warning for every short-header packet with the
+  fixed bit cleared, which anyone who knows a connection ID can send at
+  line rate (RFC 9000 Section 17.3.1). It is now logged at debug, as are
+  a failed UDP send, a PMTU black hole, a compatible version switch and
+  each connection a listener accepts.
 
 ## [3.3.2] - 2026-11-23
 

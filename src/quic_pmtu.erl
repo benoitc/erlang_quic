@@ -559,7 +559,7 @@ on_loss_event(Sizes, #pmtu_state{state = search_complete, current_mtu = CurrentM
             case NewCount >= Threshold of
                 true ->
                     %% Black hole detected - fall back to base MTU
-                    ?LOG_WARNING(
+                    ?LOG_DEBUG(
                         #{
                             what => pmtu_black_hole_detected,
                             losses => NewCount,

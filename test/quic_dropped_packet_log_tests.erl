@@ -50,6 +50,16 @@ server_drops_zero_rtt_without_keys_without_warning_test() ->
     ?assertEqual(undefined, S#state.close_reason),
     ?assertEqual([], warnings()).
 
+%% A short header with the fixed bit cleared costs a sender nothing to forge.
+fixed_bit_cleared_dropped_without_warning_test() ->
+    S0 = quic_connection_test_support:state_with_pn_app(client(), 0),
+    _ = captured(fun() -> handle(<<16#01, ?SCID/binary, 0:320>>, S0) end),
+    receive
+        {logged, debug, invalid_short_header_fixed_bit, _} -> ok
+    after 0 -> ?assert(false)
+    end,
+    ?assertEqual([], warnings()).
+
 undecryptable_packet_logged_at_debug_test() ->
     S0 = quic_connection_test_support:state_with_pn_app(client(), 0),
     _ = captured(fun() -> handle(<<16#41, ?SCID/binary, 0:(40 * 8)>>, S0) end),

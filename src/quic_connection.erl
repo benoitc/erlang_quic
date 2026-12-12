@@ -4757,7 +4757,7 @@ sent_socket_state({error, Reason}, PN, Size) ->
     undefined.
 
 log_send_failed(Reason, PN, Size) ->
-    ?LOG_WARNING(
+    ?LOG_DEBUG(
         #{what => udp_send_failed, reason => Reason, pn => PN, size => Size}, ?QUIC_LOG_META
     ).
 
@@ -5994,7 +5994,7 @@ decode_and_decrypt_packet(Data, State) ->
             decode_short_header_packet(Data, State);
         <<0:1, 0:1, _:6, _/binary>> ->
             %% Short header form but fixed bit = 0 - invalid, skip as padding
-            ?LOG_WARNING(
+            ?LOG_DEBUG(
                 #{
                     what => invalid_short_header_fixed_bit,
                     first_byte => binary:first(Data)
@@ -10933,7 +10933,7 @@ maybe_negotiate_compatible_version(TP, false, State) ->
 %% original DCID for our own sends, keeping the old set so in-flight
 %% packets in the previous version still decrypt.
 switch_version(NewVersion, State) ->
-    ?LOG_INFO(
+    ?LOG_DEBUG(
         #{
             what => compatible_version_negotiation,
             from => State#state.version,
