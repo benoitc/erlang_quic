@@ -15,6 +15,10 @@ All notable changes to this project will be documented in this file.
   and at most 32 others, leaving out the reserved identifiers that
   RFC 9114 Section 7.2.4.1 has peers send to be ignored. It used to keep
   every identifier the peer sent.
+- Breaking: `quic_discovery_dns:list_nodes/1` returns node names as
+  `"name@host"` strings instead of atoms. It made an atom of every name
+  in the DNS answers, and atoms are never freed. A custom discovery
+  module's `list_nodes/1` may now return either form.
 - A distribution listener accepts at most 1024 connections at once,
   set with the new `max_connections` distribution option (a positive
   integer or `infinity`). It used to accept any number, also from

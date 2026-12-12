@@ -664,6 +664,10 @@ list_nodes(Host) ->
     {ok, [{'node1@host1', 4433}]}.
 ```
 
+`list_nodes/1` can name a node with an atom or a `"name@host"` string.
+Return strings for names read from outside the node, such as DNS
+answers, since atoms are never freed.
+
 ## 0-RTT Session Resumption
 
 QUIC distribution automatically stores session tickets for fast reconnection:
