@@ -108,7 +108,6 @@ stream_data_before_prime_is_postponed_test_() ->
         unlink(H3Conn),
         ?assertEqual(bootstrapping, current_state(H3Conn)),
         H3Conn ! {quic, FakeQuicConn, {stream_data, 3, <<>>, false}},
-        H3Conn ! {quic, FakeQuicConn, {new_stream, 7, uni}},
         timer:sleep(20),
         ?assertEqual(bootstrapping, current_state(H3Conn)),
         ?assert(is_process_alive(H3Conn)),

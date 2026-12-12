@@ -115,7 +115,6 @@
     handle_stream_closed/3,
     handle_control_frame/2,
     handle_request_frame/5,
-    handle_new_stream/3,
     is_critical_stream/2,
     partition_blocked_streams/2,
     validate_trailer_headers/2,
@@ -819,8 +818,6 @@ bootstrapping(info, {quic, QC, {connected, _}}, #state{quic_conn = QC}) ->
     {keep_state_and_data, [postpone]};
 bootstrapping(info, {quic, QC, {stream_data, _, _, _}}, #state{quic_conn = QC}) ->
     {keep_state_and_data, [postpone]};
-bootstrapping(info, {quic, QC, {new_stream, _, _}}, #state{quic_conn = QC}) ->
-    {keep_state_and_data, [postpone]};
 bootstrapping(info, {quic, QC, {error, Reason}}, #state{quic_conn = QC} = State) ->
     handle_quic_failed(Reason, State);
 bootstrapping(info, {quic, QC, {closed, Reason}}, #state{quic_conn = QC} = State) ->
@@ -894,17 +891,6 @@ early_data(
             {next_state, goaway_received, State1};
         {error, Reason, State1} ->
             handle_connection_error(Reason, State1)
-    end;
-early_data(
-    info,
-    {quic, QuicConn, {new_stream, StreamId, Type}},
-    #state{quic_conn = QuicConn} = State
-) ->
-    case handle_new_stream(StreamId, Type, State) of
-        {ok, State1} ->
-            {keep_state, State1};
-        {error, Reason} ->
-            handle_connection_error(Reason, State)
     end;
 early_data(
     info,
@@ -1001,8 +987,6 @@ awaiting_quic(info, {quic, QuicConn, {connected, _Info}}, #state{quic_conn = Qui
 %% Postpone stream data received before we're ready
 awaiting_quic(info, {quic, QuicConn, {stream_data, _, _, _}}, #state{quic_conn = QuicConn}) ->
     {keep_state_and_data, [postpone]};
-awaiting_quic(info, {quic, QuicConn, {new_stream, _, _}}, #state{quic_conn = QuicConn}) ->
-    {keep_state_and_data, [postpone]};
 awaiting_quic({call, From}, {request, _Headers, _Opts}, _State) ->
     {keep_state_and_data, [{reply, From, {error, not_connected}}]};
 awaiting_quic({call, From}, get_settings, #state{local_settings = Settings}) ->
@@ -1085,17 +1069,6 @@ h3_connecting(
             {next_state, goaway_received, State1};
         {error, Reason, State1} ->
             handle_connection_error(Reason, State1)
-    end;
-h3_connecting(
-    info,
-    {quic, QuicConn, {new_stream, StreamId, Type}},
-    #state{quic_conn = QuicConn} = State
-) ->
-    case handle_new_stream(StreamId, Type, State) of
-        {ok, State1} ->
-            {keep_state, State1};
-        {error, Reason} ->
-            handle_connection_error(Reason, State)
     end;
 h3_connecting(
     info,
@@ -1279,18 +1252,6 @@ goaway_received(EventType, Event, State) ->
 %% RFC 9114 Section 5.2: streams below the GOAWAY identifier keep running
 %% after a GOAWAY, so everything that acts on an existing stream is handled
 %% the same way in all three states. Only new requests differ.
-live_event(
-    info,
-    {quic, QuicConn, {new_stream, StreamId, Type}},
-    #state{quic_conn = QuicConn} = State
-) ->
-    %% handle_new_stream/3 rejects streams at or beyond the GOAWAY ID.
-    case handle_new_stream(StreamId, Type, State) of
-        {ok, State1} ->
-            {keep_state, State1};
-        {error, Reason} ->
-            handle_connection_error(Reason, State)
-    end;
 live_event(
     info,
     {quic, QuicConn, {stream_reset, StreamId, ErrorCode}},
@@ -1632,52 +1593,6 @@ send_settings(
 %% Internal: Stream Handling
 %%====================================================================
 
-handle_new_stream(StreamId, unidirectional, State) ->
-    %% Unidirectional stream - need to read type first
-    {ok, State#state{uni_stream_buffers = maps:put(StreamId, <<>>, State#state.uni_stream_buffers)}};
-handle_new_stream(StreamId, bidirectional, #state{role = Role} = State) ->
-    %% Note: quic_connection does not emit {new_stream, _, _} in
-    %% production, so this clause is currently only exercised by
-    %% eunit. Real dispatch for fresh peer-initiated bidi streams
-    %% flows through classify_stream_type/2 → handle_bidi_stream_type/4.
-    %% RFC 9114 Section 4.1: Validate stream ID parity
-    %% Client-initiated streams are even (0, 4, 8...)
-    %% Server-initiated streams are odd (1, 5, 9...)
-    ExpectedParity =
-        case Role of
-            %% We're server, peer (client) uses even IDs
-            server -> 0;
-            %% We're client, peer (server) uses odd IDs
-            client -> 1
-        end,
-    case (StreamId rem 4) =:= ExpectedParity of
-        false ->
-            {error, {connection_error, ?H3_STREAM_CREATION_ERROR, <<"invalid stream ID parity">>}};
-        true ->
-            case stream_blocked_by_goaway(StreamId, Role, State) of
-                true ->
-                    %% RFC 9114 §5.2: streams at or beyond the GOAWAY ID
-                    %% MUST NOT be processed - reset the new stream and keep
-                    %% the connection.
-                    quic:reset_stream(
-                        State#state.quic_conn, StreamId, ?H3_REQUEST_REJECTED
-                    ),
-                    {ok, abandon_sections(StreamId, State)};
-                false ->
-                    case State#state.stream_type_handler of
-                        undefined ->
-                            open_bidi_request_stream(StreamId, State);
-                        _Fun ->
-                            %% Defer request-stream creation until we can
-                            %% peek the first varint and ask the handler.
-                            Buffers = State#state.bidi_type_buffers,
-                            {ok, State#state{
-                                bidi_type_buffers = Buffers#{StreamId => <<>>}
-                            }}
-                    end
-            end
-    end.
-
 %% QUIC holds a peer's stream until its reader is known (hold_peer_streams/1).
 new_request_stream(StreamId, State) ->
     Flow =
@@ -1686,37 +1601,6 @@ new_request_stream(StreamId, State) ->
             false -> auto
         end,
     #h3_stream{id = StreamId, type = request, state = open, flow = Flow}.
-
-open_bidi_request_stream(
-    StreamId, #state{streams = Streams, role = Role} = State
-) ->
-    %% A stream already known keeps its record: replacing it would lose
-    %% its headers and frame state.
-    NewState =
-        case Streams of
-            #{StreamId := _} ->
-                State;
-            _ ->
-                State#state{streams = Streams#{StreamId => new_request_stream(StreamId, State)}}
-        end,
-    case Role of
-        server ->
-            {ok, accepted_request(StreamId, NewState)};
-        client ->
-            {ok, NewState}
-    end.
-
-%% RFC 9114 §5.2: a sender MUST NOT initiate, and a receiver MUST treat as
-%% rejected, request streams whose ID is at or beyond the locally-sent
-%% GOAWAY identifier (server) or the received GOAWAY identifier (client).
-stream_blocked_by_goaway(_StreamId, _Role, #state{goaway_id = undefined}) ->
-    false;
-stream_blocked_by_goaway(StreamId, server, #state{goaway_id = GoawayId}) ->
-    StreamId >= GoawayId;
-stream_blocked_by_goaway(_StreamId, client, _State) ->
-    %% Client receives GOAWAY carrying a push ID; bidi stream IDs are
-    %% client-initiated and not constrained by the goaway_id value.
-    false.
 
 handle_stream_data(StreamId, Data, Fin, #state{held_streams = Held} = State) when
     is_map_key(StreamId, Held)
