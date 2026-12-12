@@ -853,6 +853,21 @@ section_ack_skips_static_sections_test() ->
         quic_qpack:process_decoder_instructions(quic_qpack:encode_section_ack(4), Tracked)
     ).
 
+%% RFC 9204 §4.4.1: an acknowledgment with no section outstanding on the
+%% stream is a decoder stream error.
+section_ack_with_nothing_outstanding_is_refused_test() ->
+    H = [{<<"x-custom">>, <<"value">>}],
+    {_, E1} = quic_qpack:encode(H, 4, encoder_with_acked_entry(H)),
+    Ack = quic_qpack:encode_section_ack(4),
+    {ok, E2} = quic_qpack:process_decoder_instructions(Ack, E1),
+    ?assertEqual(
+        {error, {unexpected_section_ack, 4}}, quic_qpack:process_decoder_instructions(Ack, E2)
+    ),
+    ?assertEqual(
+        {error, {unexpected_section_ack, 8}},
+        quic_qpack:process_decoder_instructions(quic_qpack:encode_section_ack(8), E1)
+    ).
+
 %% A stream that is over is forgotten without an acknowledgment.
 release_stream_forgets_outstanding_sections_test() ->
     H = [{<<"x-custom">>, <<"value">>}],

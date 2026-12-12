@@ -240,6 +240,10 @@ encode(Headers, StreamId, State) ->
     end.
 
 %% @doc Forget the field sections still unacknowledged on a stream.
+%% Call it only once the peer's decoder can no longer acknowledge them, as
+%% after its Stream Cancellation; never because this side reset the stream,
+%% since an acknowledgment may still be on its way and RFC 9204 Section
+%% 4.4.1 makes one for a section not outstanding a connection error.
 -spec release_stream(non_neg_integer(), state()) -> state().
 release_stream(StreamId, #qpack{pending_sections = Pending} = State) ->
     State#qpack{pending_sections = maps:remove(StreamId, Pending)}.
@@ -592,11 +596,11 @@ decode_decoder_instruction(_) ->
 
 -spec apply_decoder_instruction(term(), state()) -> state() | {error, term()}.
 apply_decoder_instruction({section_ack, StreamId}, State) ->
-    %% Section Acknowledgment: removes oldest outstanding section for stream
+    %% Section Acknowledgment: removes oldest outstanding section for stream.
+    %% RFC 9204 Section 4.4.1: one with none outstanding is an error.
     case maps:get(StreamId, State#qpack.pending_sections, undefined) of
         undefined ->
-            %% No pending sections for this stream, ignore
-            State;
+            {error, {unexpected_section_ack, StreamId}};
         Queue ->
             case queue:out(Queue) of
                 {{value, AckedRIC}, NewQueue} ->
@@ -611,8 +615,7 @@ apply_decoder_instruction({section_ack, StreamId}, State) ->
                         pending_sections = NewPending
                     };
                 {empty, _} ->
-                    %% No pending sections, ignore ack
-                    State
+                    {error, {unexpected_section_ack, StreamId}}
             end
     end;
 apply_decoder_instruction({stream_cancel, StreamId}, State) ->

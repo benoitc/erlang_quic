@@ -113,6 +113,16 @@ insert_count_increment_without_inserts_is_a_decoder_stream_error_test_() ->
         stop(Conn, Fake)
     end}.
 
+%% RFC 9204 Section 4.4.1: nothing was sent on stream 0.
+section_ack_with_nothing_outstanding_is_a_decoder_stream_error_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_server(#{}),
+        Conn ! {quic, Fake, {stream_data, 10, <<3>>, false}},
+        Conn ! {quic, Fake, {stream_data, 10, quic_qpack:encode_section_ack(0), false}},
+        ?assertEqual(?H3_QPACK_DECODER_STREAM_ERROR, error_code(Conn)),
+        stop(Conn, Fake)
+    end}.
+
 %%====================================================================
 %% QPACK field sections (RFC 9204 Section 4.5.1.1)
 %%====================================================================

@@ -55,6 +55,10 @@ All notable changes to this project will be documented in this file.
   a loss streak.
 
 ### Fixed
+- HTTP/3 ignored a QPACK Section Acknowledgment for a stream with no
+  field section waiting for one. RFC 9204 Section 4.4.1 makes it a
+  connection error, and the connection is now closed with
+  QPACK_DECODER_STREAM_ERROR.
 - HTTP/3 accepted QPACK field sections that no conforming encoder
   produces: a Required Insert Count encoded out of range or standing for
   zero, a Base below zero, or a reference to a dynamic table entry at or
