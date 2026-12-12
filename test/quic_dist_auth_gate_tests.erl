@@ -159,8 +159,8 @@ refused_claim(Claim) ->
 claimed({static, Name}) -> Name;
 claimed(Claim) -> Claim.
 
-%% A callback that does not name a node keeps today's behaviour: the
-%% announced name is recorded, whatever it is.
+%% A callback that does not name a node admits any claim; the peer is
+%% named once dist_util completes the handshake.
 claim_without_authenticated_node_is_admitted_test() ->
     Conn = fake_conn(self()),
     Cb = fun(_C, _Side, _T) -> {ok, anything} end,
@@ -168,7 +168,28 @@ claim_without_authenticated_node_is_admitted_test() ->
     Ctrl ! {quic, Conn, {connected, #{}}},
     handshaking = wait_for_state(Ctrl, handshaking, 40),
     ?assertEqual(ok, quic_dist_controller:claim_node(Ctrl, {static, "b@host"})),
-    ?assertEqual({ok, 'b@host'}, quic_dist_controller:get_node(Ctrl)),
+    ?assertEqual(undefined, quic_dist_controller:get_node(Ctrl)),
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
+%% An unauthenticated claim makes no atom: the name comes from the peer
+%% before any cookie check.
+claim_creates_no_atom_test_() ->
+    U =
+        "zq" ++ integer_to_list(erlang:system_time()) ++
+            integer_to_list(erlang:unique_integer([positive])),
+    Claims = [{static, U ++ "@host"}, {dynamic, U}, {static, U ++ "x@"}],
+    [
+        {lists:flatten(io_lib:format("~p", [C])), fun() -> claim_creates_no_atom(C) end}
+     || C <- Claims
+    ].
+
+claim_creates_no_atom({_, Name} = Claim) ->
+    Conn = fake_conn(self()),
+    {ok, Ctrl} = start_server_controller(Conn, undefined),
+    handshaking = wait_for_state(Ctrl, handshaking, 40),
+    ?assertEqual(ok, quic_dist_controller:claim_node(Ctrl, Claim)),
+    ?assertError(badarg, list_to_existing_atom(Name)),
     gen_statem:stop(Ctrl),
     Conn ! stop.
 

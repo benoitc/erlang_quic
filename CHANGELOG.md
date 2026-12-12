@@ -123,6 +123,12 @@ All notable changes to this project will be documented in this file.
   to fields other than the ones the peer meant. The connection is now
   closed with QPACK_DECOMPRESSION_FAILED (RFC 9204 Sections 2.2.3,
   4.5.1.1 and 4.5.1.2).
+- A distribution listener without an `auth_callback` that names the
+  node made an atom of the node name a connecting peer announced,
+  before the cookie had been checked. Atoms are never freed, so
+  connections from peers that did not know the cookie kept growing
+  the atom table. The announced name is no longer kept; the peer is
+  named once the distribution handshake has completed.
 - A client offered the ticket passed in `session_ticket` to whatever
   server it connected to, also one with another name, and with an ALPN
   or cipher suites the ticket was not issued for. RFC 9846 Section

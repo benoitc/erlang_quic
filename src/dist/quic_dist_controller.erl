@@ -608,15 +608,10 @@ init_state(EventType, Event, State) ->
     handle_common_event(EventType, Event, init_state, State).
 
 %% @private
-%% Without an authenticated node the claim only names the peer, as
-%% before; malformed names are left to dist_util to refuse.
-handle_claim_node(From, Claim, #state{auth_node = undefined} = State) ->
-    State1 =
-        case Claim of
-            {_, Name} -> State#state{node = claimed_atom(Name, State#state.node)};
-            malformed -> State
-        end,
-    {keep_state, State1, [{reply, From, ok}]};
+%% Without an authenticated node there is nothing to check, and no atom
+%% is made from an unauthenticated name; dist_util names the peer.
+handle_claim_node(From, _Claim, #state{auth_node = undefined} = State) ->
+    {keep_state, State, [{reply, From, ok}]};
 handle_claim_node(From, {static, Name}, #state{auth_node = AuthNode} = State) when
     is_list(Name)
 ->
@@ -643,13 +638,6 @@ refuse_claim(From, Claimed, #state{conn = Conn, auth_node = AuthNode} = State) -
     %% down on the error before the peer is marked pending or up.
     Reply = {error, {auth_identity_mismatch, AuthNode, Claimed}},
     {stop_and_reply, normal, [{reply, From, Reply}], State}.
-
-claimed_atom(Name, Default) ->
-    try
-        list_to_atom(Name)
-    catch
-        error:_ -> Default
-    end.
 
 %% @private
 %% Set up control and data streams once connection is ready.
