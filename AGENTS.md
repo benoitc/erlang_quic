@@ -106,6 +106,15 @@ change. Docs and CHANGELOG entries go in the same pull request.
   English, no inflated or pseudo-technical wording, and a person has read the
   change before it is opened.
 
+## Releases
+
+Before a version bump, run the docs-maintainability review and then the
+[release-audit](.agents/skills/release-audit/SKILL.md) skill on the commit
+you intend to release. The release waits until the audit returns PASS and
+the maintainer says go. The steps are in
+[CONTRIBUTING.md](CONTRIBUTING.md#releases). Tags have no `v` prefix
+(`3.4.0`, not `v3.4.0`). The maintainer publishes to Hex.
+
 ## Specifications
 
 The specs erlang_quic implements, at the version the code follows. Where a
@@ -217,6 +226,9 @@ directories, so there is one copy.
   commit or a pull request.
 - [rfc-compliance](.agents/skills/rfc-compliance/SKILL.md): check a change or
   pull request against RFC 9000, 9001, 9002 and the related specs.
+- [release-audit](.agents/skills/release-audit/SKILL.md): the read-only
+  audit that gates a release, eight hard gates ending in PASS or NOT
+  CERTIFIED.
 
 ## Build & Development Commands
 
