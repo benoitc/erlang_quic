@@ -748,9 +748,21 @@ init({server, QuicConn, Opts, Owner}) ->
     %% H3 streams should not be opened until QUIC connection is established
     {ok, awaiting_quic, State}.
 
-terminate(_Reason, _StateName, #state{quic_conn = QuicConn}) ->
+%% A connection that crashes stops the handlers of its requests, unless
+%% registered for their stream; a clean stop leaves them to finish.
+terminate(Reason, _StateName, #state{quic_conn = QuicConn} = State) ->
+    _ =
+        case clean_stop(Reason) of
+            true -> State;
+            false -> stop_request_handlers(State)
+        end,
     quic:safe_close(QuicConn),
     ok.
+
+clean_stop(normal) -> true;
+clean_stop(shutdown) -> true;
+clean_stop({shutdown, _}) -> true;
+clean_stop(_) -> false.
 
 code_change(_OldVsn, StateName, State, _Extra) ->
     {ok, StateName, State}.

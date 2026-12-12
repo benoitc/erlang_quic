@@ -148,6 +148,48 @@ finished_request_keeps_its_handler_test_() ->
         stop(Conn, Fake)
     end}.
 
+%% A connection that crashes stops the handlers it started, like one the
+%% peer closes, and leaves a registered one running.
+h3_crash_stops_the_handler_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_server(),
+        Handler = request(Conn, Fake, 0, <<"/slow">>),
+        Ref = erlang:monitor(process, Handler),
+        crash(Conn),
+        receive
+            {'DOWN', Ref, process, Handler, Reason} ->
+                ?assertEqual({shutdown, connection_closed}, Reason)
+        after 500 -> error(still_running)
+        end,
+        stop(Conn, Fake)
+    end}.
+
+%% A clean stop, as when a handler closes its own connection, leaves the
+%% handler to finish.
+clean_stop_leaves_the_handler_running_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_server(),
+        Handler = request(Conn, Fake, 0, <<"/slow">>),
+        ok = gen_statem:stop(Conn, normal, 1000),
+        ?assert(is_process_alive(Handler)),
+        exit(Handler, kill),
+        exit(Fake, kill)
+    end}.
+
+h3_crash_keeps_registered_handler_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_server(),
+        Handler = request(Conn, Fake, 0, <<"/register">>),
+        receive
+            {registered, Handler} -> ok
+        after 500 -> error(not_registered)
+        end,
+        crash(Conn),
+        ?assert(is_process_alive(Handler)),
+        exit(Handler, kill),
+        stop(Conn, Fake)
+    end}.
+
 %%====================================================================
 %% GOAWAY (RFC 9114 Section 5.2)
 %%====================================================================
@@ -288,6 +330,16 @@ connect_frame(Extra) ->
         [{<<":method">>, <<"CONNECT">>}, {<<":authority">>, <<"example.com:443">>} | Extra]
     ),
     quic_h3_frame:encode({headers, Block}).
+
+%% The connection fails on its next stream reset.
+crash(Conn) ->
+    meck:expect(quic, reset_stream, fun(_, _, _) -> error(boom) end),
+    Ref = erlang:monitor(process, Conn),
+    ok = quic_h3:cancel(Conn, 0),
+    receive
+        {'DOWN', Ref, process, Conn, _} -> ok
+    after 500 -> error(no_crash)
+    end.
 
 goaway_sent(Conn) ->
     receive

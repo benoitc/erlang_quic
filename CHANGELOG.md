@@ -59,6 +59,11 @@ All notable changes to this project will be documented in this file.
   a loss streak.
 
 ### Fixed
+- An HTTP/3 server connection that crashed left the handlers of its
+  requests running, with no connection left to answer on. They are now
+  stopped with exit reason `{shutdown, connection_closed}`, as when the
+  client closes the connection; a handler registered for its stream
+  with `set_stream_handler/3,4` keeps running.
 - An HTTP/3 client closed the connection with H3_ID_ERROR when a push
   stream arrived before its PUSH_PROMISE, which the network can reorder
   (RFC 9114 Section 4.6). The stream is now held until the promise
