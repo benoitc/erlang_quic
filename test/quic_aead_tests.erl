@@ -311,3 +311,16 @@ hexstr_to_bin([], Acc) ->
 hexstr_to_bin([H1, H2 | Rest], Acc) ->
     Byte = list_to_integer([H1, H2], 16),
     hexstr_to_bin(Rest, <<Acc/binary, Byte>>).
+
+%% RFC 9000 Appendix A.3: 0x9b32 in 16 bits after 0xa82f30ea.
+rfc9000_a3_packet_number_decoding_test() ->
+    ?assertEqual(16#a82f9b32, quic_aead:reconstruct_pn(16#a82f30ea, 16#9b32, 2)).
+
+%% The candidate moves a window up or down to the one nearest the next
+%% expected packet number.
+packet_number_decoding_window_test_() ->
+    [
+        ?_assertEqual(16#a8300010, quic_aead:reconstruct_pn(16#a82fff00, 16#0010, 2)),
+        ?_assertEqual(16#a82ffff0, quic_aead:reconstruct_pn(16#a8300005, 16#fff0, 2)),
+        ?_assertEqual(16#1ff, quic_aead:reconstruct_pn(16#1f0, 16#ff, 1))
+    ].
