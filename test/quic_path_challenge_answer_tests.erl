@@ -1,7 +1,8 @@
 %%% -*- erlang -*-
 %%%
-%%% One received packet draws at most one answer to a PATH_CHALLENGE,
-%%% however many it carries (RFC 9000 Sections 8.2.1 and 8.2.2).
+%%% Every PATH_CHALLENGE of a received packet is answered, and one
+%%% received packet draws at most one answer however many it carries
+%%% (RFC 9000 Sections 8.2.1 and 8.2.2).
 
 -module(quic_path_challenge_answer_tests).
 
@@ -32,6 +33,32 @@ one_answer_per_packet_test() ->
         S1 = recv(1, challenges(2), Peer, S0),
         _ = recv(2, challenges(2), Peer, S1),
         ?assertMatch([_, _], recv_all(Sock))
+    end).
+
+every_challenge_of_a_packet_is_answered_test() ->
+    with_peer(fun(Peer, Sock) ->
+        S0 = (state())#state{remote_addr = Peer},
+        S1 = recv(1, challenges(3), Peer, S0),
+        ?assertMatch([_], recv_all(Sock)),
+        ?assertEqual(
+            [[{path_response, <<I:64>>} || I <- [1, 2, 3]]],
+            [
+                Fs
+             || #sent_packet{frames = Fs} <- maps:values(
+                    quic_loss:sent_packets(app, S1#state.loss_state)
+                ),
+                lists:keymember(path_response, 1, Fs)
+            ]
+        )
+    end).
+
+%% A packet whose frames close the connection gets no answer.
+no_answer_from_a_closing_connection_test() ->
+    with_peer(fun(Peer, Sock) ->
+        S = (state())#state{remote_addr = Peer},
+        Close = {connection_close, transport, 0, 0, <<>>},
+        _ = recv(1, challenges(1) ++ [Close], Peer, S),
+        ?assertEqual([], [D || D <- recv_all(Sock), byte_size(D) >= 1200])
     end).
 
 challenges(N) ->

@@ -68,6 +68,11 @@
 %% Paths a server keeps for addresses that probed it.
 -define(MAX_PROBED_PATHS, 4).
 
+%% PATH_RESPONSE frames sent for one received packet. A peer SHOULD NOT
+%% put more than one PATH_CHALLENGE in a packet (RFC 9000 Section 8.2.1);
+%% past this many the rest go unanswered.
+-define(MAX_PATH_RESPONSES, 64).
+
 %% Delay from connected to the one-off fullsweep of the handshake garbage.
 -define(SETTLE_GC_MS, 5000).
 
@@ -6746,9 +6751,32 @@ decode_and_process_streaming(Level, Plaintext, State) ->
     {ok, NewState, Frames} = decode_and_process_streaming(Level, Plaintext, State, []),
     {ok, packet_done(NewState), Frames}.
 
-%% path_answered is false between packets.
-packet_done(#state{path_answered = true} = State) -> State#state{path_answered = false};
-packet_done(State) -> State.
+%% Every PATH_CHALLENGE of a packet is answered (RFC 9000 Section 8.2.2),
+%% all in one packet, so a packet draws at most one answer. A closing
+%% connection answers none.
+packet_done(#state{path_challenges = []} = State) ->
+    State;
+packet_done(#state{path_challenges = Cs, close_reason = undefined} = State) ->
+    Datas = lists:sublist(lists:reverse(Cs), ?MAX_PATH_RESPONSES),
+    answer_path_challenges(Datas, State#state{path_challenges = []});
+packet_done(State) ->
+    State#state{path_challenges = []}.
+
+%% RFC 9000 Section 8.2.2: PATH_RESPONSE MUST be sent on the path where the
+%% PATH_CHALLENGE was received (to the source address of that packet).
+answer_path_challenges(
+    Datas,
+    #state{cfg = #conn_cfg{role = server}, current_packet_source = {_, _} = SourceAddr} = State
+) ->
+    case on_current_path(SourceAddr, State) of
+        true -> send_path_response_to_addr(SourceAddr, Datas, State);
+        false -> answer_probe_on_new_path(SourceAddr, Datas, State)
+    end;
+answer_path_challenges(Datas, #state{current_packet_source = {_, _} = SourceAddr} = State) ->
+    send_path_response_to_addr(SourceAddr, Datas, State);
+answer_path_challenges(Datas, State) ->
+    %% No source tracked: the answers go to remote_addr as ordinary frames.
+    lists:foldl(fun(Data, S) -> send_frame({path_response, Data}, S) end, State, Datas).
 
 decode_and_process_streaming(Level, <<>>, State, []) ->
     %% RFC 9000 Section 12.4: a packet with zero frames is a PROTOCOL_VIOLATION.
@@ -7268,36 +7296,10 @@ process_frame(Level, {max_streams, Dir, _}, State) when Level =/= app ->
         <<"MAX_STREAMS outside 1-RTT">>,
         State
     );
-%% PATH_CHALLENGE: Peer is probing the path, respond with PATH_RESPONSE
-%% RFC 9000 Section 8.2.2: PATH_RESPONSE MUST be sent on the path where the
-%% PATH_CHALLENGE was received (to the source address of that packet).
-%% A peer sends one PATH_CHALLENGE per packet (Section 8.2.1), so only the
-%% first in a packet is answered.
-process_frame(app, {path_challenge, _}, #state{path_answered = true} = State) ->
-    State;
-process_frame(
-    app,
-    {path_challenge, ChallengeData},
-    #state{cfg = #conn_cfg{role = server}, current_packet_source = {_, _} = SourceAddr} = State0
-) ->
-    State = State0#state{path_answered = true},
-    case on_current_path(SourceAddr, State) of
-        true -> send_path_response_to_addr(SourceAddr, ChallengeData, State);
-        false -> answer_probe_on_new_path(SourceAddr, ChallengeData, State)
-    end;
-process_frame(app, {path_challenge, ChallengeData}, State0) ->
-    State = State0#state{path_answered = true},
-    %% Send PATH_RESPONSE to the address that sent the PATH_CHALLENGE
-    SourceAddr = State#state.current_packet_source,
-    case SourceAddr of
-        {_IP, _Port} ->
-            %% Send padded PATH_RESPONSE to the source address
-            send_path_response_to_addr(SourceAddr, ChallengeData, State);
-        undefined ->
-            %% Fallback: no source tracked (shouldn't happen in normal flow)
-            %% Send via normal send_frame to current remote_addr
-            send_frame({path_response, ChallengeData}, State)
-    end;
+%% PATH_CHALLENGE: answered with the packet's other challenges once the
+%% packet has been read (packet_done/1).
+process_frame(app, {path_challenge, ChallengeData}, #state{path_challenges = Cs} = State) ->
+    State#state{path_challenges = [ChallengeData | Cs]};
 %% PATH_RESPONSE: Response to our PATH_CHALLENGE
 process_frame(app, {path_response, ResponseData}, State) ->
     handle_path_response(ResponseData, State);
@@ -16110,11 +16112,11 @@ add_short_challenge(Data, Short) ->
 %% the packet containing the PATH_CHALLENGE.
 -spec send_path_response_to_addr(
     {inet:ip_address(), inet:port_number()},
-    binary(),
+    [binary()],
     #state{}
 ) -> #state{}.
-send_path_response_to_addr(Addr, ResponseData, #state{current_packet_via = Via} = State) ->
-    Frames = [{path_response, ResponseData}],
+send_path_response_to_addr(Addr, Datas, #state{current_packet_via = Via} = State) ->
+    Frames = [{path_response, Data} || Data <- Datas],
     case on_path(Addr, Via, State) of
         true -> send_path_response_in_flight(Addr, Via, Frames, State);
         false -> send_path_frames(Addr, Via, addr_dcid(Addr, Via, State), Frames, State)
@@ -16138,7 +16140,7 @@ on_current_path(Addr, #state{current_packet_via = Via} = State) ->
 %% preferred address: answer it and challenge the path back in the same
 %% packet, under a CID of the path's own (RFC 9000 Sections 8.2 and 9.5).
 %% The path is kept so the client's response validates it.
-answer_probe_on_new_path(Addr, ResponseData, #state{current_packet_via = Via} = State0) ->
+answer_probe_on_new_path(Addr, Datas, #state{current_packet_via = Via} = State0) ->
     {State, DCID, Seq} =
         case
             [
@@ -16150,14 +16152,14 @@ answer_probe_on_new_path(Addr, ResponseData, #state{current_packet_via = Via} = 
             [#path_state{dcid = D, dcid_seq = Q} | _] -> {State0, D, Q};
             [] -> probe_cid_for(Addr, Via, State0)
         end,
-    answer_probe_on_new_path(Addr, Via, ResponseData, State, DCID, Seq).
+    answer_probe_on_new_path(Addr, Via, Datas, State, DCID, Seq).
 
 %% RFC 9000 Section 9.5: a CID is never used from two local addresses, so
 %% a probe on another of our sockets needs an unused CID or goes
 %% unanswered.
-answer_probe_on_new_path(_Addr, _Via, _ResponseData, State, none, _Seq) ->
+answer_probe_on_new_path(_Addr, _Via, _Datas, State, none, _Seq) ->
     State;
-answer_probe_on_new_path(Addr, Via, ResponseData, #state{mig = Mig} = State, DCID, Seq) ->
+answer_probe_on_new_path(Addr, Via, Datas, #state{mig = Mig} = State, DCID, Seq) ->
     {Path0, Others} =
         case lists:partition(fun(P) -> is_path(Addr, Via, P) end, alt_paths(State)) of
             {[P | _], Rest} ->
@@ -16167,7 +16169,8 @@ answer_probe_on_new_path(Addr, Via, ResponseData, #state{mig = Mig} = State, DCI
         end,
     Path1 = Path0#path_state{dcid = DCID, dcid_seq = Seq, via = Via},
     ChallengeData = crypto:strong_rand_bytes(8),
-    Both = [{path_response, ResponseData}, {path_challenge, ChallengeData}],
+    Responses = [{path_response, Data} || Data <- Datas],
+    Both = Responses ++ [{path_challenge, ChallengeData}],
     {Path, Frames} =
         case path_room(Addr, Via, with_alt_path(Path1, Others, State)) of
             Room when Room >= 1200 ->
@@ -16184,7 +16187,7 @@ answer_probe_on_new_path(Addr, Via, ResponseData, #state{mig = Mig} = State, DCI
                     Both
                 };
             _ ->
-                {Path1, [{path_response, ResponseData}]}
+                {Path1, Responses}
         end,
     State1 = keep_probed_path(Path, Others, State),
     send_path_frames(Addr, Via, path_dcid(Path, State1), Frames, State1).

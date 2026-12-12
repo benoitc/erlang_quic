@@ -148,7 +148,9 @@ lost_path_challenge_is_not_resent_test() ->
 lost_fallback_path_response_is_not_resent_test() ->
     Data = <<8, 7, 6, 5, 4, 3, 2, 1>>,
     S0 = (state())#state{current_packet_source = undefined},
-    S1 = quic_connection:process_frame(app, {path_challenge, Data}, S0),
+    S1 = quic_connection:packet_done(
+        quic_connection:process_frame(app, {path_challenge, Data}, S0)
+    ),
     [Lost] = maps:values(quic_loss:sent_packets(app, ?S:loss_state(S1))),
     ?assertEqual([{path_response, Data}], Lost#sent_packet.frames),
     S2 = quic_connection:retransmit_lost_packets([Lost], S1),

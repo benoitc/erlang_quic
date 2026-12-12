@@ -96,11 +96,11 @@ All notable changes to this project will be documented in this file.
 - Every PATH_CHALLENGE was answered at once with its own full-size
   datagram, outside the congestion window, so one packet carrying many
   challenges drew as many datagrams, and they kept going out when
-  nothing was acknowledged. A packet now draws at most one answer
-  (RFC 9000 Sections 8.2.1 and 8.2.2), and an answer on the current
-  path counts against the congestion window and waits for it like any
-  other packet (RFC 9002 Section 7). At most the two latest answers
-  wait.
+  nothing was acknowledged. The challenges of a packet are now all
+  answered together in one datagram (RFC 9000 Section 8.2.2), and an
+  answer on the current path counts against the congestion window and
+  waits for it like any other packet (RFC 9002 Section 7). At most the
+  two latest answers wait. A connection that is closing answers none.
 - A STOP_SENDING frame the peer repeated for a stream was reported to
   the owner again each time, as `{stop_sending, StreamId, ErrorCode}`.
   The owner now hears of it once per stream; a repeat changes nothing

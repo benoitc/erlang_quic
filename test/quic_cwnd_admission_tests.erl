@@ -128,7 +128,7 @@ send_ping_waits_for_cwnd_test() ->
 path_response_fallback_waits_for_cwnd_test() ->
     S0 = (in_flight(?FLIGHT))#state{current_packet_source = undefined},
     Data = <<1, 2, 3, 4, 5, 6, 7, 8>>,
-    S1 = quic_connection:process_frame(app, {path_challenge, Data}, S0),
+    S1 = challenge(Data, S0),
     ?assertEqual(next_pn(S0), next_pn(S1)),
     ?assertEqual([{path_response, Data}], held(S1)).
 
@@ -137,7 +137,7 @@ path_response_fallback_waits_for_cwnd_test() ->
 path_response_on_the_current_path_waits_for_cwnd_test() ->
     S0 = on_current_path(in_flight(?FLIGHT)),
     Data = <<1, 2, 3, 4, 5, 6, 7, 8>>,
-    S1 = quic_connection:process_frame(app, {path_challenge, Data}, S0),
+    S1 = challenge(Data, S0),
     ?assertEqual(next_pn(S0), next_pn(S1)),
     ?assertEqual([{path_response, Data}], held(S1)).
 
@@ -145,8 +145,8 @@ path_responses_held_are_the_two_latest_test() ->
     S0 = on_current_path(in_flight(?FLIGHT)),
     S1 = lists:foldl(
         fun(I, S) ->
-            Challenge = {path_challenge, <<I:64>>},
-            quic_connection:process_frame(app, Challenge, S#state{path_answered = false})
+            Data = <<I:64>>,
+            challenge(Data, S)
         end,
         S0,
         lists:seq(1, 5)
@@ -156,7 +156,7 @@ path_responses_held_are_the_two_latest_test() ->
 path_response_on_the_current_path_counts_as_in_flight_test() ->
     S0 = on_current_path(with_room(app_state(), ?CWND)),
     Data = <<1, 2, 3, 4, 5, 6, 7, 8>>,
-    S1 = quic_connection:process_frame(app, {path_challenge, Data}, S0),
+    S1 = challenge(Data, S0),
     ?assertEqual(next_pn(S0) + 1, next_pn(S1)),
     ?assert(quic_cc:bytes_in_flight(cc(S1)) >= 1200),
     ?assertEqual([[{path_response, Data}]], sent_frames_from(next_pn(S0), S1)).
@@ -442,6 +442,10 @@ in_flight_with(N, FramesOf) ->
     CC0 = quic_cc:new(#{algorithm => newreno, initial_window => N * ?PKT}),
     CC = lists:foldl(fun(_, Acc) -> quic_cc:on_packet_sent(Acc, ?PKT) end, CC0, lists:seq(1, N)),
     S0#state{loss_state = L, cc_state = CC, pn_app = (S0#state.pn_app)#pn_space{next_pn = N}}.
+
+%% A received packet that carries one PATH_CHALLENGE.
+challenge(Data, S) ->
+    quic_connection:packet_done(quic_connection:process_frame(app, {path_challenge, Data}, S)).
 
 %% Acknowledge every packet sent so far, as the peer would.
 ack_all(#state{pn_app = #pn_space{next_pn = Next}} = S) ->
