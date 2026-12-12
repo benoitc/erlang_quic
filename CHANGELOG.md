@@ -48,6 +48,13 @@ All notable changes to this project will be documented in this file.
   STOP_SENDING, as before (RFC 9114 Section 4.1.1).
 
 ### Fixed
+- A node started with `erl -proto_dist quic -config File`, outside a
+  release, ignored the `quic` settings in the file: distribution starts
+  before the boot loads the `quic` application, so the certificate,
+  port and discovery settings read as unset and the node failed to
+  listen with `{credentials, no_credentials}`. They are now read once
+  the application is loaded. A release, which loads it first, was not
+  affected.
 - The 32 MiB limit on stream data a connection holds for reassembly
   did not count a chunk that replaced a shorter one at the same
   offset, so a peer could make a connection hold far more than the

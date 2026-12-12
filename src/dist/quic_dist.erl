@@ -209,8 +209,10 @@ listen(Name) ->
     | {error, Reason :: term()}.
 listen(Name, ExtraOpts) ->
     %% Ensure quic application is started - distribution callbacks run
-    %% very early, before -eval or application start
-    case {ensure_quic_started(), read_config()} of
+    %% very early, before -eval or application start. It comes first:
+    %% read_config/0 needs the application loaded.
+    Started = ensure_quic_started(),
+    case {Started, read_config()} of
         {ok, {ok, Config}} ->
             Port = get_listen_port(),
             case start_quic_server(Name, Port, Config, ExtraOpts) of
@@ -387,6 +389,9 @@ ensure_quic_started() ->
 %% @private
 %% Minimal initialization for early boot (before quic application starts).
 ensure_quic_minimal() ->
+    %% A plain `erl' boot has not loaded quic yet, and the quic settings
+    %% of a `-config' file only show once it is.
+    _ = application:load(quic),
     %% Ensure crypto is available - needed for TLS
     case code:ensure_loaded(crypto) of
         {module, crypto} ->
