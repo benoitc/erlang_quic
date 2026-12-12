@@ -462,8 +462,10 @@ The peer then sends at most one stream window past what was consumed.
     ok = quic:consume(Conn, StreamId, byte_size(Data))
 ```
 
-Bytes delivered before the switch count as received and are consumed
-like any other.
+Bytes delivered before the switch, including any still in the owner's
+mailbox, count as consumed, so the peer may send one stream window past
+them. Return with `quic:consume/3` only what arrives after the switch;
+consuming more than was delivered is capped at what was delivered.
 
 ## Message Reference
 

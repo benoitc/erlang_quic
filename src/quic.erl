@@ -479,8 +479,10 @@ send_data_async(Conn, StreamId, Data, Fin) when is_pid(Conn) ->
 %% while the owner's mailbox holds no more than `max_owner_queue'
 %% messages. `manual' grants it only for the bytes the owner returns
 %% with {@link consume/3}, so an owner that stops reading stops the peer
-%% after one stream window. Bytes delivered before the switch count as
-%% received and are consumed like any other.
+%% after one stream window. Bytes delivered before the switch, including
+%% any still in the owner's mailbox, count as consumed: return with
+%% `consume/3' only what arrives after it. Consuming more than was
+%% delivered is capped at what was delivered.
 %% Returns `{error, unknown_stream}' once the stream is finished or reset.
 %%
 %% ```

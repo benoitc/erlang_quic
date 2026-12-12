@@ -62,6 +62,36 @@ back_to_auto_grants_at_once_test() ->
     ?assertEqual(2 * ?W, Max).
 
 %%====================================================================
+%% Switching to manual through quic:set_stream_flow_control/3
+%%====================================================================
+
+%% Bytes delivered before the switch count as consumed.
+switch_after_delivery_counts_delivered_as_consumed_test() ->
+    S = switch_manual(deliver(new(), 0, 3 * ?W div 4)),
+    #{flow := Flow, offset := Offset, consumed := Consumed} = ?S:stream_recv(S, ?SID),
+    ?assertEqual(manual, Flow),
+    ?assertEqual(3 * ?W div 4, Offset),
+    ?assertEqual(Offset, Consumed).
+
+%% So they hold back no connection credit.
+switch_after_delivery_holds_no_connection_credit_test() ->
+    S = switch_manual(deliver(new(), 0, 3 * ?W div 4)),
+    ?assertMatch({0, _}, quic_connection:manual_unconsumed(S)).
+
+%% What arrives after the switch waits for consume/3.
+bytes_after_the_switch_wait_for_consume_test() ->
+    S1 = deliver(switch_manual(deliver(new(), 0, ?W div 2)), ?W div 2, ?W div 4),
+    ?assertMatch({Owed, _} when Owed =:= ?W div 4, quic_connection:manual_unconsumed(S1)),
+    S2 = consumed(S1, 3 * ?W div 4),
+    ?assertMatch({0, _}, quic_connection:manual_unconsumed(S2)).
+
+%% A second switch to manual leaves the consumed offset where it was.
+switching_to_manual_twice_keeps_consumed_test() ->
+    S1 = deliver(switch_manual(deliver(new(), 0, ?W div 2)), ?W div 2, ?W div 4),
+    S2 = switch_manual(S1),
+    ?assertEqual(?W div 2, maps:get(consumed, ?S:stream_recv(S2, ?SID))).
+
+%%====================================================================
 %% Held peer streams (quic_h3 calls hold_peer_streams/1)
 %%====================================================================
 
@@ -201,6 +231,16 @@ new() ->
 
 manual(S) ->
     quic_connection:set_recv_flow(?SID, {manual, 0}, connected, S).
+
+%% quic:set_stream_flow_control(Conn, ?SID, manual), as the connection
+%% handles the call.
+switch_manual(S) ->
+    From = {self(), make_ref()},
+    {keep_state, S1, [{reply, From, ok}]} =
+        quic_connection:handle_common_event(
+            {call, From}, {stream_flow_control, ?SID, manual}, connected, S
+        ),
+    S1.
 
 consumed(S, Offset) ->
     quic_connection:recv_consumed(?SID, Offset, connected, S).
