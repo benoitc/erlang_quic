@@ -10,18 +10,16 @@
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("quic/include/quic.hrl").
 
--define(PORT, 42210).
-
 busy_listener_sends_retry_test_() ->
     {timeout, 30, fun busy_listener_sends_retry/0}.
 
 busy_listener_sends_retry() ->
-    with_server(#{max_unvalidated_connections => 2}, fun(Name, Sock) ->
+    with_server(#{max_unvalidated_connections => 2}, fun(Name, Sock, Port) ->
         [I1, I2, I3] = [client_initial() || _ <- lists:seq(1, 3)],
-        send(Sock, I1),
-        send(Sock, I2),
+        send(Sock, Port, I1),
+        send(Sock, Port, I2),
         ?assertMatch([_, _], wait_connections(Name, 2)),
-        send(Sock, I3),
+        send(Sock, Port, I3),
         ?assertEqual(retry, await_retry(Sock, scid(I3))),
         ?assertMatch([_, _], wait_connections(Name, 2))
     end).
@@ -30,11 +28,11 @@ unvalidated_connections_do_not_lock_out_test_() ->
     {timeout, 30, fun unvalidated_connections_do_not_lock_out/0}.
 
 unvalidated_connections_do_not_lock_out() ->
-    with_server(#{max_connections => 2}, fun(Name, Sock) ->
-        send(Sock, client_initial()),
-        send(Sock, client_initial()),
+    with_server(#{max_connections => 2}, fun(Name, Sock, Port) ->
+        send(Sock, Port, client_initial()),
+        send(Sock, Port, client_initial()),
         ?assertMatch([_, _], wait_connections(Name, 2)),
-        {ok, Conn} = quic:connect(<<"127.0.0.1">>, ?PORT, client_opts(), self()),
+        {ok, Conn} = quic:connect(<<"127.0.0.1">>, Port, client_opts(), self()),
         Result =
             receive
                 {quic, Conn, {connected, _}} -> connected;
@@ -49,15 +47,15 @@ validated_connection_leaves_the_count_test_() ->
     {timeout, 30, fun validated_connection_leaves_the_count/0}.
 
 validated_connection_leaves_the_count() ->
-    with_server(#{max_unvalidated_connections => 1}, fun(Name, Sock) ->
-        {ok, Conn} = quic:connect(<<"127.0.0.1">>, ?PORT, client_opts(), self()),
+    with_server(#{max_unvalidated_connections => 1}, fun(Name, Sock, Port) ->
+        {ok, Conn} = quic:connect(<<"127.0.0.1">>, Port, client_opts(), self()),
         receive
             {quic, Conn, {connected, _}} -> ok
         after 5000 -> error(not_connected)
         end,
         ok = wait_unvalidated(0, 100),
         Initial = client_initial(),
-        send(Sock, Initial),
+        send(Sock, Port, Initial),
         ?assertMatch([_, _], wait_connections(Name, 2)),
         ?assertEqual(none, await_retry(Sock, scid(Initial))),
         _ = quic:close(Conn, normal)
@@ -130,10 +128,11 @@ with_server(Extra, Fun) ->
     {Cert, Key} = quic_test_echo_server:cert_and_key(),
     Name = list_to_atom("quic_unvalidated_" ++ integer_to_list(erlang:unique_integer([positive]))),
     Opts = maps:merge(#{cert => Cert, key => Key, alpn => [<<"echo">>]}, Extra),
-    {ok, _} = quic:start_server(Name, ?PORT, Opts),
+    {ok, _} = quic:start_server(Name, 0, Opts),
+    {ok, Port} = quic:get_server_port(Name),
     {ok, Sock} = gen_udp:open(0, [binary, {active, false}]),
     try
-        Fun(Name, Sock)
+        Fun(Name, Sock, Port)
     after
         gen_udp:close(Sock),
         quic:stop_server(Name)
@@ -142,8 +141,8 @@ with_server(Extra, Fun) ->
 client_opts() ->
     #{verify => false, alpn => [<<"echo">>]}.
 
-send(Sock, Packet) ->
-    ok = gen_udp:send(Sock, {127, 0, 0, 1}, ?PORT, Packet).
+send(Sock, Port, Packet) ->
+    ok = gen_udp:send(Sock, {127, 0, 0, 1}, Port, Packet).
 
 %% A Retry for the client with this SCID within a second, or none.
 await_retry(Sock, SCID) ->
@@ -203,7 +202,8 @@ client_initial() ->
         socket_ref => make_ref()
     },
     Opts = (client_opts())#{socket_backend => adapter, socket_adapter => Adapter},
-    {ok, Conn} = quic:connect(<<"127.0.0.1">>, ?PORT, Opts, self()),
+    %% The adapter captures the Initial, so the port is never used.
+    {ok, Conn} = quic:connect(<<"127.0.0.1">>, 4433, Opts, self()),
     Initial =
         receive
             {Tag, Datagram} -> Datagram
