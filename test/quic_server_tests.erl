@@ -76,6 +76,10 @@ server_test_() ->
         {"Pool size option", fun pool_size_test/0},
         {"One listener by default", fun default_pool_size_test/0},
         {"A single listener does not share its port", fun single_listener_port_test/0},
+        {"A pool on port 0 shares one port", fun pool_on_port_zero_shares_one_port_test/0},
+        {"A restarted pool listener keeps the port", fun restarted_listener_keeps_the_port_test/0},
+        {"A restarted lone listener keeps the port",
+            fun restarted_lone_listener_keeps_the_port_test/0},
         {"Pool connections are listed once", fun pool_connections_listed_once_test/0},
         {"Which servers", fun which_servers_test/0},
         {"Get server port", fun get_server_port_test/0},
@@ -193,6 +197,46 @@ single_listener_port_test() ->
         _ -> ok
     end,
     ?assertEqual({error, eaddrinuse}, Result).
+
+%% Started on port 0, every listener of a pool binds the port the first
+%% one got, the one quic:get_server_port/1 reports.
+pool_on_port_zero_shares_one_port_test() ->
+    {ok, Sup} = quic:start_server(pool_port_zero, 0, maps:merge(base_opts(), #{pool_size => 3})),
+    {ok, Port} = quic:get_server_port(pool_port_zero),
+    ?assertEqual([Port, Port, Port], listener_ports(Sup)).
+
+%% A listener restarted after a crash binds the same port again.
+restarted_listener_keeps_the_port_test() ->
+    {ok, Sup} = quic:start_server(pool_restart, 0, maps:merge(base_opts(), #{pool_size => 2})),
+    {ok, Port} = quic:get_server_port(pool_restart),
+    [First | _] = quic_listener_sup:get_listeners(Sup),
+    exit(First, kill),
+    ok = wait_restarted(Sup, First, 2, 100),
+    ?assertEqual([Port, Port], listener_ports(Sup)).
+
+restarted_lone_listener_keeps_the_port_test() ->
+    {ok, Sup} = quic:start_server(lone_restart, 0, base_opts()),
+    {ok, Port} = quic:get_server_port(lone_restart),
+    [Listener] = quic_listener_sup:get_listeners(Sup),
+    exit(Listener, kill),
+    ok = wait_restarted(Sup, Listener, 1, 100),
+    ?assertEqual([Port], listener_ports(Sup)).
+
+listener_ports(Sup) ->
+    [quic_listener:get_port(L) || L <- quic_listener_sup:get_listeners(Sup)].
+
+%% N live listeners under Sup, none of them Dead.
+wait_restarted(Sup, Dead, N, 0) ->
+    {timeout, quic_listener_sup:get_listeners(Sup), Dead, N};
+wait_restarted(Sup, Dead, N, Tries) ->
+    Listeners = quic_listener_sup:get_listeners(Sup),
+    case length(Listeners) =:= N andalso not lists:member(Dead, Listeners) of
+        true ->
+            ok;
+        false ->
+            timer:sleep(20),
+            wait_restarted(Sup, Dead, N, Tries - 1)
+    end.
 
 pool_connections_listed_once_test() ->
     Test = self(),

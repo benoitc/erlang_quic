@@ -321,10 +321,19 @@ init({Port, Opts}) ->
         {ok, {error, Reason}, _} ->
             {stop, Reason};
         {ok, ok, socket} ->
-            init_socket_backend(Port, Opts);
+            report_port(init_socket_backend(Port, Opts), Opts);
         {ok, ok, gen_udp} ->
-            init_genudp_backend(Port, Opts)
+            report_port(init_genudp_backend(Port, Opts), Opts)
     end.
+
+%% A pool started on port 0 asks its first listener for the port it got.
+%% The listener cannot answer a call until it has found its manager, so it
+%% sends the port before its start returns.
+report_port({ok, {Socket, SocketState, Backend, _, _}, _} = Init, #{report_port_to := Pid}) ->
+    Pid ! {?MODULE, bound_port, self(), get_socket_port(Socket, SocketState, Backend)},
+    Init;
+report_port(Init, _Opts) ->
+    Init.
 
 %% Initialize with OTP socket backend (GRO support on Linux)
 init_socket_backend(Port, Opts) ->
