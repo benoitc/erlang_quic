@@ -248,6 +248,24 @@ run_setup() ->
     end.
 
 %%====================================================================
+%% Settings from a -config file
+%%====================================================================
+
+%% A plain `erl -config File' boot starts distribution before it loads
+%% the quic application, whose settings in the file only show once it
+%% is loaded.
+config_file_test_() ->
+    {setup, fun pki/0, fun cleanup_pki/1, fun(Pki) ->
+        Config = filename:join(maps:get(dir, Pki), "sys.config"),
+        Env = [{quic, [{dist_port, 0}, {dist, file_creds(Pki)}]}],
+        ok = file:write_file(Config, io_lib:format("~p.~n", [Env])),
+        [
+            {"listener reads its credentials from -config",
+                ?_assertEqual({ok, listening}, listen_with_config(Config))}
+        ]
+    end}.
+
+%%====================================================================
 %% Helpers
 %%====================================================================
 
@@ -274,11 +292,18 @@ server_cacerts(DistOpts) ->
         end
     end).
 
+%% quic_dist:listen/1 on a fresh peer that has only the -config file,
+%% with the quic application neither loaded nor started.
+listen_with_config(Config) ->
+    {ok, Peer, _} = peer:start(#{connection => standard_io, args => paths() ++ ["-config", Config]}),
+    try
+        strip(peer:call(Peer, quic_dist, listen, [cfgtest], 30000))
+    after
+        peer:stop(Peer)
+    end.
+
 with_peer(Mode, DistOpts, Args, Fun) ->
-    Lib = code:lib_dir(quic),
-    Idna = filename:dirname(code:which(idna)),
-    Paths = ["-pa", filename:join(Lib, "ebin"), "-pa", Idna, "-pa", filename:join(Lib, "test")],
-    {ok, Peer, _} = peer:start(#{connection => standard_io, args => Paths ++ Args}),
+    {ok, Peer, _} = peer:start(#{connection => standard_io, args => paths() ++ Args}),
     try
         case Mode of
             supervised -> {ok, _} = peer:call(Peer, application, ensure_all_started, [quic]);
@@ -290,6 +315,11 @@ with_peer(Mode, DistOpts, Args, Fun) ->
     after
         peer:stop(Peer)
     end.
+
+paths() ->
+    Lib = code:lib_dir(quic),
+    Idna = filename:dirname(code:which(idna)),
+    ["-pa", filename:join(Lib, "ebin"), "-pa", Idna, "-pa", filename:join(Lib, "test")].
 
 strip({ok, _}) -> {ok, listening};
 strip(Other) -> Other.
