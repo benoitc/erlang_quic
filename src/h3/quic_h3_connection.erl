@@ -3567,7 +3567,7 @@ validate_and_apply_push_promise(
 %% well-formed request field section.
 -spec validate_promised_request_headers([{binary(), binary()}], #state{}) ->
     ok | {error, binary()}.
-validate_promised_request_headers(Headers, State) ->
+validate_promised_request_headers(Headers, _State) ->
     try
         validate_field_names_and_values(Headers),
         check_duplicate_headers(Headers),
@@ -3577,7 +3577,8 @@ validate_promised_request_headers(Headers, State) ->
         end,
         Template = #h3_stream{id = 0, type = request, state = open, headers = Headers},
         Stream = do_update_stream_with_headers(Headers, Template, false),
-        validate_request_headers(Stream, State),
+        %% No extended CONNECT is promised (RFC 9220 Section 3).
+        validate_request_headers(Stream, false),
         ok
     catch
         throw:{header_error, _} ->
@@ -3901,7 +3902,7 @@ update_stream_with_headers(Headers, Stream, Role, State) ->
         %% Validate pseudo-headers based on role
         case Role of
             server ->
-                validate_request_headers(Stream1, State),
+                validate_request_headers(Stream1, State#state.local_connect_enabled),
                 {ok, Stream1};
             client ->
                 validate_response_headers(Stream1, Headers),
@@ -4084,18 +4085,20 @@ do_update_stream_with_headers([{<<$:, _/binary>> = Name, _} | _], _Stream, _Seen
 do_update_stream_with_headers([_ | Rest], Stream, _SeenRegular) ->
     do_update_stream_with_headers(Rest, Stream, true).
 
-%% Validate request pseudo-headers (server receiving requests - RFC 9114 Section 4.3.1)
+%% Validate request pseudo-headers (RFC 9114 Section 4.3.1). ConnectEnabled
+%% says whether the receiver of the request sent SETTINGS_ENABLE_CONNECT_PROTOCOL
+%% (RFC 8441 Section 3): ours for a request received, the peer's for one sent.
 %% RFC 9114 §4.3.1: request MUST NOT contain response pseudo-headers (e.g. :status).
-validate_request_headers(#h3_stream{status = Status}, _State) when Status =/= undefined ->
+validate_request_headers(#h3_stream{status = Status}, _ConnectEnabled) when Status =/= undefined ->
     throw({header_error, {prohibited_pseudo_header, <<":status">>}});
-validate_request_headers(#h3_stream{method = undefined}, _State) ->
+validate_request_headers(#h3_stream{method = undefined}, _ConnectEnabled) ->
     throw({header_error, {missing_pseudo_header, <<":method">>}});
 %% RFC 9220 extended CONNECT: :method=CONNECT + :protocol requires
-%% local SETTINGS_ENABLE_CONNECT_PROTOCOL=1 (we are the receiver) and
-%% includes :scheme/:path/:authority (the opposite of plain CONNECT).
+%% SETTINGS_ENABLE_CONNECT_PROTOCOL=1 from the receiver and includes
+%% :scheme/:path/:authority (the opposite of plain CONNECT).
 validate_request_headers(
     #h3_stream{method = <<"CONNECT">>, protocol = Protocol},
-    #state{local_connect_enabled = false}
+    false
 ) when Protocol =/= undefined ->
     throw({header_error, extended_connect_not_enabled});
 validate_request_headers(
@@ -4125,40 +4128,44 @@ validate_request_headers(
     end;
 %% Plain CONNECT (RFC 9114 Section 4.4): no scheme/path/protocol; authority
 %% required. It needs no setting: RFC 8441 Section 3 gates only :protocol.
-validate_request_headers(#h3_stream{method = <<"CONNECT">>, scheme = Scheme}, _State) when
+validate_request_headers(#h3_stream{method = <<"CONNECT">>, scheme = Scheme}, _ConnectEnabled) when
     Scheme =/= undefined
 ->
     throw({header_error, {invalid_connect, scheme_present}});
-validate_request_headers(#h3_stream{method = <<"CONNECT">>, path = Path}, _State) when
+validate_request_headers(#h3_stream{method = <<"CONNECT">>, path = Path}, _ConnectEnabled) when
     Path =/= undefined
 ->
     throw({header_error, {invalid_connect, path_present}});
-validate_request_headers(#h3_stream{method = <<"CONNECT">>, authority = undefined}, _State) ->
+validate_request_headers(
+    #h3_stream{method = <<"CONNECT">>, authority = undefined}, _ConnectEnabled
+) ->
     throw({header_error, {missing_pseudo_header, <<":authority">>}});
-validate_request_headers(#h3_stream{method = <<"CONNECT">>}, _State) ->
+validate_request_headers(#h3_stream{method = <<"CONNECT">>}, _ConnectEnabled) ->
     %% CONNECT request is valid
     ok;
 %% Non-CONNECT must not carry :protocol (RFC 9220).
-validate_request_headers(#h3_stream{protocol = Protocol}, _State) when Protocol =/= undefined ->
+validate_request_headers(#h3_stream{protocol = Protocol}, _ConnectEnabled) when
+    Protocol =/= undefined
+->
     throw({header_error, {invalid_field, <<":protocol">>, Protocol}});
 %% Non-CONNECT requests
-validate_request_headers(#h3_stream{scheme = undefined}, _State) ->
+validate_request_headers(#h3_stream{scheme = undefined}, _ConnectEnabled) ->
     throw({header_error, {missing_pseudo_header, <<":scheme">>}});
-validate_request_headers(#h3_stream{path = undefined}, _State) ->
+validate_request_headers(#h3_stream{path = undefined}, _ConnectEnabled) ->
     throw({header_error, {missing_pseudo_header, <<":path">>}});
-validate_request_headers(#h3_stream{path = <<>>}, _State) ->
+validate_request_headers(#h3_stream{path = <<>>}, _ConnectEnabled) ->
     throw({header_error, {invalid_pseudo_header, <<":path">>, empty}});
 %% RFC 9114 §4.3.1 / RFC 9110 §7.2: non-CONNECT requests need an authority,
 %% provided by either :authority or Host. When both are present, they must
 %% match.
-validate_request_headers(#h3_stream{method = Method} = Stream, _State) when
+validate_request_headers(#h3_stream{method = Method} = Stream, _ConnectEnabled) when
     Method =/= <<"CONNECT">>
 ->
     validate_scheme_value(Stream#h3_stream.scheme),
     validate_path_form(Method, Stream#h3_stream.path),
     validate_authority_and_host(Stream),
     ok;
-validate_request_headers(_, _State) ->
+validate_request_headers(_, _ConnectEnabled) ->
     ok.
 
 %% RFC 9110 §4.2 / RFC 3986 §3.1: scheme must be ALPHA *(ALPHA / DIGIT / "+" /
@@ -4533,7 +4540,7 @@ validate_outbound_request_headers(Headers, State) ->
         check_duplicate_headers(Headers),
         Template = #h3_stream{id = 0, type = request, state = open, headers = Headers},
         Stream = do_update_stream_with_headers(Headers, Template, false),
-        validate_request_headers(Stream, State),
+        validate_request_headers(Stream, State#state.peer_connect_enabled),
         ok
     catch
         throw:{header_error, Reason} -> {error, Reason}

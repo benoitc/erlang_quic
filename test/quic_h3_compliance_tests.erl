@@ -1178,10 +1178,9 @@ authority_required_non_connect_test() ->
         path = <<"/">>,
         authority = undefined
     },
-    State = make_test_state(#{role => server}),
     ?assertThrow(
         {header_error, {missing_pseudo_header, <<":authority">>}},
-        quic_h3_connection:validate_request_headers(Stream, State)
+        quic_h3_connection:validate_request_headers(Stream, false)
     ).
 
 authority_not_required_connect_test() ->
@@ -1192,9 +1191,8 @@ authority_not_required_connect_test() ->
         path = undefined,
         authority = <<"example.com:443">>
     },
-    %% CONNECT requires peer_connect_enabled = true
-    State = make_test_state(#{role => server, peer_connect_enabled => true}),
-    ?assertEqual(ok, quic_h3_connection:validate_request_headers(Stream, State)).
+    %% a plain CONNECT needs no SETTINGS_ENABLE_CONNECT_PROTOCOL
+    ?assertEqual(ok, quic_h3_connection:validate_request_headers(Stream, false)).
 
 %%====================================================================
 %% Outbound Field Section Size Tests (RFC 9114 Section 4.2.2)

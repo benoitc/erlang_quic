@@ -59,6 +59,12 @@ All notable changes to this project will be documented in this file.
   a loss streak.
 
 ### Fixed
+- An HTTP/3 client checked its own SETTINGS_ENABLE_CONNECT_PROTOCOL
+  before sending an extended CONNECT (one with `:protocol`, as for
+  WebSocket), not the server's: it sent the request to servers that had
+  not enabled it, which then refused it, and refused to send it to those
+  that had when it had not set the option itself. The client now
+  follows the server's setting (RFC 8441 Section 3, RFC 9220 Section 3).
 - An HTTP/3 server refused a plain CONNECT request with H3_MESSAGE_ERROR
   unless the client had sent SETTINGS_ENABLE_CONNECT_PROTOCOL, and a
   client would not send one to a server that had not. CONNECT needs no

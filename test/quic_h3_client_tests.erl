@@ -72,6 +72,28 @@ unclaimed_server_bidi_stream_is_a_stream_creation_error_test_() ->
     end}.
 
 %%====================================================================
+%% Extended CONNECT (RFC 8441 Section 3, RFC 9220 Section 3)
+%%====================================================================
+
+%% The server's SETTINGS allow it, not the client's own.
+extended_connect_needs_the_server_setting_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_client(#{settings => #{enable_connect_protocol => 1}}),
+        ?assertEqual(
+            {error, extended_connect_not_enabled},
+            quic_h3_connection:request(Conn, extended_connect())
+        ),
+        stop(Conn, Fake)
+    end}.
+
+extended_connect_allowed_by_the_server_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_client(#{}, #{enable_connect_protocol => 1}),
+        ?assertMatch({ok, 0}, quic_h3_connection:request(Conn, extended_connect())),
+        stop(Conn, Fake)
+    end}.
+
+%%====================================================================
 %% Helpers
 %%====================================================================
 
@@ -98,6 +120,15 @@ start_client(Opts, PeerSettings) ->
     after 500 -> error(not_connected)
     end,
     {Fake, Conn}.
+
+extended_connect() ->
+    [
+        {<<":method">>, <<"CONNECT">>},
+        {<<":protocol">>, <<"websocket">>},
+        {<<":scheme">>, <<"https">>},
+        {<<":authority">>, <<"example.com">>},
+        {<<":path">>, <<"/chat">>}
+    ].
 
 response_headers(Status) ->
     quic_h3_frame:encode(
