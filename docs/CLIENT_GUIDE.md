@@ -119,6 +119,7 @@ packets automatically.
 |--------|------|---------|-------------|
 | `keep_alive_interval` | integer/atom | `disabled` | PING interval in ms (min 5000), or `auto` for half the idle timeout |
 | `pmtu_enabled` | boolean | true | Enable Path MTU Discovery |
+| `min_recovery_duration` | integer | 100 | Shortest time in ms the congestion controller stays in recovery after a loss. `0` ends recovery when a packet sent during it is acknowledged, as RFC 9002 Section 7.3.2 describes |
 | `max_udp_payload_size` | integer | 1472 (IPv4) / 1452 (IPv6) | Largest UDP payload we advertise being willing to receive |
 
 ## Features
@@ -482,7 +483,7 @@ Messages sent to the owner process:
 | `{quic, Conn, {stream_opened, StreamId}}` | Peer opened a stream |
 | `{quic, Conn, {stream_data, StreamId, Data, Fin}}` | Data received |
 | `{quic, Conn, {stream_reset, StreamId, Code}}` | Stream reset by peer |
-| `{quic, Conn, {stop_sending, StreamId, Code}}` | Stop sending requested |
+| `{quic, Conn, {stop_sending, StreamId, Code}}` | Stop sending requested; sent once per stream, a repeated STOP_SENDING is not reported |
 | `{quic, Conn, {streams_available, Dir}}` | With `notify_streams_available => true`: an open refused with `stream_limit` in `Dir` (`bidi` or `uni`) would now succeed. One message per refusal |
 | `{quic, Conn, {datagram, Data}}` | Datagram received |
 | `{quic, Conn, {session_ticket, Ticket}}` | Session ticket for 0-RTT |

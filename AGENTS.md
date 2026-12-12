@@ -110,7 +110,7 @@ change. Docs and CHANGELOG entries go in the same pull request.
 
 The specs erlang_quic implements, at the version the code follows. Where a
 newer one exists it is listed under [Pending updates](#pending-updates).
-Last checked: 2026-11-23.
+Last checked: 2026-12-13.
 
 ### QUIC
 
@@ -201,7 +201,7 @@ citations and the table, with no CHANGELOG entry.
 
 | Spec followed | Newer version | Known to differ |
 |---|---|---|
-| RFC 8305 Happy Eyeballs v2 | draft-ietf-happy-happyeyeballs-v3-05, found 2026-11-20; it updates the RFC 8305 algorithm | Adds SVCB/HTTPS records, grouping attempts by ALPN and service priority, and NAT64 handling. Section 6.1 counts a QUIC attempt as established once its handshake completes, which `quic_happy` follows. Not diffed yet (step 2). |
+| RFC 8305 Happy Eyeballs v2 | draft-ietf-happy-happyeyeballs-v3-06 (posted 2026-12-04), found 2026-12-12; it updates the RFC 8305 algorithm | Adds SVCB/HTTPS records, grouping attempts by ALPN and service priority, and NAT64 handling. Section 6.1 counts a QUIC attempt as established once its handshake completes, which `quic_happy` follows. Not diffed yet (step 2). |
 
 A newer version found later goes in this table, with what is known
 to differ, and needs the diff in step 2 before any code changes.
