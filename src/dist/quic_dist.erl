@@ -1442,11 +1442,9 @@ start_client_controller(Kernel, Node, Conn, MyNode, Type, Timer) ->
 %% @private
 %% Create handshake data structure for accepted connections.
 create_hs_data(DistCtrl, MyNode, Timer, Allowed, Kernel) ->
-    %% Capture SetupPid (self) for dist_ctrlr message
-    SetupPid = self(),
-    logger:info(
-        "create_hs_data: Kernel=~p, DistCtrl=~p, SetupPid=~p~n",
-        [Kernel, DistCtrl, SetupPid]
+    ?LOG_DEBUG(
+        #{what => dist_hs_data, role => accept, kernel => Kernel, ctrl => DistCtrl},
+        ?QUIC_LOG_META
     ),
     #hs_data{
         kernel_pid = Kernel,
@@ -1469,17 +1467,7 @@ create_hs_data(DistCtrl, MyNode, Timer, Allowed, Kernel) ->
             end
         end,
         f_setopts_pre_nodeup = fun(Ctrl) ->
-            %% Just log and return ok - inet_tcp_dist doesn't do anything special here
-            StoredNode = get_stored_node(Ctrl),
-            logger:info(
-                "f_setopts_pre_nodeup (accept): Ctrl=~p, Node=~p, SetupPid=~p, linked=~p~n",
-                [
-                    Ctrl,
-                    StoredNode,
-                    SetupPid,
-                    lists:member(Ctrl, element(2, process_info(self(), links)))
-                ]
-            ),
+            ?LOG_DEBUG(#{what => dist_pre_nodeup, role => accept, ctrl => Ctrl}, ?QUIC_LOG_META),
             ok
         end,
         f_setopts_post_nodeup = fun(_Ctrl) -> ok end,
@@ -1494,9 +1482,9 @@ create_hs_data(DistCtrl, MyNode, Timer, Allowed, Kernel) ->
         mf_getopts = fun(_Ctrl, Opts) -> {ok, [{O, 0} || O <- Opts]} end,
         allowed = Allowed,
         f_handshake_complete = fun(Ctrl, HsNode, DHandle) ->
-            logger:info(
-                "f_handshake_complete (accept): Ctrl=~p, Node=~p, DHandle=~p~n",
-                [Ctrl, HsNode, DHandle]
+            ?LOG_DEBUG(
+                #{what => dist_handshake_done, role => accept, ctrl => Ctrl, node => HsNode},
+                ?QUIC_LOG_META
             ),
             %% Notify controller that handshake is complete
             %% Pass DHandle so controller can use dist_ctrl_* functions
@@ -1520,21 +1508,11 @@ claim_peer_name(Data, Ctrl, Ok) ->
     end.
 
 %% @private
-%% Get the stored node from controller, with fallback.
-get_stored_node(Ctrl) ->
-    case quic_dist_controller:get_node(Ctrl) of
-        {ok, Node} -> Node;
-        undefined -> undefined
-    end.
-
-%% @private
 %% Create handshake data structure for outgoing connections.
 create_hs_data_setup(Kernel, DistCtrl, Node, MyNode, Type, Timer) ->
-    %% Capture SetupPid (self) for dist_ctrlr message
-    SetupPid = self(),
-    logger:info(
-        "create_hs_data_setup: Kernel=~p, DistCtrl=~p, Node=~p, SetupPid=~p~n",
-        [Kernel, DistCtrl, Node, SetupPid]
+    ?LOG_DEBUG(
+        #{what => dist_hs_data, role => setup, kernel => Kernel, ctrl => DistCtrl, node => Node},
+        ?QUIC_LOG_META
     ),
     #hs_data{
         kernel_pid = Kernel,
@@ -1549,10 +1527,9 @@ create_hs_data_setup(Kernel, DistCtrl, Node, MyNode, Type, Timer) ->
         f_send = fun(Ctrl, Data) -> quic_dist_controller:send(Ctrl, Data) end,
         f_recv = fun(Ctrl, Len, Timeout) -> quic_dist_controller:recv(Ctrl, Len, Timeout) end,
         f_setopts_pre_nodeup = fun(Ctrl) ->
-            %% Just log and return ok - inet_tcp_dist doesn't do anything special here
-            logger:info(
-                "f_setopts_pre_nodeup (setup): Ctrl=~p, Node=~p, SetupPid=~p, linked=~p~n",
-                [Ctrl, Node, SetupPid, lists:member(Ctrl, element(2, process_info(self(), links)))]
+            ?LOG_DEBUG(
+                #{what => dist_pre_nodeup, role => setup, ctrl => Ctrl, node => Node},
+                ?QUIC_LOG_META
             ),
             ok
         end,
@@ -1567,9 +1544,9 @@ create_hs_data_setup(Kernel, DistCtrl, Node, MyNode, Type, Timer) ->
         mf_setopts = fun(_Ctrl, _Opts) -> ok end,
         mf_getopts = fun(_Ctrl, Opts) -> {ok, [{O, 0} || O <- Opts]} end,
         f_handshake_complete = fun(Ctrl, HsNode, DHandle) ->
-            logger:info(
-                "f_handshake_complete (setup): Ctrl=~p, Node=~p, DHandle=~p~n",
-                [Ctrl, HsNode, DHandle]
+            ?LOG_DEBUG(
+                #{what => dist_handshake_done, role => setup, ctrl => Ctrl, node => HsNode},
+                ?QUIC_LOG_META
             ),
             %% Notify controller that handshake is complete
             %% Pass DHandle so controller can use dist_ctrl_* functions

@@ -127,6 +127,9 @@ All notable changes to this project will be documented in this file.
   to fields other than the ones the peer meant. The connection is now
   closed with QPACK_DECOMPRESSION_FAILED (RFC 9204 Sections 2.2.3,
   4.5.1.1 and 4.5.1.2).
+- Every distribution handshake, including one a peer never completed,
+  logged several messages at info level, and a controller logged one
+  more when it passed on early data. They are now debug reports.
 - When an `sni_callback`, `psk_callback` or `alpn_handler` crashed, or
   a server failed to build its handshake flight, the log event carried
   the stack trace with the arguments of every call, which could include

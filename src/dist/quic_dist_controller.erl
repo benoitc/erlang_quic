@@ -1227,7 +1227,7 @@ open_server_data_streams(State) ->
 forward_pending_data(
     #state{pending_data_buffers = Buffers, input_handler = InputHandler} = State
 ) when is_pid(InputHandler), map_size(Buffers) > 0 ->
-    ?LOG_INFO(
+    ?LOG_DEBUG(
         #{
             what => forwarding_pending_data,
             slots => map_size(Buffers),
