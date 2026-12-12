@@ -530,6 +530,18 @@ insert_count_increment_zero_rejected_test() ->
     State = quic_qpack:new(),
     ?assertMatch({error, _}, quic_qpack:process_decoder_instructions(Instruction, State)).
 
+%% RFC 9204 §4.4.3: an increment past the inserts the encoder made is a
+%% decoder-stream error.
+insert_count_increment_beyond_inserts_rejected_test() ->
+    Increment = quic_qpack:encode_insert_count_increment(1),
+    ?assertMatch(
+        {error, {invalid_increment, 1, 0}},
+        quic_qpack:process_decoder_instructions(Increment, quic_qpack:new())
+    ),
+    E0 = quic_qpack:new(#{max_dynamic_size => 4096}),
+    {_, E1} = quic_qpack:encode([{<<"x-custom">>, <<"value">>}], E0),
+    ?assertMatch({ok, _}, quic_qpack:process_decoder_instructions(Increment, E1)).
+
 %% RFC 7541 §5.2: EOS symbol or over-long padding must be rejected on decode.
 huffman_invalid_eos_rejected_test() ->
     %% Build a literal with huffman flag=1 but with an EOS-only encoded byte
