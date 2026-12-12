@@ -17762,16 +17762,17 @@ apply_peer_transport_params(TransportParams, State) ->
                 ?QUIC_LOG_META
             ),
             ReasonBin = tp_reason_to_binary(Reason),
+            Code = tp_error_code(Reason),
             %% Mark the violation. `maybe_emit_pending_close/1' picks this up
             %% after the server flight so the peer has handshake keys to
             %% decrypt the CLOSE. The `{pending_close, ...}' tag is distinct
             %% from `{transport, ...}' so check_state_transition does not
             %% move us to draining before the flight is sent.
-            State#state{
-                close_reason =
-                    {pending_close, transport, ?QUIC_TRANSPORT_PARAMETER_ERROR, ReasonBin}
-            }
+            State#state{close_reason = {pending_close, transport, Code, ReasonBin}}
     end.
+
+tp_error_code({version_negotiation_error, _}) -> ?QUIC_VERSION_NEGOTIATION_ERROR;
+tp_error_code(_) -> ?QUIC_TRANSPORT_PARAMETER_ERROR.
 
 %% The peer's transport parameters from a parsed ClientHello or
 %% EncryptedExtensions, or why there are none.
@@ -17795,7 +17796,7 @@ validate_peer_transport_params(TransportParams, State) ->
             Error
     end.
 
-validate_role_specific_params(TransportParams, #state{cfg = #conn_cfg{role = server}}) ->
+validate_role_specific_params(TransportParams, #state{cfg = #conn_cfg{role = server}} = State) ->
     %% Per RFC 9000 Section 18.2, these parameters MUST NOT be sent by a client.
     ServerOnly = [
         original_dcid,
@@ -17804,11 +17805,38 @@ validate_role_specific_params(TransportParams, #state{cfg = #conn_cfg{role = ser
         stateless_reset_token
     ],
     case [K || K <- ServerOnly, maps:is_key(K, TransportParams)] of
-        [] -> ok;
+        [] -> validate_version_information(TransportParams, State);
         [Forbidden | _] -> {error, {forbidden_client_param, Forbidden}}
     end;
-validate_role_specific_params(_TransportParams, #state{cfg = #conn_cfg{role = client}}) ->
-    ok.
+validate_role_specific_params(TransportParams, #state{cfg = #conn_cfg{role = client}} = State) ->
+    validate_version_information(TransportParams, State).
+
+%% RFC 9368 Section 4: the peer's Chosen Version must be the version in use.
+validate_version_information(TP, #state{cfg = #conn_cfg{role = server}} = State) ->
+    case maps:get(version_information, TP, undefined) of
+        undefined ->
+            ok;
+        {Chosen, Available} ->
+            case {lists:member(Chosen, Available), (Chosen =:= first_flight_version(State))} of
+                {false, _} -> {error, {transport_parameter_error, version_information}};
+                {true, false} -> {error, {version_negotiation_error, Chosen}};
+                {true, true} -> ok
+            end
+    end;
+validate_version_information(TP, #state{cfg = #conn_cfg{supported_versions = Ours}} = State) ->
+    case maps:get(version_information, TP, undefined) of
+        undefined ->
+            ok;
+        {Chosen, _Available} ->
+            case lists:member(Chosen, Ours) andalso (Chosen =:= State#state.version) of
+                true -> ok;
+                false -> {error, {version_negotiation_error, Chosen}}
+            end
+    end.
+
+%% The version of the client's first flight, from before any compatible switch.
+first_flight_version(#state{hs = #hs{initial_keys_alt = {V, _}}}) -> V;
+first_flight_version(#state{version = V}) -> V.
 
 tp_reason_to_binary(Reason) ->
     list_to_binary(io_lib:format("~p", [Reason])).

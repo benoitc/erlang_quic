@@ -136,6 +136,49 @@ server_accepts_valid_client_params_test() ->
     ),
     ?assertEqual(undefined, quic_connection_test_support:close_reason(S1)).
 
+%%====================================================================
+%% version_information (RFC 9368 Section 4)
+%%====================================================================
+
+server_accepts_chosen_version_of_first_flight_test() ->
+    ?assertEqual(undefined, server_close(version_info(?QUIC_VERSION_1, [?QUIC_VERSION_1]))).
+
+%% A client's Chosen Version MUST be in its Available Versions.
+server_refuses_chosen_version_not_available_test() ->
+    ?assertMatch(
+        {pending_close, transport, ?QUIC_TRANSPORT_PARAMETER_ERROR, _},
+        server_close(version_info(?QUIC_VERSION_1, [?QUIC_VERSION_2]))
+    ).
+
+server_refuses_chosen_version_not_of_first_flight_test() ->
+    ?assertMatch(
+        {pending_close, transport, ?QUIC_VERSION_NEGOTIATION_ERROR, _},
+        server_close(version_info(?QUIC_VERSION_2, [?QUIC_VERSION_2, ?QUIC_VERSION_1]))
+    ).
+
+%% After a compatible switch to v2 the client's first flight was still v1.
+server_checks_first_flight_version_after_switch_test() ->
+    S = quic_connection_test_support:state_set(
+        quic_connection_test_support:state_set(server_state(), version, ?QUIC_VERSION_2),
+        initial_keys_alt,
+        {?QUIC_VERSION_1, quic_connection:derive_initial_keys(<<"odcid">>, ?QUIC_VERSION_1)}
+    ),
+    Both = [?QUIC_VERSION_1, ?QUIC_VERSION_2],
+    ?assertEqual(undefined, server_close(version_info(?QUIC_VERSION_1, Both), S)),
+    ?assertMatch(
+        {pending_close, transport, ?QUIC_VERSION_NEGOTIATION_ERROR, _},
+        server_close(version_info(?QUIC_VERSION_2, Both), S)
+    ).
+
+version_info(Chosen, Available) ->
+    #{initial_scid => ?CLIENT_SCID, version_information => {Chosen, Available}}.
+
+server_close(TP) ->
+    server_close(TP, server_state()).
+
+server_close(TP, S0) ->
+    quic_connection_test_support:close_reason(quic_connection:apply_peer_transport_params(TP, S0)).
+
 server_state() ->
     quic_connection_test_support:state_set(
         quic_connection_test_support:state_for_role(server), dcid, ?CLIENT_SCID

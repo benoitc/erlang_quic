@@ -979,8 +979,17 @@ tp_id_to_key(Id) -> {unknown, Id}.
 
 decode_tp_value(?TP_ORIGINAL_DCID, Value) ->
     Value;
-decode_tp_value(?TP_VERSION_INFORMATION, <<Chosen:32, Rest/binary>>) ->
-    {Chosen, [V || <<V:32>> <= Rest]};
+decode_tp_value(?TP_VERSION_INFORMATION, <<Chosen:32, Rest/binary>>) when
+    Chosen =/= 0, byte_size(Rest) rem 4 =:= 0
+->
+    %% RFC 9368 Section 4: whole versions, none of them zero.
+    Available = [V || <<V:32>> <= Rest],
+    case lists:member(0, Available) of
+        false -> {Chosen, Available};
+        true -> error({transport_parameter_error, version_information})
+    end;
+decode_tp_value(?TP_VERSION_INFORMATION, _) ->
+    error({transport_parameter_error, version_information});
 decode_tp_value(?TP_STATELESS_RESET_TOKEN, Value) ->
     Value;
 decode_tp_value(?TP_INITIAL_SCID, Value) ->

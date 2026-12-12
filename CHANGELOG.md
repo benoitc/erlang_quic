@@ -164,6 +164,16 @@ All notable changes to this project will be documented in this file.
   middlebox compatibility mode (a non-empty legacy_session_id), which
   has no use in QUIC. It now closes the connection with
   PROTOCOL_VIOLATION (RFC 9001 Section 8.4).
+- The version_information transport parameter was not checked. A
+  malformed one (a length that is not a multiple of four, or a version
+  of zero) was accepted, and neither side checked the peer's Chosen
+  Version, so a forged long header Version field could steer the
+  connection to another version unnoticed. A malformed parameter, or a
+  client's Chosen Version missing from its Available Versions, now
+  closes with TRANSPORT_PARAMETER_ERROR. A server closes with
+  VERSION_NEGOTIATION_ERROR when the client's Chosen Version is not the
+  version of its first packets, and a client when the server's is not
+  one it offered or not the version in use (RFC 9368 Section 4).
 
 ## [3.3.2] - 2026-11-23
 

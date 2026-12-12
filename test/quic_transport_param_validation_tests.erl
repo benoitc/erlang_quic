@@ -35,23 +35,85 @@ disable_active_migration_with_value_test() ->
 retry_scid_without_retry_test() ->
     ?assertMatch(
         {pending_close, transport, ?QUIC_TRANSPORT_PARAMETER_ERROR, _},
-        apply(server_tp(#{retry_scid => <<"retry-sc">>}))
+        apply_tp(server_tp(#{retry_scid => <<"retry-sc">>}))
     ).
 
 missing_extension_test() ->
-    ?assertMatch({pending_close, transport, 16#016d, _}, apply(missing)).
+    ?assertMatch({pending_close, transport, 16#016d, _}, apply_tp(missing)).
 
 undecodable_parameters_test() ->
     ?assertMatch(
         {pending_close, transport, ?QUIC_TRANSPORT_PARAMETER_ERROR, _},
-        apply({error, invalid_transport_params})
+        apply_tp({error, invalid_transport_params})
     ).
 
 valid_parameters_test() ->
-    ?assertEqual(undefined, apply(server_tp(#{}))).
+    ?assertEqual(undefined, apply_tp(server_tp(#{}))).
 
-apply(TP) ->
-    S = quic_connection:apply_peer_transport_params(TP, client()),
+%%====================================================================
+%% version_information (RFC 9368 Sections 3 and 4)
+%%====================================================================
+
+version_information_decodes_test() ->
+    ?assertEqual(
+        {ok, #{version_information => {?QUIC_VERSION_1, [?QUIC_VERSION_1, ?QUIC_VERSION_2]}}},
+        quic_tls:decode_transport_params(
+            version_information(<<?QUIC_VERSION_1:32, ?QUIC_VERSION_1:32, ?QUIC_VERSION_2:32>>)
+        )
+    ).
+
+version_information_malformed_test_() ->
+    [
+        ?_assertMatch({error, _}, quic_tls:decode_transport_params(version_information(V)))
+     || V <- [
+            <<>>,
+            <<?QUIC_VERSION_1:24>>,
+            <<?QUIC_VERSION_1:32, 1:16>>,
+            <<0:32, ?QUIC_VERSION_1:32>>,
+            <<?QUIC_VERSION_1:32, ?QUIC_VERSION_1:32, 0:32>>
+        ]
+    ].
+
+%% An undecodable version_information closes like any other bad parameter.
+version_information_malformed_closes_test() ->
+    {error, Reason} = quic_tls:decode_transport_params(version_information(<<0:32>>)),
+    ?assertMatch(
+        {pending_close, transport, ?QUIC_TRANSPORT_PARAMETER_ERROR, _}, apply_tp({error, Reason})
+    ).
+
+client_accepts_chosen_version_in_use_test() ->
+    ?assertEqual(
+        undefined,
+        apply_tp(server_tp(#{version_information => {?QUIC_VERSION_1, [?QUIC_VERSION_1]}}))
+    ).
+
+%% The server chose a version the client never offered.
+client_refuses_chosen_version_not_offered_test() ->
+    ?assertMatch(
+        {pending_close, transport, ?QUIC_VERSION_NEGOTIATION_ERROR, _},
+        apply_tp(server_tp(#{version_information => {?QUIC_VERSION_2, [?QUIC_VERSION_2]}}))
+    ).
+
+%% The server's Chosen Version must be the one its packets use.
+client_refuses_chosen_version_not_in_use_test() ->
+    C = quic_connection_test_support:state_set(
+        client(), supported_versions, [?QUIC_VERSION_1, ?QUIC_VERSION_2]
+    ),
+    TP = server_tp(#{version_information => {?QUIC_VERSION_2, [?QUIC_VERSION_1, ?QUIC_VERSION_2]}}),
+    ?assertMatch(
+        {pending_close, transport, ?QUIC_VERSION_NEGOTIATION_ERROR, _}, apply_tp(TP, C)
+    ),
+    Switched = quic_connection_test_support:state_set(C, version, ?QUIC_VERSION_2),
+    ?assertEqual(undefined, apply_tp(TP, Switched)).
+
+version_information(Value) ->
+    <<16#11, (byte_size(Value)), Value/binary>>.
+
+apply_tp(TP) ->
+    apply_tp(TP, client()).
+
+apply_tp(TP, Client) ->
+    S = quic_connection:apply_peer_transport_params(TP, Client),
     S#state.close_reason.
 
 server_tp(Extra) ->
