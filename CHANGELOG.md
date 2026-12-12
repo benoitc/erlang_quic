@@ -59,6 +59,12 @@ All notable changes to this project will be documented in this file.
   a loss streak.
 
 ### Fixed
+- An HTTP/3 client closed the connection with H3_ID_ERROR when a push
+  stream arrived before its PUSH_PROMISE, which the network can reorder
+  (RFC 9114 Section 4.6). The stream is now held until the promise
+  comes, then read. What it holds counts against the client's
+  `max_buffered_body`, which `quic_h3:connect/3` now takes; past it the
+  connection is closed with H3_EXCESSIVE_LOAD.
 - HTTP/3 datagrams that arrived for a stream whose peer had already
   ended its side were still delivered to the application. They are now
   dropped, as RFC 9297 Section 2.1 requires.

@@ -94,6 +94,81 @@ extended_connect_allowed_by_the_server_test_() ->
     end}.
 
 %%====================================================================
+%% Push stream before its PUSH_PROMISE (RFC 9114 Section 4.6)
+%%====================================================================
+
+%% The push stream is held until the promise arrives, then read.
+push_stream_before_its_promise_is_held_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_client(#{}),
+        ok = quic_h3_connection:set_max_push_id(Conn, 10),
+        {ok, 0} = quic_h3_connection:request(Conn, get_request(<<"/">>)),
+        Conn ! {quic, Fake, {stream_data, 7, push_stream(0), true}},
+        ?assertEqual(none, error_code(Conn, 100)),
+        ?assertEqual([], push_events(Conn)),
+        Conn ! {quic, Fake, {stream_data, 0, push_promise(0), false}},
+        ?assertMatch(
+            [
+                {push_promise, 0, 0, _},
+                {push_stream, 0, 0, _},
+                {push_response, 0, 200, _},
+                {push_complete, 0}
+            ],
+            push_events(Conn)
+        ),
+        stop(Conn, Fake)
+    end}.
+
+%% One reset while it waits is forgotten: the promise comes alone.
+held_push_stream_reset_is_dropped_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_client(#{}),
+        ok = quic_h3_connection:set_max_push_id(Conn, 10),
+        {ok, 0} = quic_h3_connection:request(Conn, get_request(<<"/">>)),
+        Conn ! {quic, Fake, {stream_data, 7, push_stream(0), false}},
+        Conn ! {quic, Fake, {stream_reset, 7, 16#10c}},
+        Conn ! {quic, Fake, {stream_data, 0, push_promise(0), false}},
+        ?assertMatch([{push_promise, 0, 0, _}], push_events(Conn)),
+        ?assertEqual(none, error_code(Conn, 100)),
+        stop(Conn, Fake)
+    end}.
+
+%% Each push ID is used in one push stream header only.
+second_held_push_stream_with_the_same_id_is_an_id_error_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_client(#{}),
+        ok = quic_h3_connection:set_max_push_id(Conn, 10),
+        Conn ! {quic, Fake, {stream_data, 7, push_stream(0), false}},
+        ?assertEqual(none, error_code(Conn, 100)),
+        Conn ! {quic, Fake, {stream_data, 11, push_stream(0), false}},
+        ?assertEqual(?H3_ID_ERROR, error_code(Conn)),
+        stop(Conn, Fake)
+    end}.
+
+push_stream_above_max_push_id_is_an_id_error_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_client(#{}),
+        ok = quic_h3_connection:set_max_push_id(Conn, 10),
+        Conn ! {quic, Fake, {stream_data, 7, push_stream(11), true}},
+        ?assertEqual(?H3_ID_ERROR, error_code(Conn)),
+        stop(Conn, Fake)
+    end}.
+
+%% What waits for a promise counts against max_buffered_body.
+push_stream_held_past_the_buffer_limit_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_client(#{max_buffered_body => 1000}),
+        ok = quic_h3_connection:set_max_push_id(Conn, 10),
+        Data = quic_h3_frame:encode_data(binary:copy(<<"x">>, 600)),
+        Conn ! {quic, Fake, {stream_data, 7, push_stream(0), false}},
+        Conn ! {quic, Fake, {stream_data, 7, Data, false}},
+        ?assertEqual(none, error_code(Conn, 100)),
+        Conn ! {quic, Fake, {stream_data, 7, Data, false}},
+        ?assertEqual(?H3_EXCESSIVE_LOAD, error_code(Conn)),
+        stop(Conn, Fake)
+    end}.
+
+%%====================================================================
 %% Helpers
 %%====================================================================
 
@@ -120,6 +195,34 @@ start_client(Opts, PeerSettings) ->
     after 500 -> error(not_connected)
     end,
     {Fake, Conn}.
+
+get_request(Path) ->
+    [
+        {<<":method">>, <<"GET">>},
+        {<<":scheme">>, <<"https">>},
+        {<<":authority">>, <<"example.com">>},
+        {<<":path">>, Path}
+    ].
+
+push_promise(PushId) ->
+    quic_h3_frame:encode_push_promise(PushId, quic_qpack:encode(get_request(<<"/style.css">>))).
+
+%% A push stream's type, push ID and a 200 response with no content.
+push_stream(PushId) ->
+    Type = quic_h3_frame:encode_stream_type(push),
+    Id = quic_varint:encode(PushId),
+    <<Type/binary, Id/binary, (response_headers(200))/binary>>.
+
+push_events(Conn) ->
+    receive
+        {quic_h3, Conn, {Tag, _, _, _} = Event} when Tag =:= push_promise; Tag =:= push_stream ->
+            [Event | push_events(Conn)];
+        {quic_h3, Conn, {push_response, _, _, _} = Event} ->
+            [Event | push_events(Conn)];
+        {quic_h3, Conn, {push_complete, _} = Event} ->
+            [Event | push_events(Conn)]
+    after 200 -> []
+    end.
 
 extended_connect() ->
     [

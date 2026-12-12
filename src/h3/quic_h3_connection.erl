@@ -650,6 +650,7 @@ init({client, QuicConn, _Host, _Port, Opts, Owner}) ->
     LocalConnectEnabled = maps:get(enable_connect_protocol, LocalSettings, 0) =:= 1,
     StreamTypeHandler = maps:get(stream_type_handler, Opts, undefined),
     H3DatagramEnabled = maps:get(h3_datagram_enabled, Opts, false),
+    MaxBufferedBody = maps:get(max_buffered_body, Opts, ?H3_MAX_BUFFERED_BODY),
 
     State = #state{
         quic_conn = QuicConn,
@@ -678,7 +679,8 @@ init({client, QuicConn, _Host, _Port, Opts, Owner}) ->
         stream_type_handler = StreamTypeHandler,
         reset_final_size = maps:get(stream_reset_final_size, Opts, false),
         notify_streams = maps:get(notify_streams_available, Opts, false),
-        h3_datagram_enabled = H3DatagramEnabled
+        h3_datagram_enabled = H3DatagramEnabled,
+        max_buffered_body = MaxBufferedBody
     },
 
     %% Client starts in `bootstrapping' and waits for the
@@ -1608,6 +1610,8 @@ handle_stream_data(StreamId, Data, Fin, #state{held_streams = Held} = State) whe
     hold_stream_data(StreamId, Data, Fin, State);
 handle_stream_data(StreamId, Data, true, State) when (StreamId band 2) =/= 0 ->
     case dispatch_stream_data(StreamId, Data, true, State) of
+        %% A held stream ends when what is held is replayed.
+        {ok, #state{held_streams = Held} = State1} when is_map_key(StreamId, Held) -> {ok, State1};
         {ok, State1} -> end_uni_stream(StreamId, State1);
         {transition, _Next, State1} -> end_uni_stream(StreamId, State1);
         Other -> Other
@@ -2443,8 +2447,19 @@ correlate_push_stream(
             %% Process remaining data as frames
             maybe_process_push_rest(StreamId, PushId, Rest, Fin, State1);
         error ->
-            %% Push stream without corresponding PUSH_PROMISE
-            {error, {connection_error, ?H3_ID_ERROR, <<"push stream without PUSH_PROMISE">>}, State}
+            %% RFC 9114 Section 4.6: the stream can come before its
+            %% PUSH_PROMISE. It is held, within max_buffered_body, and
+            %% read again from its push ID once the promise arrives. A
+            %% second stream with the same push ID is an H3_ID_ERROR.
+            Marker = {push_pending, quic_varint:encode(PushId)},
+            case lists:member(Marker, maps:values(maps:remove(StreamId, Buffers))) of
+                true ->
+                    {error, {connection_error, ?H3_ID_ERROR, <<"duplicate push stream">>}, State};
+                false ->
+                    hold_stream_data(StreamId, Rest, Fin, State#state{
+                        uni_stream_buffers = Buffers#{StreamId => Marker}
+                    })
+            end
     end.
 
 %% Process remaining data on push stream if any
@@ -3600,14 +3615,33 @@ apply_push_promise(StreamId, PushId, Stream, Headers, Cancelled, Owner, Promised
 
 store_push_promise(StreamId, PushId, Stream, Headers, Cancelled, Owner, Promised, State) ->
     State1 = bump_last_accepted_push_id(PushId, State),
-    case sets:is_element(PushId, Cancelled) of
-        true ->
-            {ok, Stream, State1};
-        false ->
-            Promised1 = maps:put(PushId, {StreamId, Headers}, Promised),
-            Owner ! {quic_h3, self(), {push_promise, PushId, StreamId, Headers}},
-            {ok, Stream, State1#state{promised_pushes = Promised1}}
+    State2 =
+        case sets:is_element(PushId, Cancelled) of
+            true ->
+                State1;
+            false ->
+                Promised1 = maps:put(PushId, {StreamId, Headers}, Promised),
+                Owner ! {quic_h3, self(), {push_promise, PushId, StreamId, Headers}},
+                State1#state{promised_pushes = Promised1}
+        end,
+    case replay_held_pushes(PushId, State2) of
+        {ok, State3} -> {ok, Stream, State3};
+        {error, _} = Error -> Error
     end.
+
+%% The push streams that came before this promise, read in arrival order.
+replay_held_pushes(PushId, #state{held_streams = Held} = State) when map_size(Held) > 0 ->
+    Pending = {push_pending, quic_varint:encode(PushId)},
+    Ids = [
+        Id
+     || {Id, Buffer} <- maps:to_list(State#state.uni_stream_buffers),
+        Buffer =:= Pending,
+        is_map_key(Id, Held)
+    ],
+    Data = lists:reverse([E || {Id, _, _} = E <- State#state.held_data, lists:member(Id, Ids)]),
+    replay_held(Data, lists:foldl(fun drop_held_stream/2, State, Ids));
+replay_held_pushes(_PushId, State) ->
+    {ok, State}.
 
 %% Maintain a monotonic watermark of the highest validated push ID so
 %% client-sent GOAWAY does not under-report after promises drain.
@@ -3833,11 +3867,12 @@ live_requests(Q, #state{streams = Streams}) ->
     [Req || {StreamId, _, _, _} = Req <- Q, live_stream(StreamId, Streams) =/= error].
 
 %% WebTransport draft-17 §7.1: stream headers depend on the draft the
-%% client's SETTINGS select, so the streams wait for them.
+%% client's SETTINGS select, so the streams wait for them. A push stream
+%% waits the same way for its PUSH_PROMISE.
 hold_stream_data(StreamId, Data, Fin, #state{held_bytes = Bytes} = State) ->
     case Bytes + charge(Data) > State#state.max_buffered_body of
         true ->
-            {error, {connection_error, ?H3_EXCESSIVE_LOAD, <<"streams held before SETTINGS">>},
+            {error, {connection_error, ?H3_EXCESSIVE_LOAD, <<"held stream data over the limit">>},
                 State};
         false ->
             {ok, State#state{
