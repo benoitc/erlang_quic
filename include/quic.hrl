@@ -528,8 +528,8 @@
     bytes_sent = 0 :: non_neg_integer(),
     bytes_received = 0 :: non_neg_integer(),
 
-    %% RTT estimation for this path
-    rtt :: non_neg_integer() | undefined,
+    %% Timer that resends an unanswered PATH_CHALLENGE on this path
+    probe_timer :: reference() | undefined,
 
     %% CID used on this path, and its sequence number so it can be retired
     %% when the path is abandoned (RFC 9000 Section 9.5)

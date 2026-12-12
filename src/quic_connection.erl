@@ -13985,12 +13985,16 @@ do_close_stream_deadline(StreamId, ErrorCode, #state{streams = Streams} = State)
     end.
 
 %% Initiate connection close
-initiate_close(Reason, #state{mig = #mig{path_validation_timer = PathTimer}} = State) ->
+initiate_close(
+    Reason, #state{mig = #mig{path_validation_timer = PathTimer, alt_paths = Paths}} = State
+) ->
     %% Cancel path validation timer if active
     cancel_timer(PathTimer),
     State1 = State#state{
         mig = (State#state.mig)#mig{
-            path_validation_timer = undefined, path_validation_token = undefined
+            path_validation_timer = undefined,
+            path_validation_token = undefined,
+            alt_paths = [cancel_probe_timer(P) || P <- Paths]
         }
     },
     CloseFrame = local_close_frame(Reason),
@@ -15857,22 +15861,24 @@ start_path_probe(RemoteAddr, State) ->
     case bind_path_cid(RemoteAddr, State) of
         {ok, State0, DCID, Seq} ->
             ChallengeData = crypto:strong_rand_bytes(8),
-            PathState = #path_state{
-                remote_addr = RemoteAddr,
-                status = validating,
-                challenge_data = ChallengeData,
-                challenge_count = 1,
-                bytes_sent = 0,
-                bytes_received = 0,
-                dcid = DCID,
-                dcid_seq = Seq
-            },
+            PathState = arm_path_probe_timer(
+                #path_state{
+                    remote_addr = RemoteAddr,
+                    status = validating,
+                    challenge_data = ChallengeData,
+                    challenge_count = 1,
+                    bytes_sent = 0,
+                    bytes_received = 0,
+                    dcid = DCID,
+                    dcid_seq = Seq
+                },
+                State0
+            ),
             State1 = State0#state{
                 mig = (State0#state.mig)#mig{
                     alt_paths = [PathState | (State0#state.mig)#mig.alt_paths]
                 }
             },
-            arm_path_probe_timer(PathState, State1),
             {ok, send_path_challenge(RemoteAddr, ChallengeData, DCID, State1), DCID, Seq};
         none ->
             none
@@ -15881,9 +15887,17 @@ start_path_probe(RemoteAddr, State) ->
 %% RFC 9000 Section 8.2.1: a PATH_CHALLENGE that goes unanswered is sent
 %% again. The challenge data identifies the attempt, so a timer for one
 %% that was answered or replaced finds nothing.
-arm_path_probe_timer(#path_state{remote_addr = Addr, challenge_data = Data}, State) ->
-    erlang:send_after(path_validation_timeout(State), self(), {path_probe_timeout, Addr, Data}),
-    ok.
+arm_path_probe_timer(#path_state{remote_addr = Addr, challenge_data = Data} = Path0, State) ->
+    Path = cancel_probe_timer(Path0),
+    Ref = erlang:send_after(
+        path_validation_timeout(State), self(), {path_probe_timeout, Addr, Data}
+    ),
+    Path#path_state{probe_timer = Ref}.
+
+%% A path leaving validation takes no resend timer with it.
+cancel_probe_timer(#path_state{probe_timer = Ref} = Path) ->
+    cancel_timer(Ref),
+    Path#path_state{probe_timer = undefined}.
 
 path_validation_timeout(#state{loss_state = undefined}) ->
     3000;
@@ -15904,16 +15918,20 @@ handle_path_probe_timeout(Addr, Data, #state{mig = #mig{alt_paths = Paths}} = St
 retry_path_probe(#path_state{challenge_count = Count, dcid = DCID} = Path0, Others, State0) when
     Count < 3; DCID =:= State0#state.dcid
 ->
-    Path = Path0#path_state{
-        challenge_data = crypto:strong_rand_bytes(8), challenge_count = Count + 1
-    },
+    Path = arm_path_probe_timer(
+        Path0#path_state{
+            challenge_data = crypto:strong_rand_bytes(8), challenge_count = Count + 1
+        },
+        State0
+    ),
     State = State0#state{mig = (State0#state.mig)#mig{alt_paths = [Path | Others]}},
-    arm_path_probe_timer(Path, State),
     send_path_challenge_to_addr(
         Path#path_state.remote_addr, Path#path_state.challenge_data, Path#path_state.dcid, State
     );
 retry_path_probe(Path, Others, State) ->
-    retire_abandoned_path_cid(Path, State#state{mig = (State#state.mig)#mig{alt_paths = Others}}).
+    retire_abandoned_path_cid(
+        cancel_probe_timer(Path), State#state{mig = (State#state.mig)#mig{alt_paths = Others}}
+    ).
 
 %% Take a peer CID for a path, keyed by its address so the same path never
 %% binds twice.
@@ -16174,7 +16192,11 @@ with_alt_path(Path, Others, #state{mig = Mig} = State) ->
 %% The latest probed paths are kept; the least recently probed is dropped.
 keep_probed_path(Path, Others, State) ->
     {Kept, Dropped} = lists:split(min(length(Others), ?MAX_PROBED_PATHS - 1), Others),
-    lists:foldl(fun retire_abandoned_path_cid/2, with_alt_path(Path, Kept, State), Dropped).
+    lists:foldl(
+        fun(P, S) -> retire_abandoned_path_cid(cancel_probe_timer(P), S) end,
+        with_alt_path(Path, Kept, State),
+        Dropped
+    ).
 
 probe_cid_for(Addr, Via, State) ->
     case Via =:= current_via(State) of
@@ -16793,8 +16815,11 @@ initiate_peer_path_validation(NewAddr, Via, IsNATRebinding, DataSize, State0) ->
         ->
             %% The peer already answered our challenge on this path.
             State1 = State0#state{mig = (State0#state.mig)#mig{alt_paths = Others}},
-            handle_peer_path_validated(Probed#path_state{via = Via}, State1);
-        {[#path_state{dcid = D, dcid_seq = Q} | _], Others} when D =/= undefined ->
+            handle_peer_path_validated(
+                (cancel_probe_timer(Probed))#path_state{via = Via}, State1
+            );
+        {[#path_state{dcid = D, dcid_seq = Q} = Probed | _], Others} when D =/= undefined ->
+            _ = cancel_probe_timer(Probed),
             State1 = State0#state{mig = (State0#state.mig)#mig{alt_paths = Others}},
             start_peer_path_validation(NewAddr, Via, IsNATRebinding, DataSize, D, Q, State1);
         _ ->
@@ -17102,7 +17127,7 @@ handle_alt_path_response(ResponseData, State) ->
             case find_path_by_challenge(ResponseData, (State#state.mig)#mig.alt_paths) of
                 {ok, PathState, OtherPaths} ->
                     %% Mark path as validated
-                    ValidatedPath = PathState#path_state{
+                    ValidatedPath = (cancel_probe_timer(PathState))#path_state{
                         status = validated,
                         challenge_data = undefined
                     },

@@ -204,6 +204,10 @@ All notable changes to this project will be documented in this file.
   for it is ignored, and more than twice `active_connection_id_limit`
   retirements awaiting acknowledgement close the connection with
   CONNECTION_ID_LIMIT_ERROR (RFC 9000 Section 5.1.2).
+- Each PATH_CHALLENGE a client sent to probe a new path left a timer
+  running after the path was validated, given up, dropped or the
+  connection closed. The timer is now cancelled when the path leaves
+  validation (RFC 9000 Section 8.2.1).
 
 ## [3.3.2] - 2026-11-23
 
