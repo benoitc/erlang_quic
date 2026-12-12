@@ -2175,12 +2175,28 @@ handle_control_stream_data(StreamId, Data, #state{stream_buffers = Buffers} = St
     Combined = <<Buffer/binary, Data/binary>>,
     case process_control_frames(Combined, State) of
         {ok, Rest, State1} ->
-            {ok, State1#state{stream_buffers = Buffers#{StreamId => Rest}}};
+            keep_control_rest(StreamId, Rest, ok, State1, State);
         {transition, NextState, Rest, State1} ->
             %% State transition requested (e.g., GOAWAY received)
-            {transition, NextState, State1#state{stream_buffers = Buffers#{StreamId => Rest}}};
+            keep_control_rest(StreamId, Rest, {transition, NextState}, State1, State);
         {error, Reason} ->
             {error, Reason, State}
+    end.
+
+%% A partial frame on the control stream counts against max_buffered_body.
+keep_control_rest(StreamId, Rest, Result, State1, State) ->
+    case partial_frame_fits(StreamId, Rest, State1) of
+        true ->
+            State2 = State1#state{
+                stream_buffers = (State1#state.stream_buffers)#{StreamId => Rest}
+            },
+            case Result of
+                ok -> {ok, State2};
+                {transition, NextState} -> {transition, NextState, State2}
+            end;
+        false ->
+            {error, {connection_error, ?H3_EXCESSIVE_LOAD, <<"partial control frame too large">>},
+                State}
     end.
 
 process_control_frames(Data, State) ->
@@ -2228,7 +2244,7 @@ handle_control_frame({settings, Settings}, #state{settings_received = false} = S
         State1 ->
             replay_held_streams(
                 dispatch_deferred_requests(State1#state{
-                    peer_settings = Settings,
+                    peer_settings = kept_peer_settings(Settings),
                     settings_received = true
                 })
             )
@@ -2603,15 +2619,24 @@ read_push_stream(StreamId, PushId, Combined, Fin, #state{stream_buffers = Buffer
                     {error, {connection_error, ?H3_FRAME_ERROR, <<"push stream ended mid-frame">>},
                         State};
                 false ->
-                    Buffers1 =
-                        case Rest of
-                            <<>> -> maps:remove(StreamId, Buffers);
-                            _ -> Buffers#{StreamId => Rest}
-                        end,
-                    finish_push(StreamId, PushId, Fin, State1#state{stream_buffers = Buffers1})
+                    keep_push_rest(StreamId, PushId, Rest, Fin, Buffers, State1)
             end;
         {error, Reason} ->
             {error, Reason, State}
+    end.
+
+%% A partial frame left on a push stream counts against max_buffered_body.
+keep_push_rest(StreamId, PushId, Rest, Fin, Buffers, State) ->
+    case partial_frame_fits(StreamId, Rest, State) of
+        true ->
+            Buffers1 =
+                case Rest of
+                    <<>> -> maps:remove(StreamId, Buffers);
+                    _ -> Buffers#{StreamId => Rest}
+                end,
+            finish_push(StreamId, PushId, Fin, State#state{stream_buffers = Buffers1});
+        false ->
+            fail_push(StreamId, PushId, ?H3_EXCESSIVE_LOAD, State)
     end.
 
 %% RFC 9204 Section 2.1.2: what follows a blocked field section on a push
@@ -2619,11 +2644,10 @@ read_push_stream(StreamId, PushId, Combined, Fin, #state{stream_buffers = Buffer
 %% counts against max_buffered_body. Over it, the push is given up.
 hold_push_behind_blocked(StreamId, PushId, Held, Fin, State) ->
     #state{blocked_streams = Blocked, stream_buffers = Buffers} = State,
-    Total = State#state.buffered_bytes + held_behind_blocked(StreamId, State) + byte_size(Held),
-    case Total > State#state.max_buffered_body of
-        true ->
-            fail_push(StreamId, PushId, ?H3_EXCESSIVE_LOAD, State);
+    case partial_frame_fits(StreamId, Held, State) of
         false ->
+            fail_push(StreamId, PushId, ?H3_EXCESSIVE_LOAD, State);
+        true ->
             #{StreamId := {RIC, HeaderBlock, _Fin}} = Blocked,
             Buffers1 =
                 case Held of
@@ -3135,14 +3159,25 @@ handle_request_stream_data(
                     true -> finish_request_stream(StreamId, Stream1, State1);
                     false -> {Stream1, State1}
                 end,
-            Buffers1 =
-                case Rest of
-                    <<>> -> maps:remove(StreamId, Buffers);
-                    _ -> Buffers#{StreamId => Rest}
-                end,
-            State3 = State2#state{stream_buffers = Buffers1},
-            Stream3 = report_overhead(StreamId, Stream2, State3),
-            {ok, store_stream(StreamId, Stream3, State3)};
+            case partial_frame_fits(StreamId, Rest, State2) of
+                true ->
+                    Buffers1 =
+                        case Rest of
+                            <<>> -> maps:remove(StreamId, Buffers);
+                            _ -> Buffers#{StreamId => Rest}
+                        end,
+                    State3 = State2#state{stream_buffers = Buffers1},
+                    Stream3 = report_overhead(StreamId, Stream2, State3),
+                    {ok, store_stream(StreamId, Stream3, State3)};
+                false ->
+                    {Closed, State3} = fail_request_stream(
+                        StreamId, ?H3_EXCESSIVE_LOAD, Fin, Stream2, State2
+                    ),
+                    {ok,
+                        store_stream(StreamId, Closed, State3#state{
+                            stream_buffers = maps:remove(StreamId, Buffers)
+                        })}
+            end;
         {error, Reason} ->
             {error, Reason, State}
     end.
@@ -3153,16 +3188,15 @@ handle_request_stream_data(
 %% count against max_buffered_body.
 hold_behind_blocked(StreamId, Held, Fin, Stream, State) ->
     #state{blocked_streams = Blocked, stream_buffers = Buffers} = State,
-    Total = State#state.buffered_bytes + held_behind_blocked(StreamId, State) + byte_size(Held),
-    case Total > State#state.max_buffered_body of
-        true ->
+    case partial_frame_fits(StreamId, Held, State) of
+        false ->
             {Closed, State1} = fail_request_stream(
                 StreamId, ?H3_EXCESSIVE_LOAD, Fin, Stream, State
             ),
             store_stream(StreamId, Closed, State1#state{
                 stream_buffers = maps:remove(StreamId, Buffers)
             });
-        false ->
+        true ->
             #{StreamId := {RIC, HeaderBlock, _Fin}} = Blocked,
             Buffers1 =
                 case Held of
@@ -3177,16 +3211,39 @@ hold_behind_blocked(StreamId, Held, Fin, Stream, State) ->
             State1#state{streams = (State1#state.streams)#{StreamId => Stream1}}
     end.
 
-%% Bytes kept behind blocked HEADERS on streams other than StreamId.
-held_behind_blocked(StreamId, #state{blocked_streams = Blocked, stream_buffers = Buffers}) ->
+%% Keeping Held on StreamId leaves what the connection holds within
+%% max_buffered_body: the other streams' partial frames and bytes behind
+%% blocked HEADERS, and the bodies waiting for a handler.
+partial_frame_fits(_StreamId, <<>>, _State) ->
+    true;
+partial_frame_fits(StreamId, Held, State) ->
+    Total = State#state.buffered_bytes + buffered_elsewhere(StreamId, State) + byte_size(Held),
+    Total =< State#state.max_buffered_body.
+
+%% Bytes streams other than StreamId keep of a partial frame or behind
+%% blocked HEADERS.
+buffered_elsewhere(StreamId, #state{stream_buffers = Buffers}) ->
     maps:fold(
         fun
-            (Id, _Entry, Sum) when Id =:= StreamId -> Sum;
-            (Id, _Entry, Sum) -> Sum + byte_size(maps:get(Id, Buffers, <<>>))
+            (Id, _Buffer, Sum) when Id =:= StreamId -> Sum;
+            (_Id, Buffer, Sum) -> Sum + byte_size(Buffer)
         end,
         0,
-        Blocked
+        Buffers
     ).
+
+%% RFC 9114 Section 7.2.4.1: unknown settings are ignored. The known ones
+%% are kept, and up to 32 others, reserved ones aside, for an extension to
+%% read with get_peer_settings/1.
+kept_peer_settings(Settings) ->
+    Unknown = lists:sort([
+        {Id, Value}
+     || {Id, Value} <- maps:to_list(Settings),
+        is_integer(Id),
+        not (Id >= 16#21 andalso quic_h3_frame:is_reserved_setting(Id))
+    ]),
+    Known = maps:filter(fun(Key, _) -> is_atom(Key) end, Settings),
+    maps:merge(Known, maps:from_list(lists:sublist(Unknown, 32))).
 
 %% The stream's FIN arrived after the last complete frame. If the body
 %% was already closed by a fin-marked frame delivery this is a no-op;
@@ -5398,7 +5455,7 @@ body_fits(StreamId, Payload, #state{role = server} = State) ->
         true ->
             true;
         false ->
-            Held = State#state.buffered_bytes + held_behind_blocked(StreamId, State),
+            Held = State#state.buffered_bytes + buffered_elsewhere(StreamId, State),
             Held + charge(Payload) =< State#state.max_buffered_body
     end;
 body_fits(_StreamId, _Payload, _State) ->

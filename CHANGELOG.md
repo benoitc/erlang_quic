@@ -11,6 +11,10 @@ All notable changes to this project will be documented in this file.
   without taking over `sni_callback` to see the name.
 
 ### Changed
+- `quic_h3:get_peer_settings/1` keeps the settings this library knows
+  and at most 32 others, leaving out the reserved identifiers that
+  RFC 9114 Section 7.2.4.1 has peers send to be ignored. It used to keep
+  every identifier the peer sent.
 - Datagrams from concurrent `quic:send_datagram/2` calls share packets.
   Each used to leave in a packet of its own, so a burst of small
   datagrams met as many chances of loss as it had datagrams, and each
@@ -55,6 +59,13 @@ All notable changes to this project will be documented in this file.
   a loss streak.
 
 ### Fixed
+- An HTTP/3 connection held the start of each incomplete frame,
+  other than DATA, until the rest arrived, up to 1 MiB per stream with no
+  limit across streams. These bytes now count against
+  `max_buffered_body` with the rest of what the connection holds: a
+  request or push stream that would pass it is reset with
+  H3_EXCESSIVE_LOAD, and on the control stream the connection is closed
+  with that code.
 - A SETTINGS, GOAWAY, CANCEL_PUSH or MAX_PUSH_ID frame on a request or
   push stream was read in full before being refused, and a malformed one
   was refused with the wrong error code: a peer could make the

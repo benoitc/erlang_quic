@@ -129,6 +129,83 @@ control_frame_on_a_request_stream_is_unexpected_test_() ->
     ].
 
 %%====================================================================
+%% Partial frames count against max_buffered_body
+%%====================================================================
+
+%% Two requests each with most of a 3000-byte HEADERS frame: the second
+%% would take the connection past 4096 bytes, so it alone is reset with
+%% H3_EXCESSIVE_LOAD and the first is still served.
+partial_frames_share_the_buffer_limit_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_server(#{max_buffered_body => 4096}),
+        Frame = padded_request_headers(3000),
+        Split = byte_size(Frame) - 10,
+        <<Head:Split/binary, Tail/binary>> = Frame,
+        Conn ! {quic, Fake, {stream_data, 0, Head, false}},
+        Conn ! {quic, Fake, {stream_data, 4, Head, false}},
+        meck:wait(quic, reset_stream, ['_', 4, ?H3_EXCESSIVE_LOAD], 1000),
+        ?assertNot(meck:called(quic, reset_stream, ['_', 0, '_'])),
+        Conn ! {quic, Fake, {stream_data, 0, Tail, true}},
+        receive
+            {quic_h3, Conn, {request, 0, <<"GET">>, <<"/">>, _}} -> ok
+        after 1000 -> error(no_request)
+        end,
+        ?assertEqual(none, error_code(Conn, 100)),
+        stop(Conn, Fake)
+    end}.
+
+partial_control_frame_over_the_buffer_limit_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_server(#{max_buffered_body => 4096}),
+        %% a reserved frame type announcing 5000 bytes
+        Header = <<16#21, 16#53, 16#88>>,
+        Conn !
+            {quic, Fake,
+                {stream_data, 2, <<Header/binary, (binary:copy(<<0>>, 3000))/binary>>, false}},
+        ?assertEqual(none, error_code(Conn, 100)),
+        Conn ! {quic, Fake, {stream_data, 2, binary:copy(<<0>>, 1200), false}},
+        ?assertEqual(?H3_EXCESSIVE_LOAD, error_code(Conn)),
+        stop(Conn, Fake)
+    end}.
+
+%%====================================================================
+%% Peer SETTINGS kept (RFC 9114 Section 7.2.4.1)
+%%====================================================================
+
+%% Known settings are kept, reserved ones dropped and at most 32 unknown
+%% ones kept.
+unknown_settings_kept_are_bounded_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_server(#{}, no_control),
+        Reserved = [16#21 + 16#1f * N || N <- lists:seq(1, 100)],
+        Unknown = lists:sublist(
+            [I || I <- lists:seq(16#1000, 16#2000), (I - 16#21) rem 16#1f =/= 0], 100
+        ),
+        Settings = maps:from_list(
+            [{Id, 1} || Id <- Reserved ++ Unknown] ++ [{wt_enabled_draft15, 1}]
+        ),
+        control(Conn, Fake, quic_h3_frame:encode_settings(Settings)),
+        wait_state(Conn, connected, 500),
+        Peer = quic_h3_connection:get_peer_settings(Conn),
+        ?assertEqual(1, maps:get(wt_enabled_draft15, Peer)),
+        Kept = [Id || Id <- maps:keys(Peer), is_integer(Id)],
+        ?assertEqual(32, length(Kept)),
+        ?assertEqual([], [Id || Id <- Kept, lists:member(Id, Reserved)]),
+        stop(Conn, Fake)
+    end}.
+
+%% An extension setting erlang-webtransport reads (draft-02's
+%% SETTINGS_ENABLE_WEBTRANSPORT) is kept.
+extension_setting_is_kept_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_server(#{}, no_control),
+        control(Conn, Fake, quic_h3_frame:encode_settings(#{16#2b603742 => 1, 16#40 => 1})),
+        wait_state(Conn, connected, 500),
+        ?assertEqual(#{16#2b603742 => 1}, quic_h3_connection:get_peer_settings(Conn)),
+        stop(Conn, Fake)
+    end}.
+
+%%====================================================================
 %% QPACK decoder stream (RFC 9204 Section 4.4.3)
 %%====================================================================
 
@@ -213,6 +290,19 @@ request_headers(Prefix) ->
         {<<":path">>, <<"/">>}
     ]),
     quic_h3_frame:encode({headers, <<Prefix/binary, Lines/binary>>}).
+
+%% A GET request whose HEADERS frame is about Size bytes.
+padded_request_headers(Size) ->
+    quic_h3_frame:encode(
+        {headers,
+            quic_qpack:encode([
+                {<<":method">>, <<"GET">>},
+                {<<":scheme">>, <<"https">>},
+                {<<":authority">>, <<"example.com">>},
+                {<<":path">>, <<"/">>},
+                {<<"x-pad">>, binary:copy(<<"~">>, Size - 40)}
+            ])}
+    ).
 
 error_code(Conn) ->
     case error_code(Conn, 1000) of
