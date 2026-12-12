@@ -55,6 +55,13 @@ All notable changes to this project will be documented in this file.
   a loss streak.
 
 ### Fixed
+- HTTP/3 accepted QPACK field sections that no conforming encoder
+  produces: a Required Insert Count encoded out of range or standing for
+  zero, a Base below zero, or a reference to a dynamic table entry at or
+  past the section's Required Insert Count. Such a section could decode
+  to fields other than the ones the peer meant. The connection is now
+  closed with QPACK_DECOMPRESSION_FAILED (RFC 9204 Sections 2.2.3,
+  4.5.1.1 and 4.5.1.2).
 - `quic:set_stream_flow_control(Conn, StreamId, manual)` on a stream
   that had already received data counted every byte delivered so far
   as not yet consumed. The connection then held back credit for all its

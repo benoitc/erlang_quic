@@ -114,6 +114,31 @@ insert_count_increment_without_inserts_is_a_decoder_stream_error_test_() ->
     end}.
 
 %%====================================================================
+%% QPACK field sections (RFC 9204 Section 4.5.1.1)
+%%====================================================================
+
+%% With 128 bytes of table advertised, an Encoded Required Insert Count of
+%% 9 is above FullRange (8): no encoder produces it.
+invalid_required_insert_count_is_a_decompression_failure_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_server(#{settings => #{qpack_max_table_capacity => 128}}),
+        Conn ! {quic, Fake, {stream_data, 0, request_headers(<<9, 0>>), true}},
+        ?assertEqual(?H3_QPACK_DECOMPRESSION_FAILED, error_code(Conn)),
+        stop(Conn, Fake)
+    end}.
+
+static_field_section_is_accepted_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_server(#{settings => #{qpack_max_table_capacity => 128}}),
+        Conn ! {quic, Fake, {stream_data, 0, request_headers(<<0, 0>>), true}},
+        receive
+            {quic_h3, Conn, {request, 0, <<"GET">>, <<"/">>, _}} -> ok
+        after 1000 -> error(no_request)
+        end,
+        stop(Conn, Fake)
+    end}.
+
+%%====================================================================
 %% Helpers
 %%====================================================================
 
@@ -140,6 +165,16 @@ start_server(Opts, Control) ->
 control(Conn, Fake, Frames) ->
     Type = quic_h3_frame:encode_stream_type(control),
     Conn ! {quic, Fake, {stream_data, 2, <<Type/binary, Frames/binary>>, false}}.
+
+%% A GET request's HEADERS frame with the given field section prefix.
+request_headers(Prefix) ->
+    <<0, 0, Lines/binary>> = quic_qpack:encode([
+        {<<":method">>, <<"GET">>},
+        {<<":scheme">>, <<"https">>},
+        {<<":authority">>, <<"example.com">>},
+        {<<":path">>, <<"/">>}
+    ]),
+    quic_h3_frame:encode({headers, <<Prefix/binary, Lines/binary>>}).
 
 error_code(Conn) ->
     case error_code(Conn, 1000) of

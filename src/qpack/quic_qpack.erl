@@ -979,15 +979,8 @@ decode_headers(<<2#10:2, _:6, _/binary>> = Data, RIC, Base, State, Acc, Left) ->
     %% Indexed Field Line (dynamic, pre-base) - 10xxxxxx
     {RelIndex, Rest} = decode_prefixed_int(Data, 6),
     %% Convert relative index to absolute using Base
-    AbsIndex = Base - RelIndex - 1,
-    case get_dynamic_entry_by_absolute(AbsIndex, State) of
-        {Name, Value} ->
-            decode_headers(
-                Rest, RIC, Base, State, [{Name, Value} | Acc], left({Name, Value}, Left)
-            );
-        undefined ->
-            throw({invalid_dynamic_index, AbsIndex})
-    end;
+    {Name, Value} = dynamic_entry(Base - RelIndex - 1, RIC, State),
+    decode_headers(Rest, RIC, Base, State, [{Name, Value} | Acc], left({Name, Value}, Left));
 decode_headers(<<2#01:2, N:1, T:1, _:4, _/binary>> = Data, RIC, Base, State, Acc, Left) ->
     %% Literal Field Line with Name Reference - 01NTxxxx
     <<FirstByte, Rest0/binary>> = Data,
@@ -1006,14 +999,9 @@ decode_headers(<<2#01:2, N:1, T:1, _:4, _/binary>> = Data, RIC, Base, State, Acc
             decode_headers(Rest2, RIC, Base, State, [Field | Acc], left(Field, Left));
         0 ->
             %% Dynamic table reference (pre-base)
-            AbsIndex = Base - Index - 1,
-            case get_dynamic_entry_by_absolute(AbsIndex, State) of
-                {Name, _} ->
-                    Field = literal(N, Name, Value, State),
-                    decode_headers(Rest2, RIC, Base, State, [Field | Acc], left(Field, Left));
-                undefined ->
-                    throw({invalid_dynamic_index, AbsIndex})
-            end
+            {Name, _} = dynamic_entry(Base - Index - 1, RIC, State),
+            Field = literal(N, Name, Value, State),
+            decode_headers(Rest2, RIC, Base, State, [Field | Acc], left(Field, Left))
     end;
 decode_headers(<<2#0010:4, H:1, NameLenPrefix:3, Rest0/binary>>, RIC, Base, State, Acc, Left) ->
     %% Literal with literal name - 0010Hxxx
@@ -1049,15 +1037,8 @@ decode_headers(<<2#0001:4, _:4, _/binary>> = Data, RIC, Base, State, Acc, Left) 
             false -> decode_multi_byte_int(Rest0, IndexBits, 0)
         end,
     %% Post-base index: AbsIndex = Base + PostBaseIndex
-    AbsIndex = Base + PostBaseIndex,
-    case get_dynamic_entry_by_absolute(AbsIndex, State) of
-        {Name, Value} ->
-            decode_headers(
-                Rest1, RIC, Base, State, [{Name, Value} | Acc], left({Name, Value}, Left)
-            );
-        undefined ->
-            throw({invalid_dynamic_index, AbsIndex})
-    end;
+    {Name, Value} = dynamic_entry(Base + PostBaseIndex, RIC, State),
+    decode_headers(Rest1, RIC, Base, State, [{Name, Value} | Acc], left({Name, Value}, Left));
 decode_headers(<<2#0000:4, N:1, _:3, _/binary>> = Data, RIC, Base, State, Acc, Left) ->
     %% Literal with post-base name reference - 0000Nxxx
     <<FirstByte, Rest0/binary>> = Data,
@@ -1069,16 +1050,22 @@ decode_headers(<<2#0000:4, N:1, _:3, _/binary>> = Data, RIC, Base, State, Acc, L
         end,
     {Value, Rest2} = decode_string(Rest1),
     %% Post-base index: AbsIndex = Base + PostBaseIndex
-    AbsIndex = Base + PostBaseIndex,
-    case get_dynamic_entry_by_absolute(AbsIndex, State) of
-        {Name, _} ->
-            Field = literal(N, Name, Value, State),
-            decode_headers(Rest2, RIC, Base, State, [Field | Acc], left(Field, Left));
-        undefined ->
-            throw({invalid_dynamic_index, AbsIndex})
-    end;
+    {Name, _} = dynamic_entry(Base + PostBaseIndex, RIC, State),
+    Field = literal(N, Name, Value, State),
+    decode_headers(Rest2, RIC, Base, State, [Field | Acc], left(Field, Left));
 decode_headers(<<Byte, _/binary>>, _RIC, _Base, _State, _Acc, _Left) ->
     throw({unknown_instruction, Byte}).
+
+%% RFC 9204 Section 2.2.3: a field line may refer only to an entry below
+%% the section's Required Insert Count, and one still in the table.
+-spec dynamic_entry(integer(), non_neg_integer(), state()) -> header().
+dynamic_entry(AbsIndex, RIC, State) when AbsIndex >= 0, AbsIndex < RIC ->
+    case get_dynamic_entry_by_absolute(AbsIndex, State) of
+        undefined -> throw({invalid_dynamic_index, AbsIndex});
+        Entry -> Entry
+    end;
+dynamic_entry(AbsIndex, _RIC, _State) ->
+    throw({invalid_dynamic_index, AbsIndex}).
 
 -spec decode_prefixed_int(binary(), 1..8) -> {non_neg_integer(), binary()}.
 decode_prefixed_int(<<>>, _PrefixBits) ->
