@@ -128,9 +128,38 @@ send_ping_waits_for_cwnd_test() ->
 path_response_fallback_waits_for_cwnd_test() ->
     S0 = (in_flight(?FLIGHT))#state{current_packet_source = undefined},
     Data = <<1, 2, 3, 4, 5, 6, 7, 8>>,
-    S1 = quic_connection:process_frame(app, {path_challenge, Data}, S0),
+    S1 = challenge(Data, S0),
     ?assertEqual(next_pn(S0), next_pn(S1)),
     ?assertEqual([{path_response, Data}], held(S1)).
+
+%% A PATH_RESPONSE on the current path is in flight and waits like any
+%% packet in flight (RFC 9002 Section 7).
+path_response_on_the_current_path_waits_for_cwnd_test() ->
+    S0 = on_current_path(in_flight(?FLIGHT)),
+    Data = <<1, 2, 3, 4, 5, 6, 7, 8>>,
+    S1 = challenge(Data, S0),
+    ?assertEqual(next_pn(S0), next_pn(S1)),
+    ?assertEqual([{path_response, Data}], held(S1)).
+
+path_responses_held_are_the_two_latest_test() ->
+    S0 = on_current_path(in_flight(?FLIGHT)),
+    S1 = lists:foldl(
+        fun(I, S) ->
+            Data = <<I:64>>,
+            challenge(Data, S)
+        end,
+        S0,
+        lists:seq(1, 5)
+    ),
+    ?assertEqual([{path_response, <<4:64>>}, {path_response, <<5:64>>}], held(S1)).
+
+path_response_on_the_current_path_counts_as_in_flight_test() ->
+    S0 = on_current_path(with_room(app_state(), ?CWND)),
+    Data = <<1, 2, 3, 4, 5, 6, 7, 8>>,
+    S1 = challenge(Data, S0),
+    ?assertEqual(next_pn(S0) + 1, next_pn(S1)),
+    ?assert(quic_cc:bytes_in_flight(cc(S1)) >= 1200),
+    ?assertEqual([[{path_response, Data}]], sent_frames_from(next_pn(S0), S1)).
 
 %% The keep-alive PING is dropped: bytes are in flight, so the connection
 %% is not idle.
@@ -414,6 +443,10 @@ in_flight_with(N, FramesOf) ->
     CC = lists:foldl(fun(_, Acc) -> quic_cc:on_packet_sent(Acc, ?PKT) end, CC0, lists:seq(1, N)),
     S0#state{loss_state = L, cc_state = CC, pn_app = (S0#state.pn_app)#pn_space{next_pn = N}}.
 
+%% A received packet that carries one PATH_CHALLENGE.
+challenge(Data, S) ->
+    quic_connection:packet_done(quic_connection:process_frame(app, {path_challenge, Data}, S)).
+
 %% Acknowledge every packet sent so far, as the peer would.
 ack_all(#state{pn_app = #pn_space{next_pn = Next}} = S) ->
     quic_connection:process_frame(app, {ack, [{Next - 1, Next - 1}], 0, undefined}, S).
@@ -440,6 +473,10 @@ held(#state{ctrl_queue = {N, Q}}) ->
 next_pn(#state{pn_app = #pn_space{next_pn = PN}}) -> PN.
 
 close_error(#state{close_reason = R}) -> R.
+
+on_current_path(S) ->
+    S1 = quic_connection_test_support:state_sending(S),
+    S1#state{current_packet_source = S1#state.remote_addr}.
 
 owing_ack(#state{pn_app = PN} = S) ->
     S#state{

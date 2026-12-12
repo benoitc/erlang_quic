@@ -68,6 +68,14 @@
 %% Paths a server keeps for addresses that probed it.
 -define(MAX_PROBED_PATHS, 4).
 
+%% PATH_RESPONSE frames sent for one received packet. A peer SHOULD NOT
+%% put more than one PATH_CHALLENGE in a packet (RFC 9000 Section 8.2.1);
+%% past this many the rest go unanswered.
+-define(MAX_PATH_RESPONSES, 64).
+
+%% Delay from connected to the one-off fullsweep of the handshake garbage.
+-define(SETTLE_GC_MS, 5000).
+
 %% How long a hand_over/3 waits for the old owner's events.
 -define(HAND_OVER_TIMEOUT, 5000).
 
@@ -123,6 +131,7 @@
     peername/1,
     sockname/1,
     peercert/1,
+    server_name/1,
     set_owner/2,
     set_owner_sync/2,
     hand_over/3,
@@ -519,6 +528,11 @@ sockname(Conn) ->
 -spec peercert(pid()) -> {ok, binary()} | {error, term()}.
 peercert(Conn) ->
     call(Conn, peercert).
+
+%% @doc Get the server name (SNI) the client sent.
+-spec server_name(pid()) -> {ok, binary()} | {error, term()}.
+server_name(Conn) ->
+    call(Conn, server_name).
 
 %% @doc Set new owner process (async).
 -spec set_owner(pid(), pid()) -> ok | {error, badarg}.
@@ -992,11 +1006,16 @@ init({server, Opts}) ->
 %%                     Defaults to RFC 9002 (2 * max_datagram_size).
 %%   - min_recovery_duration: Minimum time in recovery before exit (ms, default: 100)
 %%                            Prevents rapid cwnd oscillations on low-latency networks.
+%%                            0 ends recovery as RFC 9002 Section 7.3.2 does.
 build_cc_opts(Opts) ->
     CCOpts = #{},
     CCOpts1 = maybe_add_cc_opt(initial_window, Opts, CCOpts),
     CCOpts2 = maybe_add_cc_opt(minimum_window, Opts, CCOpts1),
-    CCOpts3 = maybe_add_cc_opt(min_recovery_duration, Opts, CCOpts2),
+    CCOpts3 =
+        case Opts of
+            #{min_recovery_duration := 0} -> CCOpts2#{min_recovery_duration => 0};
+            _ -> maybe_add_cc_opt(min_recovery_duration, Opts, CCOpts2)
+        end,
     %% Pass max_udp_payload_size as max_datagram_size to CC
     CCOpts4 =
         case maps:find(max_udp_payload_size, Opts) of
@@ -1911,7 +1930,10 @@ connected(
     %% Everything queued above (pending data, NEW_TOKEN, the first PMTU
     %% probe) sits in the send batch; without a flush here it would
     %% only leave with the next event on this connection.
-    {keep_state, flush_event(State5, event), [{{timeout, handshake_deadline}, cancel}]};
+    {keep_state, flush_event(State5, event), [
+        {{timeout, handshake_deadline}, cancel},
+        {{timeout, settle_gc}, ?SETTLE_GC_MS, collect}
+    ]};
 connected({call, From}, get_ref, #state{cfg = #conn_cfg{conn_ref = Ref}} = State) ->
     {keep_state, State, [{reply, From, Ref}]};
 connected({call, From}, get_state, State) ->
@@ -1924,6 +1946,8 @@ connected({call, From}, peercert, #state{hs = #hs{peer_cert = undefined}} = Stat
     {keep_state, State, [{reply, From, {error, no_peercert}}]};
 connected({call, From}, peercert, #state{hs = #hs{peer_cert = Cert}} = State) ->
     {keep_state, State, [{reply, From, {ok, Cert}}]};
+connected({call, From}, server_name, State) ->
+    {keep_state, State, [{reply, From, sent_server_name(State)}]};
 connected({call, From}, datagram_max_size, State) ->
     {keep_state, State, [{reply, From, max(0, datagram_budget(State))}]};
 connected({call, From}, datagram_stats, State) ->
@@ -1942,16 +1966,7 @@ connected(cast, {set_owner, NewOwner}, #state{alpn = Alpn, transport_params = TP
     NewOwner ! {quic, self(), {connected, Info}},
     {keep_state, reown(State, NewOwner)};
 connected({call, From}, {send_datagram, Data}, State) ->
-    case do_send_datagram(Data, note_app_limited(State)) of
-        {ok, NewState} ->
-            %% Event-driven flush: flush batch and timers after user API call
-            FlushedState = flush_event(NewState, event),
-            {keep_state, FlushedState, [{reply, From, ok}]};
-        {error, Reason, NewState} ->
-            {keep_state, NewState, [{reply, From, {error, Reason}}]};
-        {error, Reason} ->
-            {keep_state, State, [{reply, From, {error, Reason}}]}
-    end;
+    coalesced_datagrams([{From, Data}], State);
 connected({call, From}, {send_data, StreamId, Data, Fin}, State) ->
     coalesced_sends([{From, StreamId, Data, Fin}], State);
 connected({call, From}, open_stream, State) ->
@@ -2699,6 +2714,11 @@ handle_common_event(
 handle_common_event(info, {timeout, _StaleRef, prev_keys_retire_timeout}, _StateName, State) ->
     %% Stale retirement timer (ref doesn't match, or no deadline armed)
     {keep_state, State};
+%% One fullsweep once the post-handshake traffic (tickets, HANDSHAKE_DONE)
+%% has settled, so that a connection with hibernate_after => infinity does
+%% not keep the handshake garbage for its lifetime.
+handle_common_event({timeout, settle_gc}, collect, _StateName, State) ->
+    {keep_state, State, [hibernate]};
 %% RFC 9000 Section 10.1: a handshake still running at its deadline is closed, silently if idle.
 handle_common_event({timeout, handshake_deadline}, expired, StateName, State) when
     StateName =:= idle orelse StateName =:= handshaking
@@ -4351,8 +4371,14 @@ hold_frame(Frame, #state{ctrl_queue = {_, Q}} = State) when
         false -> enqueue_ctrl(Frame, State)
     end;
 %% Not sent yet, so not a repeat: the one PATH_RESPONSE still goes out.
-hold_frame({path_response, _} = Frame, State) ->
-    enqueue_ctrl(Frame, State);
+%% Only the two latest are held.
+hold_frame({path_response, _} = Frame, #state{ctrl_queue = {Held, Q}} = State) ->
+    case [F || {path_response, _} = F <- queue:to_list(Q)] of
+        [Oldest, _ | _] ->
+            enqueue_ctrl(Frame, State#state{ctrl_queue = {Held - 1, queue:delete(Oldest, Q)}});
+        _ ->
+            enqueue_ctrl(Frame, State)
+    end;
 hold_frame(Frame, State) ->
     case quic_loss:retransmittable_frames([Frame]) of
         [] -> State;
@@ -4474,6 +4500,35 @@ drain_send_msgs(Acc, N) ->
             drain_send_msgs([{From, Sid, D, Fin} | Acc], N - 1);
         {'$gen_cast', {send_data_async, Sid, D, Fin}} ->
             drain_send_msgs([{async, Sid, D, Fin} | Acc], N - 1)
+    after 0 ->
+        lists:reverse(Acc)
+    end.
+
+%% Datagram sends waiting in the mailbox share packets the same way.
+coalesced_datagrams(Acc0, State0) ->
+    Sends = drain_datagram_msgs(Acc0, 63),
+    Coalesce = (tl(Sends) =/= []),
+    {RevReplies, State1} =
+        lists:foldl(
+            fun({From, Data}, {Rs, S}) ->
+                case do_send_datagram(Data, note_app_limited(S)) of
+                    {ok, S1} -> {[{reply, From, ok} | Rs], S1};
+                    {error, Reason, S1} -> {[{reply, From, {error, Reason}} | Rs], S1};
+                    {error, Reason} -> {[{reply, From, {error, Reason}} | Rs], S}
+                end
+            end,
+            {[], start_coalescing(Coalesce, State0)},
+            Sends
+        ),
+    State2 = end_coalescing(Coalesce, State1),
+    {keep_state, flush_event(State2, event), lists:reverse(RevReplies)}.
+
+drain_datagram_msgs(Acc, 0) ->
+    lists:reverse(Acc);
+drain_datagram_msgs(Acc, N) ->
+    receive
+        {'$gen_call', From, {send_datagram, Data}} ->
+            drain_datagram_msgs([{From, Data} | Acc], N - 1)
     after 0 ->
         lists:reverse(Acc)
     end.
@@ -4926,20 +4981,26 @@ gate(Space, InFlight, Size, Datagram, Payload, Frames, State) ->
 %% RFC 9000 Section 8.1: until it has validated the peer address a
 %% server may send at most three times what it has received. The limit
 %% is absolute, so unlike the congestion window it has no probe
-%% exemption.
-amp_allows(
-    {long, _Level, Packet, Pad},
-    #state{cfg = #conn_cfg{role = server}, hs = #hs{address_validated = false, dgram = Open}} =
-        State
-) ->
-    {_, Cost} = long_cost(Packet, Pad, Open),
-    ((State#state.hs)#hs.amp_tx + Cost) =< (3 * (State#state.hs)#hs.amp_rx);
-amp_allows(
-    Datagram, #state{cfg = #conn_cfg{role = server}, hs = #hs{address_validated = false}} = State
-) ->
-    ((State#state.hs)#hs.amp_tx + erlang:iolist_size(Datagram)) =< (3 * (State#state.hs)#hs.amp_rx);
+%% exemption. An address the client moved to during the handshake has
+%% its own limit until its path is validated (Section 9.3.1).
+amp_allows(Datagram, #state{cfg = #conn_cfg{role = server}} = State) ->
+    Cost = datagram_cost(Datagram, State),
+    hs_amp_allows(Cost, State) andalso Cost =< amp_room(State);
 amp_allows(_Datagram, _State) ->
     true.
+
+hs_amp_allows(Cost, #state{
+    cfg = #conn_cfg{role = server}, hs = #hs{address_validated = false, amp_tx = Tx, amp_rx = Rx}
+}) ->
+    Tx + Cost =< 3 * Rx;
+hs_amp_allows(_Cost, _State) ->
+    true.
+
+datagram_cost({long, _Level, Packet, Pad}, #state{hs = #hs{dgram = Open}}) ->
+    {_, Cost} = long_cost(Packet, Pad, Open),
+    Cost;
+datagram_cost(Datagram, _State) ->
+    erlang:iolist_size(Datagram).
 
 amp_charge(
     Size, #state{cfg = #conn_cfg{role = server}, hs = #hs{address_validated = false} = HS} = State
@@ -4968,22 +5029,25 @@ emit({long, Level, Packet, Pad}, Meta, #state{hs = #hs{dgram = Open}} = State0) 
                 {Initials, [Packet | Handshakes], Size + byte_size(Packet), Pad0 orelse Pad}
         end,
     State1 = State#state{hs = HS#hs{dgram = Dgram, amp_tx = HS#hs.amp_tx + Cost}},
-    register_now(Meta, erlang:monotonic_time(millisecond), State1);
+    register_now(Meta, erlang:monotonic_time(millisecond), charge_remote(Cost, State1));
 emit(
     Datagram,
     Meta,
     #state{cfg = #conn_cfg{role = server}, hs = #hs{address_validated = false}} = State
 ) ->
+    Size = erlang:iolist_size(Datagram),
     State1 = State#state{
         socket_state = send_and_take_socket_state(Datagram, State),
-        hs = (State#state.hs)#hs{
-            amp_tx = (State#state.hs)#hs.amp_tx + erlang:iolist_size(Datagram)
-        }
+        hs = (State#state.hs)#hs{amp_tx = (State#state.hs)#hs.amp_tx + Size}
     },
-    register_now(Meta, erlang:monotonic_time(millisecond), State1);
+    register_now(Meta, erlang:monotonic_time(millisecond), charge_remote(Size, State1));
 emit(Datagram, Meta, State) ->
     State1 = State#state{socket_state = send_and_take_socket_state(Datagram, State)},
-    register_now(Meta, erlang:monotonic_time(millisecond), State1).
+    State2 = charge_remote(erlang:iolist_size(Datagram), State1),
+    register_now(Meta, erlang:monotonic_time(millisecond), State2).
+
+charge_remote(Size, #state{remote_addr = Addr} = State) ->
+    charge_pending_path(Addr, current_via(State), Size, State).
 
 %% Only a packet in flight is tracked or charged (RFC 9002 Section 2).
 register_now({_Space, _PN, _Size, _Frames, _AckEliciting, false}, _Now, State) ->
@@ -5001,8 +5065,15 @@ register_now({Space, PN, Size, Frames, AckEliciting, true}, Now, State) ->
 %% Mark the peer address validated once a server decrypts a Handshake
 %% packet from it (RFC 9000 §8.1) — lifts the amplification limit.
 amp_mark_validated(
-    handshake, #state{cfg = #conn_cfg{role = server}, hs = #hs{address_validated = false}} = State
+    handshake,
+    #state{
+        cfg = #conn_cfg{role = server, listener = Listener}, hs = #hs{address_validated = false}
+    } = State
 ) ->
+    case is_pid(Listener) of
+        true -> quic_listener:address_validated(Listener, self());
+        false -> ok
+    end,
     State#state{hs = (State#state.hs)#hs{address_validated = true}};
 amp_mark_validated(_Type, State) ->
     State.
@@ -5333,11 +5404,10 @@ fold_opened_finish(State1, N, Elicited) ->
 opened_frames({raw, Plain}, State) ->
     decode_and_process_streaming(app, Plain, State);
 opened_frames(Frames, State) when is_list(Frames) ->
-    {ok,
-        lists:foldl(
-            fun(F, S) -> process_frame_track_probing(app, F, S) end, State, Frames
-        ),
-        Frames}.
+    NewState = lists:foldl(
+        fun(F, S) -> process_frame_track_probing(app, F, S) end, State, Frames
+    ),
+    {ok, packet_done(NewState), Frames}.
 
 %% Textbook bulk train: every packet in the run carries exactly one
 %% stream frame, all for the same stream, offsets contiguous, no FIN,
@@ -5681,7 +5751,7 @@ handle_packet_loop(Data, State) ->
             }),
 
             bump(?C_PACKETS_RECEIVED, 1, NewState),
-            State1 = process_frames_noreenbl(Type, Frames, NewState),
+            State1 = packet_done(process_frames_noreenbl(Type, Frames, NewState)),
             ?QLOG_EMIT_FRAMES_PROCESSED((State1#state.cfg)#conn_cfg.qlog_ctx, Frames),
             State2 = server_schedule_0rtt_discard(
                 Type,
@@ -5739,11 +5809,11 @@ handle_packet_loop(Data, State) ->
             %% source, our CID expectation and the datagram head/tail so
             %% a misrouted datagram, a foreign connection's packet or a
             %% stateless reset can be told apart from a key/nonce bug.
-            ?LOG_WARNING(
+            ?LOG_DEBUG(
                 #{
                     what => packet_decode_decrypt_failed,
                     role => (State#state.cfg)#conn_cfg.role,
-                    reason => Reason,
+                    reason => log_reason(Reason),
                     size => byte_size(Data),
                     source => State#state.current_packet_source,
                     scid => binhex((State#state.cfg)#conn_cfg.scid),
@@ -5772,6 +5842,16 @@ handle_packet_loop(Data, State) ->
             end
     end.
 
+%% A parser exception's term can hold the rest of the datagram.
+log_reason({malformed, Class, Error}) when is_atom(Error) ->
+    {malformed, Class, Error};
+log_reason({malformed, Class, Error}) when is_tuple(Error), is_atom(element(1, Error)) ->
+    {malformed, Class, element(1, Error)};
+log_reason({malformed, Class, _}) ->
+    {malformed, Class, other};
+log_reason(Reason) ->
+    Reason.
+
 %% RFC 9001 Section 6.6: past the AEAD's integrity limit the connection
 %% closes with AEAD_LIMIT_REACHED and processes no more packets.
 count_auth_failure(decryption_failed, #state{auth_failures = N} = State) ->
@@ -5789,7 +5869,11 @@ count_auth_failure(_Reason, State) ->
     {ok, State}.
 
 integrity_limit(#state{app_keys = {#crypto_keys{cipher = Cipher}, _}}) ->
-    aead_integrity_limit(Cipher).
+    aead_integrity_limit(Cipher);
+integrity_limit(#state{hs = #hs{handshake_keys = {#crypto_keys{cipher = Cipher}, _}}}) ->
+    aead_integrity_limit(Cipher);
+integrity_limit(#state{}) ->
+    aead_integrity_limit(aes_128_gcm).
 
 aead_integrity_limit(aes_128_gcm) -> 1 bsl 52;
 aead_integrity_limit(aes_256_gcm) -> 1 bsl 52;
@@ -6400,7 +6484,7 @@ decode_short_header_packet(Data, State) ->
             %% No remaining data after short header packet
             case decrypt_app_packet(Header, EncryptedPayload, DecryptKeys, State) of
                 {error, decryption_failed} ->
-                    ?LOG_WARNING(#{what => short_header_decryption_failed}, ?QUIC_LOG_META),
+                    ?LOG_DEBUG(#{what => short_header_decryption_failed}, ?QUIC_LOG_META),
                     %% Decryption failed - check if this is a stateless reset
                     check_stateless_reset(Data, State);
                 {error, _} = Error ->
@@ -6664,7 +6748,35 @@ process_frames_noreenbl(Level, [Frame | Rest], State) ->
 %% Returns {ok, State, FrameList} where FrameList is accumulated for qlog/ACK tracking
 %% This is more efficient than decode_all + process_frames for typical packets
 decode_and_process_streaming(Level, Plaintext, State) ->
-    decode_and_process_streaming(Level, Plaintext, State, []).
+    {ok, NewState, Frames} = decode_and_process_streaming(Level, Plaintext, State, []),
+    {ok, packet_done(NewState), Frames}.
+
+%% Every PATH_CHALLENGE of a packet is answered (RFC 9000 Section 8.2.2),
+%% all in one packet, so a packet draws at most one answer. A closing
+%% connection answers none.
+packet_done(#state{path_challenges = []} = State) ->
+    State;
+packet_done(#state{path_challenges = Cs, close_reason = undefined} = State) ->
+    Datas = lists:sublist(lists:reverse(Cs), ?MAX_PATH_RESPONSES),
+    answer_path_challenges(Datas, State#state{path_challenges = []});
+packet_done(State) ->
+    State#state{path_challenges = []}.
+
+%% RFC 9000 Section 8.2.2: PATH_RESPONSE MUST be sent on the path where the
+%% PATH_CHALLENGE was received (to the source address of that packet).
+answer_path_challenges(
+    Datas,
+    #state{cfg = #conn_cfg{role = server}, current_packet_source = {_, _} = SourceAddr} = State
+) ->
+    case on_current_path(SourceAddr, State) of
+        true -> send_path_response_to_addr(SourceAddr, Datas, State);
+        false -> answer_probe_on_new_path(SourceAddr, Datas, State)
+    end;
+answer_path_challenges(Datas, #state{current_packet_source = {_, _} = SourceAddr} = State) ->
+    send_path_response_to_addr(SourceAddr, Datas, State);
+answer_path_challenges(Datas, State) ->
+    %% No source tracked: the answers go to remote_addr as ordinary frames.
+    lists:foldl(fun(Data, S) -> send_frame({path_response, Data}, S) end, State, Datas).
 
 decode_and_process_streaming(Level, <<>>, State, []) ->
     %% RFC 9000 Section 12.4: a packet with zero frames is a PROTOCOL_VIOLATION.
@@ -7184,30 +7296,10 @@ process_frame(Level, {max_streams, Dir, _}, State) when Level =/= app ->
         <<"MAX_STREAMS outside 1-RTT">>,
         State
     );
-%% PATH_CHALLENGE: Peer is probing the path, respond with PATH_RESPONSE
-%% RFC 9000 Section 8.2.2: PATH_RESPONSE MUST be sent on the path where the
-%% PATH_CHALLENGE was received (to the source address of that packet).
-process_frame(
-    app,
-    {path_challenge, ChallengeData},
-    #state{cfg = #conn_cfg{role = server}, current_packet_source = {_, _} = SourceAddr} = State
-) ->
-    case on_current_path(SourceAddr, State) of
-        true -> send_path_response_to_addr(SourceAddr, ChallengeData, State);
-        false -> answer_probe_on_new_path(SourceAddr, ChallengeData, State)
-    end;
-process_frame(app, {path_challenge, ChallengeData}, State) ->
-    %% Send PATH_RESPONSE to the address that sent the PATH_CHALLENGE
-    SourceAddr = State#state.current_packet_source,
-    case SourceAddr of
-        {_IP, _Port} ->
-            %% Send padded PATH_RESPONSE to the source address
-            send_path_response_to_addr(SourceAddr, ChallengeData, State);
-        undefined ->
-            %% Fallback: no source tracked (shouldn't happen in normal flow)
-            %% Send via normal send_frame to current remote_addr
-            send_frame({path_response, ChallengeData}, State)
-    end;
+%% PATH_CHALLENGE: answered with the packet's other challenges once the
+%% packet has been read (packet_done/1).
+process_frame(app, {path_challenge, ChallengeData}, #state{path_challenges = Cs} = State) ->
+    State#state{path_challenges = [ChallengeData | Cs]};
 %% PATH_RESPONSE: Response to our PATH_CHALLENGE
 process_frame(app, {path_response, ResponseData}, State) ->
     handle_path_response(ResponseData, State);
@@ -7411,6 +7503,13 @@ process_frame(
                     end
             end
     end;
+%% A repeated STOP_SENDING changes nothing (RFC 9000 Sections 3.1 and 3.5).
+process_frame(
+    app,
+    {stop_sending, StreamId, _ErrorCode},
+    #state{streams = Streams} = State
+) when (map_get(StreamId, Streams))#stream_state.stop_sending_received ->
+    State;
 %% STOP_SENDING: Peer wants us to stop sending on a stream
 %% RFC 9000 Section 19.5
 process_frame(
@@ -7437,6 +7536,7 @@ process_frame(
                                     StreamId,
                                     Stream#stream_state{
                                         state = stopped,
+                                        stop_sending_received = true,
                                         % Clear queued data
                                         send_buffer = []
                                     },
@@ -7445,7 +7545,13 @@ process_frame(
                             error ->
                                 Owner ! {quic, self(), {stream_opened, StreamId}},
                                 NewStream = new_peer_stream(StreamId, State),
-                                maps:put(StreamId, NewStream#stream_state{state = stopped}, Streams)
+                                maps:put(
+                                    StreamId,
+                                    NewStream#stream_state{
+                                        state = stopped, stop_sending_received = true
+                                    },
+                                    Streams
+                                )
                         end,
                     %% Notify owner - they should stop sending and may send RESET_STREAM
                     Owner ! {quic, self(), {stop_sending, StreamId, ErrorCode}},
@@ -7916,7 +8022,7 @@ buffer_crypto_data(Level, Offset, Data, State) ->
     %% Bound out-of-order CRYPTO reassembly so a peer cannot grow memory
     %% before the handshake completes (RFC 9000 §7.5). Offsets beyond the
     %% cap can never become contiguous, so reject them too.
-    BufferedBytes = quic_reassembly:reassembly_buffer_bytes(Buffer),
+    BufferedBytes = maps:get(LevelAtom, (State#state.hs)#hs.crypto_buffered, 0),
     Overflow =
         (Offset > ?MAX_CRYPTO_BUFFER_BYTES) orelse
             ((BufferedBytes + byte_size(Data)) > ?MAX_CRYPTO_BUFFER_BYTES) orelse
@@ -7956,10 +8062,8 @@ buffer_crypto_data(Level, Offset, Data, State) ->
                 end,
             %% Add data to buffer, keeping the longer chunk if the peer
             %% already sent one at this offset.
-            {NewBuffer, _} = quic_reassembly:keep_longest_chunk(Offset, Data, Buffer),
-            NewCryptoBuffer = maps:put(LevelAtom, NewBuffer, (State0#state.hs)#hs.crypto_buffer),
-
-            State1 = State0#state{hs = (State0#state.hs)#hs{crypto_buffer = NewCryptoBuffer}},
+            {NewBuffer, Added} = quic_reassembly:keep_longest_chunk(Offset, Data, Buffer),
+            State1 = store_crypto_buffer(LevelAtom, NewBuffer, Added, State0),
 
             %% Try to process contiguous data
             process_crypto_buffer(LevelAtom, State1)
@@ -7978,15 +8082,11 @@ process_crypto_buffer(Level, State) ->
             %% Update offset and remove from buffer
             NewOffset = ExpectedOffset + byte_size(Data),
             NewBuffer = gb_trees:delete(ExpectedOffset, Buffer),
-            NewCryptoBuffer = maps:put(Level, NewBuffer, (State1#state.hs)#hs.crypto_buffer),
-            NewCryptoOffset = maps:put(Level, NewOffset, (State1#state.hs)#hs.crypto_offset),
-
-            State2 = State1#state{
+            State2 = store_crypto_buffer(Level, NewBuffer, -byte_size(Data), State1#state{
                 hs = (State1#state.hs)#hs{
-                    crypto_buffer = NewCryptoBuffer,
-                    crypto_offset = NewCryptoOffset
+                    crypto_offset = maps:put(Level, NewOffset, (State1#state.hs)#hs.crypto_offset)
                 }
-            },
+            }),
 
             case crypto_level_closed(Level, State2) of
                 true -> reject_unconsumed_crypto(Level, NewOffset, State2);
@@ -8000,17 +8100,22 @@ process_crypto_buffer(Level, State) ->
             %% the offset, then retry once. Storing the trimmed buffer also
             %% stops duplicate retransmissions from accumulating against
             %% ?MAX_CRYPTO_BUFFER_BYTES and closing a healthy connection.
-            {Trimmed, _} = quic_reassembly:trim_reassembly_buffer(Buffer, ExpectedOffset),
-            State1 = State#state{
-                hs = (State#state.hs)#hs{
-                    crypto_buffer = maps:put(Level, Trimmed, (State#state.hs)#hs.crypto_buffer)
-                }
-            },
+            {Trimmed, Removed} = quic_reassembly:trim_reassembly_buffer(Buffer, ExpectedOffset),
+            State1 = store_crypto_buffer(Level, Trimmed, -Removed, State),
             case gb_trees:is_defined(ExpectedOffset, Trimmed) of
                 true -> process_crypto_buffer(Level, State1);
                 false -> State1
             end
     end.
+
+store_crypto_buffer(Level, Buffer, Delta, #state{hs = HS} = State) ->
+    #hs{crypto_buffer = Buffers, crypto_buffered = Buffered} = HS,
+    State#state{
+        hs = HS#hs{
+            crypto_buffer = maps:put(Level, Buffer, Buffers),
+            crypto_buffered = maps:update_with(Level, fun(B) -> B + Delta end, Delta, Buffered)
+        }
+    }.
 
 reject_unconsumed_crypto(Level, Offset, State) ->
     Buffer = maps:get(Level, (State#state.hs)#hs.crypto_buffer),
@@ -9710,16 +9815,23 @@ process_stream_data_slow(StreamId, Offset, Data, Fin, State) ->
             B -> B
         end,
     CurrentOffset = Stream#stream_state.recv_offset,
-    IsDuplicate = Offset < CurrentOffset orelse gb_trees:is_defined(Offset, RecvBuffer),
     Highest = highest_received(Stream),
     NewBytes = max(0, EndOffset - Highest),
 
-    %% Only check buffer limit for new (non-duplicate) data
-    BufferOverflow =
-        case IsDuplicate of
-            true -> false;
-            false -> RecvBufferBytes + DataSize + ?REASSEMBLY_ENTRY_BYTES > ?MAX_RECV_BUFFER_BYTES
+    %% What buffering this frame can add, including a longer chunk that
+    %% replaces a shorter one at an offset already held.
+    BufferGrowth =
+        case Offset < CurrentOffset of
+            true ->
+                0;
+            false ->
+                case gb_trees:lookup(Offset, RecvBuffer) of
+                    {value, Existing} -> max(0, DataSize - byte_size(Existing));
+                    none -> DataSize + ?REASSEMBLY_ENTRY_BYTES
+                end
         end,
+    BufferOverflow =
+        BufferGrowth > 0 andalso RecvBufferBytes + BufferGrowth > ?MAX_RECV_BUFFER_BYTES,
 
     case {EndOffset > RecvMaxData, DataReceived + NewBytes > MaxDataLocal, BufferOverflow} of
         {true, _, _} ->
@@ -9986,7 +10098,9 @@ release_withheld_credit(#state{credit_withheld = Withheld} = State) ->
         State#state{credit_withheld = sets:new([{version, 2}])},
         Withheld
     ),
-    conn_grant(State1).
+    State2 = streams_grant(bidi, State1),
+    State3 = streams_grant(uni, State2),
+    conn_grant(State3).
 
 %% MAX_DATA when the connection's headroom (limit - received) falls under
 %% half the window. The new limit is anchored on what readers have taken:
@@ -11234,26 +11348,38 @@ peer_recv_flow(_State) -> auto.
 peer_send_limit(uni_peer_initiated, _State) -> 0;
 peer_send_limit(Kind, State) -> get_peer_stream_limit(Kind, State).
 
-credit_peer_on_reclaim(StreamId, Role, State) ->
-    #state{streams_reclaimed = {Bidi, Uni}, streams_credit_step = {BidiStep, UniStep}} = State,
+credit_peer_on_reclaim(StreamId, Role, #state{streams_reclaimed = {Bidi, Uni}} = State) ->
     case stream_class(StreamId, Role) of
-        {bidi, peer} when Bidi + 1 >= BidiStep ->
-            N = State#state.max_streams_bidi_local + Bidi + 1,
-            send_frame({max_streams, bidi, N}, State#state{
-                max_streams_bidi_local = N, streams_reclaimed = {0, Uni}
-            });
-        {bidi, peer} ->
-            State#state{streams_reclaimed = {Bidi + 1, Uni}};
-        {uni, peer} when Uni + 1 >= UniStep ->
-            N = State#state.max_streams_uni_local + Uni + 1,
-            send_frame({max_streams, uni, N}, State#state{
-                max_streams_uni_local = N, streams_reclaimed = {Bidi, 0}
-            });
-        {uni, peer} ->
-            State#state{streams_reclaimed = {Bidi, Uni + 1}};
-        _ ->
-            State
+        {bidi, peer} -> streams_grant(bidi, State#state{streams_reclaimed = {Bidi + 1, Uni}});
+        {uni, peer} -> streams_grant(uni, State#state{streams_reclaimed = {Bidi, Uni + 1}});
+        _ -> State
     end.
+
+%% MAX_STREAMS once a step of reclaimed streams has piled up, unless the
+%% owner is behind; the count waits in streams_reclaimed until it is not.
+streams_grant(Dir, State) ->
+    #state{streams_reclaimed = {Bidi, Uni}, streams_credit_step = {BidiStep, UniStep}} = State,
+    Due =
+        case Dir of
+            bidi -> Bidi >= BidiStep;
+            uni -> Uni >= UniStep
+        end,
+    case Due andalso credit_allowed(State) of
+        false -> State;
+        {false, State1} -> State1;
+        {true, State1} -> send_streams_credit(Dir, State1)
+    end.
+
+send_streams_credit(bidi, #state{streams_reclaimed = {Bidi, Uni}} = State) ->
+    N = State#state.max_streams_bidi_local + Bidi,
+    send_frame({max_streams, bidi, N}, State#state{
+        max_streams_bidi_local = N, streams_reclaimed = {0, Uni}
+    });
+send_streams_credit(uni, #state{streams_reclaimed = {Bidi, Uni}} = State) ->
+    N = State#state.max_streams_uni_local + Uni,
+    send_frame({max_streams, uni, N}, State#state{
+        max_streams_uni_local = N, streams_reclaimed = {Bidi, 0}
+    }).
 
 streams_credit_step(Opts) ->
     Bidi = maps:get(max_streams_bidi, Opts, ?DEFAULT_MAX_STREAMS_BIDI),
@@ -12337,6 +12463,18 @@ queue_drop_oldest(Q) ->
         {{value, _}, Rest} -> Rest;
         {empty, _} -> Q
     end.
+
+%% A client keeps the name it verifies the certificate against, which may
+%% be an address; quic_tls leaves that out of SNI.
+sent_server_name(#state{hs = #hs{server_name = Name}, cfg = #conn_cfg{role = Role}}) when
+    is_binary(Name)
+->
+    case Role =:= client andalso quic_cert:host_address(Name) of
+        {ok, _Address} -> {error, no_server_name};
+        _ -> {ok, Name}
+    end;
+sent_server_name(_State) ->
+    {error, no_server_name}.
 
 %% Stats snapshot used by quic:datagram_stats/1.
 datagram_stats_snapshot(State) ->
@@ -15912,7 +16050,7 @@ send_path_challenge(
             %% Send to the specific path address (not current remote_addr)
             PacketSize = byte_size(Packet),
             case
-                amp_allows(Packet, State) andalso PacketSize =< Room andalso
+                hs_amp_allows(PacketSize, State) andalso PacketSize =< Room andalso
                     send_packet_via(Via, IP, Port, Packet, State)
             of
                 ok ->
@@ -15974,13 +16112,26 @@ add_short_challenge(Data, Short) ->
 %% the packet containing the PATH_CHALLENGE.
 -spec send_path_response_to_addr(
     {inet:ip_address(), inet:port_number()},
-    binary(),
+    [binary()],
     #state{}
 ) -> #state{}.
-send_path_response_to_addr(Addr, ResponseData, #state{current_packet_via = Via} = State) ->
-    send_path_frames(
-        Addr, Via, addr_dcid(Addr, Via, State), [{path_response, ResponseData}], State
-    ).
+send_path_response_to_addr(Addr, Datas, #state{current_packet_via = Via} = State) ->
+    Frames = [{path_response, Data} || Data <- Datas],
+    case on_path(Addr, Via, State) of
+        true -> send_path_response_in_flight(Addr, Via, Frames, State);
+        false -> send_path_frames(Addr, Via, addr_dcid(Addr, Via, State), Frames, State)
+    end.
+
+%% On the current path the answer is in flight like any other packet
+%% (RFC 9002 Sections 2 and 7), and waits for the window.
+send_path_response_in_flight(Addr, Via, Frames, State0) ->
+    case admit_in_flight(1200 - ?PACKET_OVERHEAD, State0) of
+        {ok, State1, CCState} ->
+            State = State1#state{cc_state = CCState},
+            send_path_frames(Addr, Via, addr_dcid(Addr, Via, State), Frames, true, State);
+        {blocked, State1} ->
+            hold_frames(Frames, State1)
+    end.
 
 on_current_path(Addr, #state{current_packet_via = Via} = State) ->
     on_path(Addr, Via, State).
@@ -15989,7 +16140,7 @@ on_current_path(Addr, #state{current_packet_via = Via} = State) ->
 %% preferred address: answer it and challenge the path back in the same
 %% packet, under a CID of the path's own (RFC 9000 Sections 8.2 and 9.5).
 %% The path is kept so the client's response validates it.
-answer_probe_on_new_path(Addr, ResponseData, #state{current_packet_via = Via} = State0) ->
+answer_probe_on_new_path(Addr, Datas, #state{current_packet_via = Via} = State0) ->
     {State, DCID, Seq} =
         case
             [
@@ -16001,14 +16152,14 @@ answer_probe_on_new_path(Addr, ResponseData, #state{current_packet_via = Via} = 
             [#path_state{dcid = D, dcid_seq = Q} | _] -> {State0, D, Q};
             [] -> probe_cid_for(Addr, Via, State0)
         end,
-    answer_probe_on_new_path(Addr, Via, ResponseData, State, DCID, Seq).
+    answer_probe_on_new_path(Addr, Via, Datas, State, DCID, Seq).
 
 %% RFC 9000 Section 9.5: a CID is never used from two local addresses, so
 %% a probe on another of our sockets needs an unused CID or goes
 %% unanswered.
-answer_probe_on_new_path(_Addr, _Via, _ResponseData, State, none, _Seq) ->
+answer_probe_on_new_path(_Addr, _Via, _Datas, State, none, _Seq) ->
     State;
-answer_probe_on_new_path(Addr, Via, ResponseData, #state{mig = Mig} = State, DCID, Seq) ->
+answer_probe_on_new_path(Addr, Via, Datas, #state{mig = Mig} = State, DCID, Seq) ->
     {Path0, Others} =
         case lists:partition(fun(P) -> is_path(Addr, Via, P) end, alt_paths(State)) of
             {[P | _], Rest} ->
@@ -16018,7 +16169,8 @@ answer_probe_on_new_path(Addr, Via, ResponseData, #state{mig = Mig} = State, DCI
         end,
     Path1 = Path0#path_state{dcid = DCID, dcid_seq = Seq, via = Via},
     ChallengeData = crypto:strong_rand_bytes(8),
-    Both = [{path_response, ResponseData}, {path_challenge, ChallengeData}],
+    Responses = [{path_response, Data} || Data <- Datas],
+    Both = Responses ++ [{path_challenge, ChallengeData}],
     {Path, Frames} =
         case path_room(Addr, Via, with_alt_path(Path1, Others, State)) of
             Room when Room >= 1200 ->
@@ -16035,7 +16187,7 @@ answer_probe_on_new_path(Addr, Via, ResponseData, #state{mig = Mig} = State, DCI
                     Both
                 };
             _ ->
-                {Path1, [{path_response, ResponseData}]}
+                {Path1, Responses}
         end,
     State1 = keep_probed_path(Path, Others, State),
     send_path_frames(Addr, Via, path_dcid(Path, State1), Frames, State1).
@@ -16069,11 +16221,15 @@ is_path(_Addr, _Via, _Path) -> false.
 
 %% One 1-RTT packet of path frames to Addr through the socket of path
 %% Via, padded to 1200 bytes (RFC 9000 Section 8.2.1).
+send_path_frames(Addr, Via, DCID, Frames, State) ->
+    send_path_frames(Addr, Via, DCID, Frames, false, State).
+
 send_path_frames(
     {IP, Port},
     Via,
     DCID,
     Frames,
+    InFlight,
     #state{
         app_keys = AppKeys,
         pn_app = PNSpace,
@@ -16103,7 +16259,7 @@ send_path_frames(
             PacketSize = byte_size(Packet),
             case PacketSize =< Room andalso send_packet_via(Via, IP, Port, Packet, State) of
                 ok ->
-                    charge_pending_path(
+                    State1 = charge_pending_path(
                         {IP, Port},
                         Via,
                         PacketSize,
@@ -16113,7 +16269,9 @@ send_path_frames(
                             PacketSize,
                             State#state{pn_app = PNSpace#pn_space{next_pn = PN + 1}}
                         )
-                    );
+                    ),
+                    Meta = {app, PN, PacketSize, Frames, true, InFlight},
+                    register_now(Meta, erlang:monotonic_time(millisecond), State1);
                 %% Over the unvalidated-address limit: not sent, like a
                 %% failed send; the peer's next probe is answered.
                 false ->
@@ -16311,9 +16469,8 @@ close_socket_state_quietly(SocketState) ->
 
 %% Before the handshake completes there is no path validation to fall
 %% back on, and a NAT rebinding leaves the old address dead, so the
-%% server sends to wherever the newest packet came from. Until the
-%% client's first Handshake packet the anti-amplification limit covers
-%% every address alike.
+%% server sends to wherever the newest packet came from, within the
+%% anti-amplification limit of that address.
 follow_handshake_peer(RemoteAddr, Size, Before, #state{remote_addr = Current} = After) when
     RemoteAddr =/= Current
 ->
@@ -16350,8 +16507,10 @@ challenge_handshake_peer(NewAddr, Size, #state{app_keys = {_, _}, mig = Mig} = S
     },
     State2 = send_path_challenge(NewAddr, ChallengeData, State1#state.dcid, State1),
     start_path_validation_timer(State2);
-challenge_handshake_peer(NewAddr, _Size, State) ->
-    State#state{remote_addr = NewAddr}.
+challenge_handshake_peer(NewAddr, _Size, #state{hs = #hs{address_validated = false}} = State) ->
+    State#state{remote_addr = NewAddr};
+challenge_handshake_peer(_NewAddr, _Size, State) ->
+    State.
 
 %% A challenge sent during the handshake may have reached a client that
 %% could not decrypt it yet. Now that it can, the same challenge goes
@@ -17435,10 +17594,13 @@ generate_stateless_reset_token(CID, #state{cfg = #conn_cfg{stateless_reset_secre
 %% client can skip the retry round-trip on a future connection.
 %% Requires a token secret; reuses the same listener-wide secret as
 %% stateless reset to avoid spawning a second knob. Only emitted on
-%% server-role connections that reached the connected state.
+%% server-role connections that reached the connected state, and not
+%% while the client's current address is still being validated.
 maybe_send_new_token(#state{cfg = #conn_cfg{role = client}} = State) ->
     State;
 maybe_send_new_token(#state{cfg = #conn_cfg{stateless_reset_secret = undefined}} = State) ->
+    State;
+maybe_send_new_token(#state{mig = #mig{migration_state = validating_peer}} = State) ->
     State;
 maybe_send_new_token(
     #state{

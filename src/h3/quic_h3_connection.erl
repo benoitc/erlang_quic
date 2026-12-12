@@ -149,6 +149,7 @@
 
 %% Exposed for tests and introspection; not part of the public H3 API.
 -export([
+    test_deferred_requests/1,
     test_discarded_uni_streams/1,
     test_stream/2,
     test_push_stream/2,
@@ -364,7 +365,9 @@
     no_content_ended = {sets:new([{version, 2}]), queue:new()} ::
         {sets:set(no_content_key()), queue:queue(no_content_key())},
     %% Held streams answered in full, by monitor on the answering process.
-    answered_unread = #{} :: #{reference() => stream_id()}
+    answered_unread = #{} :: #{reference() => stream_id()},
+    %% The process each request was dispatched to, while its stream is known.
+    request_handlers = #{} :: #{stream_id() => pid()}
 }).
 
 %%====================================================================
@@ -1523,7 +1526,7 @@ closing(_EventType, _Event, _State) ->
 %% after it the owner learns the peer's error code.
 handle_quic_failed(Reason, #state{owner = Owner} = State) ->
     Owner ! {quic_h3, self(), {closed, Reason}},
-    {stop, normal, State}.
+    {stop, normal, stop_request_handlers(State)}.
 
 %% A peer closing with no error is a normal close.
 live_close_reason({peer_closed, application, Code, _}) when
@@ -1535,8 +1538,9 @@ live_close_reason(Reason) ->
 
 %% A cleanly closed QUIC connection must not crash the H3 process:
 %% only an abnormal QUIC exit is propagated as {quic_closed, Reason}.
-handle_quic_down(Reason, #state{owner = Owner} = State) ->
+handle_quic_down(Reason, #state{owner = Owner} = State0) ->
     Owner ! {quic_h3, self(), {closed, Reason}},
+    State = stop_request_handlers(State0),
     case Reason of
         normal -> {stop, normal, State};
         shutdown -> {stop, normal, State};
@@ -3331,7 +3335,8 @@ process_request_frame(StreamId, Frame, FrameFin, Rest, Fin, Stream, State) ->
 %% aborted unless the peer's FIN has been seen (RFC 9000 Section 3.5). The
 %% entry is then kept, marked reset, to swallow what arrives; after the
 %% FIN nothing does, and store_stream/3 drops it.
-fail_request_stream(StreamId, Code, Fin, Stream, State) ->
+fail_request_stream(StreamId, Code, Fin, Stream, State0) ->
+    State = stop_request_handler(StreamId, {stream_reset, StreamId, Code}, State0),
     State1 = release_buffered(StreamId, reset_request_stream(StreamId, Code, State)),
     Reset = not Fin andalso stop_reading(StreamId, Code, Stream, State1),
     {Stream#h3_stream{state = closed, reset = Reset, data_remaining = 0}, State1}.
@@ -3788,38 +3793,73 @@ notify_headers_received(
     #state{defer_requests = true, settings_received = false, deferred_requests = Q} = State
 ) ->
     Req = {StreamId, Stream#h3_stream.method, Stream#h3_stream.path, Headers},
-    State#state{deferred_requests = [Req | Q]};
+    State#state{deferred_requests = [Req | live_requests(Q, State)]};
 notify_headers_received(StreamId, Headers, Stream, Owner, server, State) ->
-    dispatch_request(Owner, {StreamId, Stream#h3_stream.method, Stream#h3_stream.path, Headers}),
-    State;
+    dispatch_request(
+        Owner, {StreamId, Stream#h3_stream.method, Stream#h3_stream.path, Headers}, State
+    );
 notify_headers_received(StreamId, Headers, Stream, Owner, client, State) ->
     Status = Stream#h3_stream.status,
     Owner ! {quic_h3, self(), {response, StreamId, Status, Headers}},
     State.
 
-dispatch_request(Owner, {StreamId, Method, Path, Headers}) ->
+dispatch_request(Owner, {StreamId, Method, Path, Headers}, State) ->
     Owner ! {quic_h3, self(), {request, StreamId, Method, Path, Headers}},
-    invoke_handler(self(), StreamId, Method, Path, Headers).
+    case invoke_handler(self(), StreamId, Method, Path, Headers) of
+        Pid when is_pid(Pid) ->
+            #state{request_handlers = Handlers, streams = Streams} = State,
+            Known = maps:filter(fun(Id, _) -> is_map_key(Id, Streams) end, Handlers),
+            State#state{request_handlers = Known#{StreamId => Pid}};
+        ok ->
+            State
+    end.
 
-%% In arrival order, skipping streams the peer has reset meanwhile.
-dispatch_deferred_requests(#state{deferred_requests = []} = State) ->
-    State;
-dispatch_deferred_requests(#state{deferred_requests = Q, owner = Owner, streams = Streams} = State) ->
-    lists:foreach(
-        fun({StreamId, _, _, _} = Req) ->
-            case Streams of
-                #{StreamId := #h3_stream{reset = true}} -> ok;
-                _ -> dispatch_request(Owner, Req)
+%% RFC 9114 Section 4.1.1: a client cancels a request whose response is
+%% no longer of interest, and a request this side reset for an error gets
+%% no response either. Its handler is stopped unless a process, the
+%% handler or one it handed the stream to, registered for the stream,
+%% in which case that process was told.
+stop_request_handler(StreamId, Reason, #state{request_handlers = Handlers} = State) ->
+    case maps:take(StreamId, Handlers) of
+        {Pid, Rest} ->
+            case is_map_key(StreamId, State#state.stream_handlers) of
+                true -> ok;
+                false -> exit(Pid, {shutdown, Reason})
+            end,
+            State#state{request_handlers = Rest};
+        error ->
+            State
+    end.
+
+stop_request_handlers(#state{request_handlers = Handlers} = State) ->
+    maps:fold(
+        fun(StreamId, _Pid, S) ->
+            case live_stream(StreamId, S#state.streams) of
+                {ok, _} -> stop_request_handler(StreamId, connection_closed, S);
+                error -> S
             end
         end,
-        lists:reverse(Q)
-    ),
-    State#state{deferred_requests = []}.
+        State,
+        Handlers
+    ).
+
+%% In arrival order, skipping streams reset or ended meanwhile.
+dispatch_deferred_requests(#state{deferred_requests = []} = State) ->
+    State;
+dispatch_deferred_requests(#state{deferred_requests = Q, owner = Owner} = State) ->
+    lists:foldl(
+        fun(Req, S) -> dispatch_request(Owner, Req, S) end,
+        State#state{deferred_requests = []},
+        lists:reverse(live_requests(Q, State))
+    ).
+
+live_requests(Q, #state{streams = Streams}) ->
+    [Req || {StreamId, _, _, _} = Req <- Q, live_stream(StreamId, Streams) =/= error].
 
 %% WebTransport draft-17 §7.1: stream headers depend on the draft the
 %% client's SETTINGS select, so the streams wait for them.
 hold_stream_data(StreamId, Data, Fin, #state{held_bytes = Bytes} = State) ->
-    case Bytes + byte_size(Data) > State#state.max_buffered_body of
+    case Bytes + charge(Data) > State#state.max_buffered_body of
         true ->
             {error, {connection_error, ?H3_EXCESSIVE_LOAD, <<"streams held before SETTINGS">>},
                 State};
@@ -3827,7 +3867,7 @@ hold_stream_data(StreamId, Data, Fin, #state{held_bytes = Bytes} = State) ->
             {ok, State#state{
                 held_streams = (State#state.held_streams)#{StreamId => true},
                 held_data = [{StreamId, Data, Fin} | State#state.held_data],
-                held_bytes = Bytes + byte_size(Data)
+                held_bytes = Bytes + charge(Data)
             }}
     end.
 
@@ -3852,7 +3892,7 @@ drop_held_stream(StreamId, #state{held_streams = Held} = State) when is_map_key(
     State#state{
         held_streams = maps:remove(StreamId, Held),
         held_data = Kept,
-        held_bytes = lists:sum([byte_size(D) || {_, D, _} <- Kept])
+        held_bytes = lists:sum([charge(D) || {_, D, _} <- Kept])
     };
 drop_held_stream(_StreamId, State) ->
     State.
@@ -4466,6 +4506,9 @@ test_stream_data_buffers(#state{stream_data_buffers = Buffers}) ->
 
 test_stream_handlers(#state{stream_handlers = Handlers}) ->
     Handlers.
+
+test_deferred_requests(#state{deferred_requests = Q}) ->
+    Q.
 
 test_streams(#state{streams = Streams}) ->
     Streams.
@@ -6109,7 +6152,7 @@ handle_connection_error(
     Phrase = reason_phrase(Reason),
     Owner ! {quic_h3, self(), {error, ErrorCode, Phrase}},
     quic:safe_close(QuicConn, ErrorCode, Phrase),
-    close_with({h3_error, ErrorCode, Phrase}, State).
+    close_with({h3_error, ErrorCode, Phrase}, stop_request_handlers(State)).
 
 reason_phrase(Reason) when is_binary(Reason) ->
     Reason;
@@ -6141,7 +6184,9 @@ report_local_reset(StreamId, ErrorCode, State) ->
 %% RESET_STREAM or RESET_STREAM_AT from the peer: clean up, then tell
 %% whoever waits on a request stream. Claimed streams were told already.
 handle_peer_reset(StreamId, ErrorCode, FinalSize, State0) ->
-    State = drop_held_stream(StreamId, State0),
+    State = stop_unless_reset_here(
+        StreamId, {stream_reset, StreamId, ErrorCode}, drop_held_stream(StreamId, State0)
+    ),
     case handle_stream_closed(StreamId, ErrorCode, FinalSize, State) of
         {ok, State1} ->
             case is_request_stream(StreamId, State) andalso not locally_reset(StreamId, State) of
@@ -6160,13 +6205,23 @@ handle_peer_stop_sending(StreamId, ErrorCode, #state{owner = Owner} = State) ->
     case claimed_stream_direction(StreamId, State) of
         {ok, Direction} ->
             Owner !
-                {quic_h3, self(), {stream_type_stop_sending, Direction, StreamId, ErrorCode}};
+                {quic_h3, self(), {stream_type_stop_sending, Direction, StreamId, ErrorCode}},
+            State;
         error when (StreamId band 2) =:= 0 ->
-            notify_stream(StreamId, {stop_sending, StreamId, ErrorCode}, State);
+            notify_stream(StreamId, {stop_sending, StreamId, ErrorCode}, State),
+            stop_unless_reset_here(StreamId, {stop_sending, StreamId, ErrorCode}, State);
         error ->
-            ok
-    end,
-    State.
+            State
+    end.
+
+%% A stream this side reset had its handler stopped then, or was
+%% cancelled by the application, which keeps its handler; a finished
+%% one keeps it too.
+stop_unless_reset_here(StreamId, Reason, State) ->
+    case live_stream(StreamId, State#state.streams) of
+        {ok, _} -> stop_request_handler(StreamId, Reason, State);
+        error -> State
+    end.
 
 %% Reset by this side, which reported it then.
 locally_reset(StreamId, #state{streams = Streams}) ->

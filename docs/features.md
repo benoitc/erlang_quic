@@ -247,6 +247,7 @@ ok = quic:set_stream_reliable_size(Conn, StreamId, byte_size(Header)).
 - `quic:peername/1` - Get peer address
 - `quic:sockname/1` - Get local address
 - `quic:peercert/1` - Get peer certificate
+- `quic:server_name/1` - Get the server name (SNI) the client sent, on either side, once connected; `{error, no_server_name}` when it sent none
 - `quic:set_owner/2` - Make another process the owner, the one that receives `{quic, Conn, _}` events, without waiting
 - `quic:set_owner_sync/2` - The same, returning once the swap is done. A connection that is closing or gone returns `{error, closed}`; the current owner keeps the `{quic, Conn, {closed, Reason}}` it was sent. Events already delivered stay with the current owner; forwarding them after the call can put them behind newer ones, so give the final owner to `quic:connect/4` or the listener's `connection_handler` instead
 - `quic:migrate/1,2` - Trigger connection migration (with optional timeout)
@@ -358,7 +359,7 @@ ok = quic:set_stream_reliable_size(Conn, StreamId, byte_size(Header)).
 - `max_stream_data_bidi_remote` - Stream-level limit for streams the peer opens
 - `max_stream_data_uni` - Stream-level limit for unidirectional streams
 - `max_receive_window` - Largest window the receive limits grow to (default: 8 MiB, minimum: 16 KiB)
-- `max_owner_queue` - Receive credit waits, and DATAGRAMs are dropped, while the owner's mailbox holds more messages than this (default: 1000, or `infinity`)
+- `max_owner_queue` - Receive and stream credit wait, and DATAGRAMs are dropped, while the owner's mailbox holds more messages than this (default: 1000, or `infinity`)
 - `max_datagram_frame_size` - Max datagram size to accept (0 = disabled, default: 0)
 - `datagram_recv_queue_len` - Bounded receive queue for inbound datagrams (default: `infinity`; drops oldest on overflow, tracked via `datagram_stats/1`)
 - `reset_stream_at` - Enable RESET_STREAM_AT extension (default: false)

@@ -109,6 +109,7 @@
     get_connections/1,
     register_cid/3,
     retire_cid/2,
+    address_validated/2,
     has_auth_method/1,
     validate_reset_secret/1,
     validate_lb_config/1
@@ -138,6 +139,9 @@
 %% How long a stopping listener waits for its connections to close.
 -define(CLOSE_CONNECTIONS_MS, 1000).
 -define(RETRY_TOKEN_MAX_AGE_MS, 10000).
+%% Connections whose client address is not yet validated (RFC 9000
+%% Section 8.1) past which a client without a token gets a Retry.
+-define(DEFAULT_MAX_UNVALIDATED_CONNECTIONS, 1024).
 
 -define(QUIC_LOG_META, #{
     domain => [erlang_quic, listener], report_cb => fun quic_log:format_report/2
@@ -145,6 +149,13 @@
 
 %% Packets drained from the listener mailbox into one receive sweep.
 -define(RECV_SWEEP_MAX, 256).
+
+%% Listener mailbox length above which the socket-backend receiver drops
+%% datagrams that are not for a known connection, and above which it
+%% drops everything.
+-define(LISTENER_RECV_QUEUE_MAX, 1024).
+-define(LISTENER_RECV_QUEUE_HARD_MAX, 4096).
+-define(LISTENER_RECV_QUEUE_CHECK_INTERVAL, 16).
 
 %% TLS credentials and ALPN handed to every connection this listener
 %% starts.
@@ -187,6 +198,10 @@
     %% Pid -> Connection ID, for the connections this listener started,
     %% so an exit deletes by key instead of scanning `connections'
     cid_index :: ets:tid(),
+    %% The connections this listener started whose client address is not
+    %% yet validated
+    unvalidated :: ets:tid(),
+    max_unvalidated = ?DEFAULT_MAX_UNVALIDATED_CONNECTIONS :: non_neg_integer() | infinity,
     tickets_table :: ets:tid(),
     %% Whether this listener owns the ETS tables (false in pool mode)
     owns_tables = true :: boolean(),
@@ -277,6 +292,12 @@ register_cid(Listener, CID, ConnPid) ->
 -spec retire_cid(pid(), binary()) -> ok.
 retire_cid(Listener, CID) ->
     gen_server:cast(Listener, {retire_cid, CID}).
+
+%% @doc Called by a connection once it has validated its client's
+%% address (RFC 9000 Section 8.1).
+-spec address_validated(pid(), pid()) -> ok.
+address_validated(Listener, ConnPid) ->
+    gen_server:cast(Listener, {address_validated, ConnPid}).
 
 %%====================================================================
 %% gen_server callbacks
@@ -433,7 +454,7 @@ handle_continue(discover_manager, {Socket, SocketState, Backend, Opts, Preferred
     ALPNList = maps:get(alpn, Opts, [<<"h3">>]),
     ConnHandler = maps:get(connection_handler, Opts, undefined),
 
-    {ConnTab, TicketTab, IndexOpts, OwnsTables} = get_tables(Opts),
+    {ConnTab, TicketTab, Unvalidated, IndexOpts, OwnsTables} = get_tables(Opts),
 
     %% Get actual port and bound address
     ActualPort = get_socket_port(Socket, SocketState, Backend),
@@ -445,7 +466,7 @@ handle_continue(discover_manager, {Socket, SocketState, Backend, Opts, Preferred
     {ok, {CIDConfig, DCIDLen}} = init_cid_config(Opts, ResetSecret),
 
     %% Start GRO receiver if using socket backend
-    GROReceiver = maybe_start_gro_receiver(Backend, SocketState),
+    GROReceiver = maybe_start_gro_receiver(Backend, SocketState, ConnTab, DCIDLen),
     {SendSender, SendGSOCounter} = maybe_start_shared_sender(Backend, SocketState),
 
     State = #listener_state{
@@ -468,6 +489,10 @@ handle_continue(discover_manager, {Socket, SocketState, Backend, Opts, Preferred
         },
         connections = ConnTab,
         cid_index = ets:new(quic_cid_index, [bag, private | IndexOpts]),
+        unvalidated = Unvalidated,
+        max_unvalidated = maps:get(
+            max_unvalidated_connections, Opts, ?DEFAULT_MAX_UNVALIDATED_CONNECTIONS
+        ),
         tickets_table = TicketTab,
         owns_tables = OwnsTables,
         reset_secret = ResetSecret,
@@ -548,10 +573,14 @@ get_socket_sockname(Socket, _SocketState, gen_udp) ->
     inet:sockname(Socket).
 
 %% Start GRO receiver process for socket backend
-maybe_start_gro_receiver(socket, SocketState) when SocketState =/= undefined ->
+maybe_start_gro_receiver(socket, SocketState, Conns, DCIDLen) when SocketState =/= undefined ->
     Listener = self(),
-    spawn_link(fun() -> gro_receive_loop(SocketState, Listener) end);
-maybe_start_gro_receiver(_, _) ->
+    spawn_link(fun() ->
+        gro_receive_loop(
+            SocketState, Listener, Conns, DCIDLen, ?LISTENER_RECV_QUEUE_CHECK_INTERVAL
+        )
+    end);
+maybe_start_gro_receiver(_, _, _, _) ->
     undefined.
 
 maybe_start_shared_sender(socket, SocketState) when SocketState =/= undefined ->
@@ -561,17 +590,53 @@ maybe_start_shared_sender(_, _) ->
 
 %% GRO receiver loop - runs in separate process
 %% Does blocking recvmsg calls and forwards packets to listener
-gro_receive_loop(SocketState, Listener) ->
+gro_receive_loop(SocketState, Listener, Conns, DCIDLen, Unchecked) ->
     case quic_socket:recv(SocketState, infinity) of
         {ok, {IP, Port}, Packets} ->
-            %% Send packets to listener (may be multiple with GRO)
-            Listener ! {gro_packets, IP, Port, Packets},
-            gro_receive_loop(SocketState, Listener);
+            Unchecked1 = forward_to_listener(
+                Listener, IP, Port, Packets, Conns, DCIDLen, Unchecked
+            ),
+            gro_receive_loop(SocketState, Listener, Conns, DCIDLen, Unchecked1);
         {error, closed} ->
             ok;
         {error, _Reason} ->
             %% Retry on transient errors
-            gro_receive_loop(SocketState, Listener)
+            gro_receive_loop(SocketState, Listener, Conns, DCIDLen, Unchecked)
+    end.
+
+%% The socket backend has no `{active, N}' to leave datagrams in the
+%% kernel while the listener is behind. The listener's mailbox is read
+%% once per ?LISTENER_RECV_QUEUE_CHECK_INTERVAL forwarded messages, and
+%% on every message while it is over the bound.
+forward_to_listener(Listener, IP, Port, Packets, _Conns, _DCIDLen, Unchecked) when
+    Unchecked < ?LISTENER_RECV_QUEUE_CHECK_INTERVAL
+->
+    Listener ! {gro_packets, IP, Port, Packets},
+    Unchecked + 1;
+forward_to_listener(Listener, IP, Port, Packets, Conns, DCIDLen, Unchecked) ->
+    case erlang:process_info(Listener, message_queue_len) of
+        {message_queue_len, QLen} when QLen > ?LISTENER_RECV_QUEUE_HARD_MAX ->
+            count_recv_drop(length(Packets)),
+            Unchecked;
+        {message_queue_len, QLen} when QLen > ?LISTENER_RECV_QUEUE_MAX ->
+            Routable = [P || P <- Packets, routable(P, Conns, DCIDLen)],
+            case Routable of
+                [] -> ok;
+                _ -> Listener ! {gro_packets, IP, Port, Routable}
+            end,
+            count_recv_drop(length(Packets) - length(Routable)),
+            Unchecked;
+        _ ->
+            Listener ! {gro_packets, IP, Port, Packets},
+            0
+    end.
+
+routable(Packet, Conns, DCIDLen) ->
+    case parse_packet_header(Packet, DCIDLen) of
+        {initial, DCID, _SCID, _Version, _Rest} -> ets:member(Conns, DCID);
+        {short, DCID, _Rest} -> ets:member(Conns, DCID);
+        {long, DCID, _SCID, _PacketType, _Rest} -> ets:member(Conns, DCID);
+        _ -> false
     end.
 
 %% @doc false
@@ -607,6 +672,9 @@ handle_cast({retire_cid, CID}, #listener_state{connections = Conns, cid_index = 
         [{CID, ConnPid}] -> ets:delete_object(Index, {ConnPid, CID});
         [] -> ok
     end,
+    {noreply, State};
+handle_cast({address_validated, ConnPid}, #listener_state{unvalidated = Unvalidated} = State) ->
+    ets:delete(Unvalidated, ConnPid),
     {noreply, State};
 handle_cast(_Msg, State) ->
     {noreply, State}.
@@ -670,7 +738,9 @@ handle_info(
             %% GRO receiver died - restart it
             NewReceiver = maybe_start_gro_receiver(
                 State#listener_state.socket_backend,
-                State#listener_state.socket_state
+                State#listener_state.socket_state,
+                State#listener_state.connections,
+                State#listener_state.dcid_len
             ),
             {noreply, State#listener_state{gro_receiver = NewReceiver}};
         SendSender when is_pid(SendSender) ->
@@ -876,8 +946,10 @@ take_dcid_run([], _DCID, _DCIDLen, Acc) ->
 %% connection's mailbox is over QueueMax, see
 %% quic_socket:recv_queue_max/1.
 send_packets_to_connection(ConnPid, Packets, RemoteAddr, QueueMax) ->
-    case erlang:process_info(ConnPid, message_queue_len) of
-        {message_queue_len, QLen} when QLen > QueueMax ->
+    case admit(ConnPid, QueueMax) of
+        all ->
+            forward_packet_chunks(ConnPid, Packets, RemoteAddr);
+        one ->
             %% Over the bound: keep one packet of the train so the peer
             %% still gets a timely (dup-)ACK carrying the loss signal,
             %% drop the rest - per-packet-ish drops beat losing whole
@@ -886,8 +958,17 @@ send_packets_to_connection(ConnPid, Packets, RemoteAddr, QueueMax) ->
             count_recv_drop(length(Packets) - 1),
             ConnPid ! {quic_packet, hd(Packets), RemoteAddr},
             ok;
-        _ ->
-            forward_packet_chunks(ConnPid, Packets, RemoteAddr)
+        none ->
+            count_recv_drop(length(Packets))
+    end.
+
+%% How much of a train a connection with this mailbox takes: all of it
+%% up to QueueMax, one packet up to twice that, none above.
+admit(ConnPid, QueueMax) ->
+    case erlang:process_info(ConnPid, message_queue_len) of
+        {message_queue_len, QLen} when QLen > 2 * QueueMax -> none;
+        {message_queue_len, QLen} when QLen > QueueMax -> one;
+        _ -> all
     end.
 
 %% Forward a train in =< ?MAX_PACKETS_PER_CONN_MSG chunks so the
@@ -931,6 +1012,7 @@ recv_drops() ->
 terminate(_Reason, #listener_state{
     connections = ConnTab,
     cid_index = Index,
+    unvalidated = Unvalidated,
     tickets_table = TicketTab,
     owns_tables = OwnsTables,
     socket_state = SocketState,
@@ -953,7 +1035,7 @@ terminate(_Reason, #listener_state{
             safe_delete_table(ConnTab),
             safe_delete_table(TicketTab);
         false ->
-            quic_listener_manager:delete_routes(Index, ConnTab)
+            quic_listener_manager:delete_routes(Index, ConnTab, Unvalidated)
     end,
     ok;
 terminate(_Reason, _) ->
@@ -1067,28 +1149,34 @@ add_cid(CID, ConnPid, #listener_state{connections = Conns, cid_index = Index}) -
     ets:insert(Index, {ConnPid, CID}).
 
 %% Remove all CIDs associated with this connection
-cleanup_connection(Pid, #listener_state{connections = Conns, cid_index = Index}) ->
+cleanup_connection(Pid, #listener_state{
+    connections = Conns, cid_index = Index, unvalidated = Unvalidated
+}) ->
+    ets:delete(Unvalidated, Pid),
     lists:foreach(fun({_, CID}) -> ets:delete_object(Conns, {CID, Pid}) end, ets:take(Index, Pid)).
 
 %% Use provided ETS table or create new one for connection tracking
 %% When using pool mode, the supervisor is in the options, query it for the
 %% table manager and get the table from it.
-%% Returns {ConnTab, TicketTab, IndexOpts, OwnsTable} where OwnsTable
-%% indicates if this listener should delete the tables on terminate.
+%% Returns {ConnTab, TicketTab, Unvalidated, IndexOpts, OwnsTable} where
+%% OwnsTable indicates if this listener should delete the tables on
+%% terminate. In pool mode the listeners share the unvalidated count, as
+%% they share the routing table max_connections is read from.
 %% In pool mode the manager inherits the listener's CID index, so it can
 %% remove the listener's routes when the listener is killed.
 get_tables(#{supervisor := SupPid}) ->
     Children = supervisor:which_children(SupPid),
     {quic_listener_manager, ManagerPid, _, _} = lists:keyfind(quic_listener_manager, 1, Children),
-    {ok, {ConnTab, TicketTab}} = quic_listener_manager:get_tables(ManagerPid),
+    {ok, {ConnTab, TicketTab, Unvalidated}} = quic_listener_manager:get_tables(ManagerPid),
     % Pool mode - don't own tables
-    {ConnTab, TicketTab, [quic_listener_manager:cid_index_heir(ManagerPid)], false};
+    {ConnTab, TicketTab, Unvalidated, [quic_listener_manager:cid_index_heir(ManagerPid)], false};
 get_tables(_) ->
     ConnTab = ets:new(quic_connections, [set, protected]),
     %% Public: the connections store the tickets they issue here.
     TicketTab = ets:new(quic_tickets, [set, public]),
+    Unvalidated = ets:new(quic_unvalidated, [set, private]),
     % Standalone mode - own tables
-    {ConnTab, TicketTab, [], true}.
+    {ConnTab, TicketTab, Unvalidated, [], true}.
 
 handle_packet(Packet, RemoteAddr, #listener_state{dcid_len = DCIDLen} = State) ->
     case parse_packet_header(Packet, DCIDLen) of
@@ -1198,12 +1286,12 @@ handle_initial_packet(
     DCID,
     Version,
     RemoteAddr,
-    #listener_state{connections = Conns} = State
+    #listener_state{connections = Conns, recv_queue_max = QueueMax} = State
 ) ->
     case ets:lookup(Conns, DCID) of
         [{DCID, ConnPid}] ->
             %% Existing connection
-            send_to_connection(ConnPid, Packet, RemoteAddr);
+            send_packets_to_connection(ConnPid, [Packet], RemoteAddr, QueueMax);
         [] ->
             %% New connection
             create_connection(Packet, DCID, Version, RemoteAddr, State)
@@ -1214,11 +1302,11 @@ route_to_connection(
     DCID,
     Packet,
     RemoteAddr,
-    #listener_state{connections = Conns} = State
+    #listener_state{connections = Conns, recv_queue_max = QueueMax} = State
 ) ->
     case ets:lookup(Conns, DCID) of
         [{DCID, ConnPid}] ->
-            send_to_connection(ConnPid, Packet, RemoteAddr);
+            send_packets_to_connection(ConnPid, [Packet], RemoteAddr, QueueMax);
         [] ->
             %% Unknown connection - potentially send stateless reset
             handle_unknown_packet(DCID, Packet, RemoteAddr, State)
@@ -1228,8 +1316,13 @@ route_preferred(Socket, RemoteAddr, Packet, #listener_state{dcid_len = DCIDLen} 
     case parse_packet_header(Packet, DCIDLen) of
         {short, DCID, _Rest} ->
             case ets:lookup(State#listener_state.connections, DCID) of
-                [{DCID, ConnPid}] -> ConnPid ! {quic_packet, Packet, RemoteAddr, Socket};
-                [] -> ok
+                [{DCID, ConnPid}] ->
+                    case admit(ConnPid, State#listener_state.recv_queue_max) of
+                        none -> count_recv_drop(1);
+                        _ -> ConnPid ! {quic_packet, Packet, RemoteAddr, Socket}
+                    end;
+                [] ->
+                    ok
             end;
         _ ->
             ok
@@ -1252,7 +1345,17 @@ create_connection(
     } = State
 ) ->
     {IP, Port} = RemoteAddr,
-    case decide_address_validation(Packet, Version, RemoteAddr, ResetSecret, Policy, MaxAge) of
+    %% Busy, a client without a token gets a Retry rather than a
+    %% connection, unless it would be refused once validated anyway.
+    Busy =
+        (unvalidated_limit_reached(State) orelse connection_limit_reached(false, State)) andalso
+            not connection_limit_reached(true, State),
+    Policy1 =
+        case Busy of
+            true -> always;
+            false -> Policy
+        end,
+    case decide_address_validation(Packet, Version, RemoteAddr, ResetSecret, Policy1, MaxAge) of
         {send_retry, ClientSCID, RetryToken} ->
             %% Fresh server-chosen CID the client must use as DCID on
             %% its next Initial.
@@ -1266,6 +1369,10 @@ create_connection(
             ),
             send_packet(Socket, SocketState, Backend, IP, Port, RetryPacket),
             ok;
+        drop ->
+            ok;
+        spawn_unvalidated when Busy ->
+            ok;
         spawn_unvalidated ->
             %% No Retry: the client's DCID is the original; no retry SCID.
             spawn_with_limit(false, DCID, undefined, Packet, DCID, Version, RemoteAddr, State);
@@ -1274,7 +1381,7 @@ create_connection(
     end.
 
 spawn_with_limit(Validated, OrigDCID, RetrySCID, Packet, DCID, Version, RemoteAddr, State) ->
-    case connection_limit_reached(State) of
+    case connection_limit_reached(Validated, State) of
         true ->
             ?LOG_DEBUG(#{what => connection_limit_reached}, ?QUIC_LOG_META),
             send_refusal(?QUIC_CONNECTION_REFUSED, Packet, DCID, Version, RemoteAddr, State);
@@ -1287,13 +1394,25 @@ spawn_with_limit(Validated, OrigDCID, RetrySCID, Packet, DCID, Version, RemoteAd
 %% Optional cap on concurrent connections (`max_connections' option,
 %% default `infinity'). The routing table holds the DCID + server CID
 %% pair per connection, so size div 2 approximates the connection count.
-connection_limit_reached(#listener_state{connections = Conns, opts = Opts}) ->
+%% A client with a validated address competes only with the other
+%% validated connections, so connections that never validate cannot
+%% hold the cap.
+connection_limit_reached(Validated, #listener_state{
+    connections = Conns, unvalidated = Unvalidated, opts = Opts
+}) ->
     case maps:get(max_connections, Opts, infinity) of
         infinity ->
             false;
+        Max when is_integer(Max), Validated ->
+            (ets:info(Conns, size) div 2) - ets:info(Unvalidated, size) >= Max;
         Max when is_integer(Max) ->
             (ets:info(Conns, size) div 2) >= Max
     end.
+
+unvalidated_limit_reached(#listener_state{max_unvalidated = infinity}) ->
+    false;
+unvalidated_limit_reached(#listener_state{unvalidated = Unvalidated, max_unvalidated = Max}) ->
+    ets:info(Unvalidated, size) >= Max.
 
 create_connection_unconditional(
     Validated,
@@ -1389,6 +1508,10 @@ create_connection_unconditional(
             %% Register connection ID
             add_cid(DCID, ConnPid, State),
             add_cid(ServerCID, ConnPid, State),
+            case Validated of
+                true -> ok;
+                false -> ets:insert(State#listener_state.unvalidated, {ConnPid})
+            end,
 
             %% The handler runs before the connection sees the packet, so
             %% ownership has moved before the handshake can complete.
@@ -1562,15 +1685,28 @@ handle_unknown_packet(
 %% Long Header off and inspects the Token field.
 %%
 %% Returns:
-%%   spawn_unvalidated — policy is `never' or token was missing on a
-%%     `never' server; pass through.
+%%   spawn_unvalidated — policy is `never' and the Initial carries no
+%%     valid Retry token; pass through.
 %%   spawn_validated   — token present + signature + addr + freshness
 %%     all validated; connection is exempt from re-validation.
 %%   {send_retry, ClientSCID, Token} — emit a Retry addressed back to
 %%     ClientSCID (which we took from the Initial's SCID) carrying
 %%     Token for the client to echo back.
-decide_address_validation(_Packet, _Version, _Addr, _Secret, never, _MaxAge) ->
-    spawn_unvalidated;
+%%   drop — the Token field cannot be read; no Retry, no connection.
+decide_address_validation(Packet, _Version, Addr, Secret, never, MaxAge) ->
+    %% A `never' listener sends a Retry while it is busy, and the client
+    %% comes back with the token after it may have stopped being busy.
+    case parse_initial_token(Packet) of
+        {ok, Token, _ClientSCID, RetriedDCID} when Token =/= <<>> ->
+            case validate_initial_token(Secret, Token, Addr, MaxAge) of
+                {ok, #{kind := retry, odcid := OrigDCID}} ->
+                    {spawn_validated, OrigDCID, RetriedDCID};
+                _ ->
+                    spawn_unvalidated
+            end;
+        _ ->
+            spawn_unvalidated
+    end;
 decide_address_validation(Packet, _Version, Addr, Secret, always, MaxAge) ->
     case parse_initial_token(Packet) of
         {ok, <<>>, ClientSCID, ODCID} ->
@@ -1597,9 +1733,7 @@ decide_address_validation(Packet, _Version, Addr, Secret, always, MaxAge) ->
                     {send_retry, ClientSCID, Fresh}
             end;
         {error, _} ->
-            %% Malformed Initial — fall back to unvalidated spawn so
-            %% the connection's own decoder reports the real error.
-            spawn_unvalidated
+            drop
     end.
 
 %% Extract the Token field from a Long Header Initial packet. Also

@@ -2,6 +2,139 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- `quic:server_name/1` returns the server name (SNI) the client sent
+  for a connection, on either side, or `{error, no_server_name}` when
+  it sent none. A server can check a request's authority against it
+  without taking over `sni_callback` to see the name.
+
+### Changed
+- Datagrams from concurrent `quic:send_datagram/2` calls share packets.
+  Each used to leave in a packet of its own, so a burst of small
+  datagrams met as many chances of loss as it had datagrams, and each
+  loss cut the congestion window. A burst of 64 datagrams of 70 bytes
+  now takes a handful of packets.
+- `min_recovery_duration => 0` is accepted as a connection option and
+  turns the minimum recovery period off: recovery then ends as RFC 9002
+  Section 7.3.2 describes, when a packet sent during it is
+  acknowledged. The value used to be ignored, leaving the default of
+  100 ms in place. The default is unchanged.
+- A connection runs one full garbage collection five seconds after the
+  handshake, also with `hibernate_after => infinity`. The handshake
+  leaves 60 to 170 KiB of garbage on the connection process, and a
+  connection that never hibernates kept it for as long as it lived.
+  With `infinity` an idle connection's heap is now a few KiB.
+- Breaking: nothing bounded the connections a listener kept for
+  clients that had not yet proved their address (RFC 9000 Section
+  8.1). Each lasted until its handshake timed out, and with
+  `max_connections` set they counted against it, so they could keep
+  other clients out. Past 1024 such
+  connections per server (the new `max_unvalidated_connections`
+  option), a client without a token now gets a Retry (RFC 9000 Section
+  8.1.2) even with `address_validation => never`, and these connections
+  no longer count against `max_connections` for a client whose address
+  is validated.
+- Breaking: an HTTP/3 server kept running the handler of a request the
+  client had cancelled, so a client that sent requests and reset them at
+  once could start any number of handlers on one connection, past its
+  stream limit. The handler is now stopped, with exit reason
+  `{shutdown, Event}`, when the client resets the stream or sends
+  STOP_SENDING, when the server resets the stream for an error, or when
+  the client closes the connection. A handler keeps running when it, or
+  a process it handed the stream to, registered for the stream with
+  `set_stream_handler/3,4`; that process is told of a reset or
+  STOP_SENDING, as before (RFC 9114 Section 4.1.1).
+
+### Fixed
+- The 32 MiB limit on stream data a connection holds for reassembly
+  did not count a chunk that replaced a shorter one at the same
+  offset, so a peer could make a connection hold far more than the
+  limit. Such a chunk is now counted, and the connection is closed
+  with FLOW_CONTROL_ERROR when it would pass the limit.
+- The CPU time spent on each CRYPTO frame grew with the number of
+  out-of-order pieces of handshake data already buffered, up to several
+  hundred times the normal cost. It no longer depends on what is
+  buffered. The limit on buffered CRYPTO data (RFC 9000 Section 7.5) is
+  unchanged.
+- A connection remembered every packet it sent that carried only an
+  acknowledgement until the peer acknowledged it, and a peer that
+  never sends acknowledgements made that memory grow with every
+  packet it sent (RFC 9000 Section 13.2.4). At most 128 such packets
+  are now remembered; older ones are forgotten.
+- A packet that failed to decrypt before the handshake had completed
+  ended the connection, and on a client also the process that had
+  called `quic:connect/4` unless it trapped exits. The packet is now
+  dropped and counted toward the integrity limit like any other (RFC
+  9000 Section 12.2, RFC 9001 Section 6.6).
+- A connection logged a warning for every packet it could not parse or
+  decrypt, although RFC 9001 Section 5.5 says to discard such packets.
+  For a packet that could not be parsed the warning printed the rest of
+  the datagram in full, which cost the connection hundreds of kilobytes
+  of memory per packet. These packets are now logged at debug level,
+  with the kind of failure and not the packet's bytes.
+- With `socket_backend => socket`, a listener that fell behind kept
+  queueing every datagram it read, and a burst of Initials for new
+  connections could leave it unable to accept or route anything long
+  after the burst ended. While it is behind it now drops datagrams that
+  would start new connections and keeps routing those for existing
+  ones; far behind, it drops all datagrams until it has caught up.
+- The listener stops queueing datagrams at a connection that is not
+  keeping up once its mailbox passes a bound, but datagrams that arrived
+  one at a time, for example from many source ports, were queued
+  without limit, so a connection could fall far behind and the node
+  could run out of memory. The bound now applies to every datagram the
+  listener routes, and past twice the bound nothing more is queued.
+- With `address_validation => always`, an Initial whose Token field
+  could not be read skipped the Retry and started a connection that
+  waited out its handshake timeout. Such an Initial is now dropped.
+- A server whose client moved to a new address during the handshake
+  sent its Initial and Handshake packets there without limit once the
+  client's first address had been validated. Until the new address is
+  validated the server now sends it at most three times what it
+  received from it, as it already did for 1-RTT packets (RFC 9000
+  Sections 8.1 and 9.3.1). A client whose address was validated by a
+  token no longer has the server follow it to another address before
+  the server can challenge that address.
+- A server could issue a NEW_TOKEN for an address the client had moved
+  to during the handshake and that had not yet answered a path
+  challenge, so a later connection from that address skipped address
+  validation. The server now issues no token while the client's
+  address is being validated (RFC 9000 Sections 8.1 and 8.1.3); a
+  client that moved during the handshake gets no token on that
+  connection.
+- Every PATH_CHALLENGE was answered at once with its own full-size
+  datagram, outside the congestion window, so one packet carrying many
+  challenges drew as many datagrams, and they kept going out when
+  nothing was acknowledged. The challenges of a packet are now all
+  answered together in one datagram (RFC 9000 Section 8.2.2), and an
+  answer on the current path counts against the congestion window and
+  waits for it like any other packet (RFC 9002 Section 7). At most the
+  two latest answers wait. A connection that is closing answers none.
+- A STOP_SENDING frame the peer repeated for a stream was reported to
+  the owner again each time, as `{stop_sending, StreamId, ErrorCode}`.
+  The owner now hears of it once per stream; a repeat changes nothing
+  (RFC 9000 Sections 3.1 and 3.5).
+- New stream credit (MAX_STREAMS) for streams the peer has finished
+  was granted again at once, even while the owner was behind on its
+  mailbox. A peer opening and resetting stream after stream could fill
+  the owner's mailbox with stream events without limit. Like data
+  credit, it now waits while the owner holds more than
+  `max_owner_queue` messages and is granted once the owner catches up
+  (RFC 9000 Section 4.6).
+- With `defer_requests_until_settings`, a request the client reset
+  before its SETTINGS arrived stayed queued and its handler ran once
+  they did, so a client that withheld SETTINGS could make the server
+  queue any number of requests. Such a request is now dropped, and the
+  queue holds no more requests than the client's stream limit.
+- With `defer_requests_until_settings` and a `stream_type_handler`, what
+  a server holds for streams that arrive before the client's SETTINGS
+  was counted against `max_buffered_body` by payload alone, so many
+  small pieces could make one connection hold many times the limit.
+  Each held piece is now counted with the cost of keeping it, as the
+  request body buffer already was.
+
 ## [3.3.2] - 2026-11-23
 
 ### Added

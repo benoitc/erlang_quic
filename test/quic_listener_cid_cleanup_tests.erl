@@ -41,7 +41,7 @@ exit_cleanup_does_not_scan_the_routing_table_test_() ->
         [Listener | _] = Listeners = quic_listener_sup:get_listeners(Sup),
         {quic_listener_manager, Manager, _, _} =
             lists:keyfind(quic_listener_manager, 1, supervisor:which_children(Sup)),
-        {ok, {Conns, _Tickets}} = quic_listener_manager:get_tables(Manager),
+        {ok, {Conns, _Tickets, _Unvalidated}} = quic_listener_manager:get_tables(Manager),
         Other = spawn(fun() ->
             receive
                 stop -> ok
@@ -98,7 +98,7 @@ gone_listener(Stop) ->
     [Listener | _] = quic_listener_sup:get_listeners(Sup),
     {quic_listener_manager, Manager, _, _} =
         lists:keyfind(quic_listener_manager, 1, supervisor:which_children(Sup)),
-    {ok, {Conns, _Tickets}} = quic_listener_manager:get_tables(Manager),
+    {ok, {Conns, _Tickets, _Unvalidated}} = quic_listener_manager:get_tables(Manager),
     {ok, Sock} = gen_udp:open(0, [binary]),
     try
         Port = quic_listener:get_port(Listener),

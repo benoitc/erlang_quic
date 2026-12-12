@@ -42,7 +42,7 @@ moves_at_once_to_a_path_it_already_validated_test() ->
 no_answer_without_a_cid_for_another_address_test() ->
     with_sockets(fun(Pref, Peer) ->
         S0 = (server(false))#state{current_packet_via = Pref},
-        S1 = quic_connection:answer_probe_on_new_path(Peer, <<"challeng">>, S0),
+        S1 = quic_connection:answer_probe_on_new_path(Peer, [<<"challeng">>], S0),
         ?assertEqual([], quic_connection_test_support:alt_paths(S1)),
         ?assertEqual(S0#state.dcid, S1#state.dcid)
     end).
@@ -55,7 +55,7 @@ zero_length_cid_probe_is_answered_test() ->
         %% The probe brought 1232 bytes, room for a full-size answer.
         S = zero_length_server(Peer),
         S0 = S#state{current_packet_via = Pref, mig = (S#state.mig)#mig{pass_rx = 1232}},
-        S1 = quic_connection:answer_probe_on_new_path(Peer, <<"challeng">>, S0),
+        S1 = quic_connection:answer_probe_on_new_path(Peer, [<<"challeng">>], S0),
         ?assertMatch(
             [#path_state{remote_addr = Peer, via = Pref, dcid = <<>>, status = validating}],
             quic_connection_test_support:alt_paths(S1)

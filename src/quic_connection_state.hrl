@@ -338,6 +338,8 @@
     crypto_buffer = #{
         initial => gb_trees:empty(), handshake => gb_trees:empty(), app => gb_trees:empty()
     } :: map(),
+    %% Bytes held in crypto_buffer, per level
+    crypto_buffered = #{initial => 0, handshake => 0, app => 0} :: map(),
     crypto_offset = #{initial => 0, handshake => 0, app => 0} :: map(),
     %% Incomplete TLS message buffer (data that couldn't be parsed yet)
     tls_buffer = #{initial => <<>>, handshake => <<>>, app => <<>>} :: map(),
@@ -520,7 +522,8 @@
     max_streams_uni_local :: non_neg_integer(),
     max_streams_uni_remote :: non_neg_integer(),
     %% Peer streams reclaimed since the last MAX_STREAMS, per direction.
-    %% Credit goes back once half the initial limit has piled up.
+    %% Credit goes back once half the initial limit has piled up and the
+    %% owner is not behind on its mailbox.
     streams_reclaimed = {0, 0} :: {non_neg_integer(), non_neg_integer()},
     streams_credit_step = {1, 1} :: {pos_integer(), pos_integer()},
     %% Reclaimed-stream tracker (RFC 9000 §2.1: ids are never reused). Per
@@ -670,6 +673,9 @@
     %% Transient field: set to true when a non-probing frame is processed
     %% RFC 9000 Section 9.1: Only non-probing frames trigger migration
     has_non_probing_frame = false :: boolean(),
+    %% Transient: the current packet's PATH_CHALLENGE data, newest first,
+    %% answered together once the packet has been read
+    path_challenges = [] :: [binary()],
 
     %% Both connection ID pools and both active_connection_id_limits
     %% (RFC 9000 Section 5.1), owned by quic_cid.

@@ -46,6 +46,69 @@ non_ack_eliciting_no_bytes_test() ->
     S1 = quic_loss:on_packet_sent(app, State, 0, 100, false),
     ?assertEqual(0, quic_loss:bytes_in_flight(S1)).
 
+%% A peer that never acknowledges must not make ACK-only packets pile up.
+ack_only_packets_bounded_test() ->
+    Ack = {ack, 0, 0, 0, []},
+    S0 = quic_loss:on_packet_sent(app, quic_loss:new(), 0, 1200, true, true, [ping], 0),
+    S1 = quic_loss:on_packet_sent(app, S0, 1, 1200, false, true, [padding], 0),
+    S2 = lists:foldl(
+        fun(PN, S) -> quic_loss:on_packet_sent(app, S, PN, 30, false, false, [Ack], PN) end,
+        S1,
+        lists:seq(2, 5001)
+    ),
+    Sent = quic_loss:sent_packets(app, S2),
+    AckOnly = [PN || PN := #sent_packet{in_flight = false} <- Sent],
+    ?assert(length(AckOnly) =< 128),
+    ?assert(lists:member(5001, AckOnly)),
+    ?assert(maps:is_key(0, Sent)),
+    ?assert(maps:is_key(1, Sent)),
+    ?assertEqual(2400, quic_loss:bytes_in_flight(S2)).
+
+ack_only_count_follows_acks_test() ->
+    Ack = {ack, 0, 0, 0, []},
+    Send = fun(PNs, S0) ->
+        lists:foldl(
+            fun(PN, S) -> quic_loss:on_packet_sent(app, S, PN, 30, false, false, [Ack], 0) end,
+            S0,
+            PNs
+        )
+    end,
+    S1 = Send(lists:seq(0, 99), quic_loss:new()),
+    {S2, Acked, [], _} = quic_loss:on_ack_received(app, S1, {ack, 99, 0, 99, []}, 10),
+    ?assertEqual(100, length(Acked)),
+    S3 = Send(lists:seq(100, 227), S2),
+    ?assertEqual(128, maps:size(quic_loss:sent_packets(app, S3))).
+
+ack_only_count_follows_losses_test() ->
+    Ack = {ack, 0, 0, 0, []},
+    Send = fun(PNs, S0) ->
+        lists:foldl(
+            fun(PN, S) -> quic_loss:on_packet_sent(app, S, PN, 30, false, false, [Ack], 0) end,
+            S0,
+            PNs
+        )
+    end,
+    S1 = Send(lists:seq(0, 99), quic_loss:new()),
+    S2 = quic_loss:on_packet_sent(app, S1, 100, 1200, true, true, [ping], 0),
+    {S3, _, Lost, _} = quic_loss:on_ack_received(app, S2, {ack, 100, 0, 0, []}, 10),
+    Left = 100 - length(Lost),
+    ?assertEqual(Left, maps:size(quic_loss:sent_packets(app, S3))),
+    S4 = Send(lists:seq(101, 100 + 128 - Left), S3),
+    ?assertEqual(128, maps:size(quic_loss:sent_packets(app, S4))).
+
+%% RFC 9002 Section 5.1: the largest acknowledged may be ACK-only, also
+%% once older ACK-only packets have been forgotten.
+rtt_sample_from_ack_only_after_trim_test() ->
+    Ack = {ack, 0, 0, 0, []},
+    S0 = quic_loss:on_packet_sent(app, quic_loss:new(), 0, 1200, true, true, [ping], 0),
+    S1 = lists:foldl(
+        fun(PN, S) -> quic_loss:on_packet_sent(app, S, PN, 30, false, false, [Ack], PN) end,
+        S0,
+        lists:seq(1, 1000)
+    ),
+    {S2, _, _, _} = quic_loss:on_ack_received(app, S1, {ack, 1000, 0, 1000, []}, 1100),
+    ?assertEqual(100, quic_rtt:latest(quic_loss:rtt(S2))).
+
 %%====================================================================
 %% RTT Tests
 %%====================================================================

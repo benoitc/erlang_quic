@@ -22,7 +22,7 @@ send_challenge(Addr, S) ->
     quic_connection:send_path_challenge(Addr, ?DATA, S#state.dcid, S).
 
 send_response(Addr, S) ->
-    quic_connection:send_path_response_to_addr(Addr, ?DATA, S).
+    quic_connection:send_path_response_to_addr(Addr, [?DATA], S).
 
 sent_size(Send, PN) ->
     {ok, Peer} = gen_udp:open(0, [binary, {active, false}]),

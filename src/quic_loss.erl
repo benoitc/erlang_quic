@@ -100,6 +100,10 @@
 -define(MAX_REORDER_THRESHOLD, 32).
 %% Lost packets remembered to recognise a late acknowledgement.
 -define(MAX_RECENT_LOST, 64).
+%% Queued packets neither ack-eliciting nor in flight (ACK-only). Only an
+%% acknowledgement removes them, and a peer need not send one, so past
+%% this many the oldest are forgotten.
+-define(MAX_ACK_ONLY, 128).
 % 1 millisecond
 -define(MAX_PTO_MS, 5000).
 -define(GRANULARITY, 1).
@@ -139,6 +143,7 @@
     %% the PTO deadline is measured from, and how many are outstanding.
     last_ae_sent = undefined :: integer() | undefined,
     ae_in_flight = 0 :: non_neg_integer(),
+    ack_only = 0 :: non_neg_integer(),
 
     %% Reordering (RFC 9002 Section 6.1: both thresholds may adapt). A
     %% packet declared lost and acknowledged later was only reordered: the
@@ -387,10 +392,57 @@ on_packet_sent(
         bytes_in_flight = NewBytes,
         outstanding_since = OutstandingSince
     },
-    set_pn(
-        Space,
-        P#pn_loss{sent_q = queue:in(SentPacket, Q), last_ae_sent = LastAE, ae_in_flight = NewAE},
-        State1
+    AckOnly =
+        case AckEliciting orelse InFlight of
+            true -> P#pn_loss.ack_only;
+            false -> P#pn_loss.ack_only + 1
+        end,
+    P1 = P#pn_loss{
+        sent_q = queue:in(SentPacket, Q),
+        last_ae_sent = LastAE,
+        ae_in_flight = NewAE,
+        ack_only = AckOnly
+    },
+    set_pn(Space, trim_ack_only(P1), State1).
+
+%% Forget the oldest ACK-only packets once there are more than
+%% ?MAX_ACK_ONLY, down to half that.
+trim_ack_only(#pn_loss{ack_only = N, sent_q = Q} = P) when N > ?MAX_ACK_ONLY ->
+    {Q1, Dropped} = drop_ack_only(Q, N - ?MAX_ACK_ONLY div 2, 0),
+    P#pn_loss{sent_q = Q1, ack_only = N - Dropped};
+trim_ack_only(P) ->
+    P.
+
+drop_ack_only(Q, 0, Dropped) ->
+    {Q, Dropped};
+drop_ack_only(Q, Drop, Dropped) ->
+    case queue:peek(Q) of
+        {value, #sent_packet{ack_eliciting = false, in_flight = false}} ->
+            drop_ack_only(queue:drop(Q), Drop - 1, Dropped + 1);
+        _ ->
+            {L, Dropped1} = drop_ack_only_list(queue:to_list(Q), Drop, [], Dropped),
+            {queue:from_list(L), Dropped1}
+    end.
+
+drop_ack_only_list(Rest, 0, Acc, Dropped) ->
+    {lists:reverse(Acc, Rest), Dropped};
+drop_ack_only_list([], _Drop, Acc, Dropped) ->
+    {lists:reverse(Acc), Dropped};
+drop_ack_only_list(
+    [#sent_packet{ack_eliciting = false, in_flight = false} | Rest], Drop, Acc, Dropped
+) ->
+    drop_ack_only_list(Rest, Drop - 1, Acc, Dropped + 1);
+drop_ack_only_list([P | Rest], Drop, Acc, Dropped) ->
+    drop_ack_only_list(Rest, Drop, [P | Acc], Dropped).
+
+ack_only_count(Packets) ->
+    lists:foldl(
+        fun
+            (#sent_packet{ack_eliciting = false, in_flight = false}, N) -> N + 1;
+            (_, N) -> N
+        end,
+        0,
+        Packets
     ).
 
 %% @doc Batched on_packet_sent for a run of ack-eliciting packets sent
@@ -516,6 +568,9 @@ on_ack_received(Space, State, {ack, LargestAcked, AckDelay, FirstRange, AckRange
             largest_acked = newest(PApp#pn_loss.largest_acked, LargestAcked),
             largest_acked_sent = newest_sent(AckedList, PApp#pn_loss.largest_acked_sent),
             ae_in_flight = max(0, PApp#pn_loss.ae_in_flight - Settled),
+            ack_only = max(
+                0, PApp#pn_loss.ack_only - ack_only_count(AckedList) - ack_only_count(LostList)
+            ),
             lost_runs = unacked_runs(PApp#pn_loss.lost_runs, AckedRanges)
         }),
         newly_acked(AckedList, Now, NewState1#loss_state{bytes_in_flight = NewInFlight})
@@ -632,7 +687,8 @@ detect_lost_packets(
             LostPackets, LargestAcked, Now, P
         ))#pn_loss{
             sent_q = SurvQ,
-            ae_in_flight = max(0, P#pn_loss.ae_in_flight - LostAE)
+            ae_in_flight = max(0, P#pn_loss.ae_in_flight - LostAE),
+            ack_only = max(0, P#pn_loss.ack_only - ack_only_count(LostPackets))
         }),
         State#loss_state{
             bytes_in_flight = max(0, State#loss_state.bytes_in_flight - LostBytes)
