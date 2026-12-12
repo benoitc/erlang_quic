@@ -113,7 +113,8 @@ than from its own timer.
   no packet sent between them acknowledged. Another packet number space is
   known only by the newest packet it acknowledged, so its acknowledgments end
   the period conservatively
-- [x] ECN support (ECN-CE triggers congestion response)
+- [ ] ECN: packets are sent without ECT, so the ECN counts in a peer's
+  ACK_ECN frames are ignored (RFC 9000 Section 13.4.2.1)
 - [x] Packet pacing (RFC 9002 Section 7.7) to prevent bursts
 - [x] RTT-based flow control auto-tuning
 

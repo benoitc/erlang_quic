@@ -7015,7 +7015,7 @@ process_frame(Level, {crypto, Offset, Data}, State) ->
         false ->
             buffer_crypto_data(Level, Offset, Data, State)
     end;
-process_frame(Level, {ack, Ranges, AckDelay, ECN}, State0) ->
+process_frame(Level, {ack, Ranges, AckDelay, _ECN}, State0) ->
     %% Process ACK - update loss detection and congestion control
     State = note_app_limited(State0),
     #state{loss_state = LossState, cc_state = CCState} = State,
@@ -7055,10 +7055,11 @@ process_frame(Level, {ack, Ranges, AckDelay, ECN}, State0) ->
             LostBytes = maps:get(lost_bytes, AckMeta, 0),
             LargestLostSentTime = maps:get(largest_lost_sent_time, AckMeta, undefined),
 
-            %% RFC 9002 Appendix A.7: ECN, then the losses this ACK
-            %% reveals, then the packets it acknowledges. Every loss
-            %% behind the last window cut was only reordered: undo the
-            %% cut before all of them.
+            %% RFC 9002 Appendix A.7: the losses this ACK reveals, then
+            %% the packets it acknowledges. Every loss behind the last
+            %% window cut was only reordered: undo the cut before all of
+            %% them. ECN counts are ignored: we never send ECT, so they
+            %% cannot pass validation (RFC 9000 Section 13.4.2.1).
             CCState2 =
                 case AckMeta of
                     #{spurious_congestion := true} ->
@@ -7066,13 +7067,10 @@ process_frame(Level, {ack, Ranges, AckDelay, ECN}, State0) ->
                     _ ->
                         CCState
                 end,
-            {CCState3, NewLossState1, State0a} = process_ecn(
-                Level, ECN, LargestAcked, AckedPackets, CCState2, NewLossState, State
-            ),
             {CCState4, Persistent} = cc_after_loss(
-                Level, CCState3, LostBytes, LargestLostSentTime, LostPackets, NewLossState
+                Level, CCState2, LostBytes, LargestLostSentTime, LostPackets, NewLossState
             ),
-            NewLossState2 = after_persistent_congestion(Persistent, NewLossState1),
+            NewLossState2 = after_persistent_congestion(Persistent, NewLossState),
             %% Only in-flight packets move the window (RFC 9002 Appendix B.5).
             CCState5 = cc_after_ack(
                 CCState4,
@@ -7096,7 +7094,7 @@ process_frame(Level, {ack, Ranges, AckDelay, ECN}, State0) ->
                         CCState5
                 end,
 
-            State1 = State0a#state{
+            State1 = State#state{
                 loss_state = NewLossState2,
                 cc_state = CCState6,
                 pto_dirty = true
@@ -10775,37 +10773,6 @@ cc_after_ack(CCState, AckedBytes, SentTime, true, AckedPackets, app, LossState) 
 cc_after_ack(CCState, AckedBytes, SentTime, true, _AckedPackets, _Level, _LossState) ->
     quic_cc:on_packets_acked(CCState, AckedBytes, SentTime).
 
-%% RFC 9002 Section 7.1 and Appendix B.7: a CE count above the last one
-%% this space reported is a congestion event for the largest
-%% acknowledged packet. It is real congestion, so the loss episode it
-%% joins can no longer be undone as spurious.
-process_ecn(Level, {_ECT0, _ECT1, CE}, LargestAcked, [_ | _] = Acked, CC, LossState, State) ->
-    case pn_space(Level, State) of
-        #pn_space{ecn_ce_count = Old} = PNSpace when CE > Old ->
-            SentTime = largest_acked_sent_time(LargestAcked, Acked),
-            {
-                quic_cc:on_congestion_event(CC, SentTime),
-                quic_loss:confirm_losses(loss_space(Level), LossState),
-                put_pn_space(Level, PNSpace#pn_space{ecn_ce_count = CE}, State)
-            };
-        _ ->
-            {CC, LossState, State}
-    end;
-process_ecn(_Level, _ECN, _LargestAcked, _Acked, CC, LossState, State) ->
-    {CC, LossState, State}.
-
-%% The largest acknowledged packet when newly acknowledged, otherwise
-%% the newest one this ACK acknowledges.
-largest_acked_sent_time(LargestAcked, Acked) ->
-    case [T || #sent_packet{pn = PN, time_sent = T} <- Acked, PN =:= LargestAcked] of
-        [T | _] -> T;
-        [] -> lists:max([T || #sent_packet{time_sent = T} <- Acked])
-    end.
-
-loss_space(initial) -> initial;
-loss_space(handshake) -> handshake;
-loss_space(_) -> app.
-
 %% A lost PMTU probe leaves the flight without being a congestion signal
 %% (RFC 9000 Section 14.4, RFC 8899 Section 3).
 cc_after_loss(app, CCState, LostBytes, LargestLostSentTime, Lost, LossState) ->
@@ -11201,13 +11168,6 @@ classify_recv_trigger(_PN, _PNSpace) ->
 pn_space(initial, State) -> (State#state.hs)#hs.pn_initial;
 pn_space(handshake, State) -> (State#state.hs)#hs.pn_handshake;
 pn_space(_, State) -> State#state.pn_app.
-
-put_pn_space(initial, PNSpace, #state{hs = HS} = State) ->
-    State#state{hs = HS#hs{pn_initial = PNSpace}};
-put_pn_space(handshake, PNSpace, #state{hs = HS} = State) ->
-    State#state{hs = HS#hs{pn_handshake = PNSpace}};
-put_pn_space(_, PNSpace, State) ->
-    State#state{pn_app = PNSpace}.
 
 %% RFC 9000 Sections 17.2 and 17.3.1: the reserved bits are zero once
 %% both protections are removed.

@@ -183,6 +183,11 @@ All notable changes to this project will be documented in this file.
   Section 17.1 and Appendix A.2, with erratum 9281). A stale build of
   the optional crypto NIF no longer loads; rebuild it with
   `QUIC_BUILD_NIF=1`, or quic uses the Erlang path.
+- A rise in the ECN-CE count of a peer's ACK_ECN frame was taken as
+  congestion and cut the congestion window, although quic never marks
+  its packets as ECN-capable and so cannot validate those counts. A
+  peer could shrink the window at will by reporting them. ECN counts
+  are now ignored (RFC 9000 Section 13.4.2.1, RFC 9002 Section 7.1).
 
 ## [3.3.2] - 2026-11-23
 
