@@ -59,6 +59,12 @@ All notable changes to this project will be documented in this file.
   a loss streak.
 
 ### Fixed
+- An HTTP/3 server refused a plain CONNECT request with H3_MESSAGE_ERROR
+  unless the client had sent SETTINGS_ENABLE_CONNECT_PROTOCOL, and a
+  client would not send one to a server that had not. CONNECT needs no
+  setting (RFC 9114 Section 4.4); the setting only allows the
+  `:protocol` of extended CONNECT (RFC 8441 Section 3), and plain
+  CONNECT now goes through on both sides.
 - An HTTP/3 client read a bidirectional stream the server opened as if
   it were a request stream of its own. HTTP/3 has no such streams, and
   the client now closes the connection with H3_STREAM_CREATION_ERROR,

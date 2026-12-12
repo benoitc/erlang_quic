@@ -4123,8 +4123,8 @@ validate_request_headers(
             validate_authority_and_host(Stream),
             ok
     end;
-%% Plain CONNECT (RFC 9114 Section 4.4): no scheme/path/protocol; authority required;
-%% peer must have advertised CONNECT support if we are the originator.
+%% Plain CONNECT (RFC 9114 Section 4.4): no scheme/path/protocol; authority
+%% required. It needs no setting: RFC 8441 Section 3 gates only :protocol.
 validate_request_headers(#h3_stream{method = <<"CONNECT">>, scheme = Scheme}, _State) when
     Scheme =/= undefined
 ->
@@ -4133,11 +4133,6 @@ validate_request_headers(#h3_stream{method = <<"CONNECT">>, path = Path}, _State
     Path =/= undefined
 ->
     throw({header_error, {invalid_connect, path_present}});
-validate_request_headers(
-    #h3_stream{method = <<"CONNECT">>},
-    #state{peer_connect_enabled = false}
-) ->
-    throw({header_error, connect_not_enabled});
 validate_request_headers(#h3_stream{method = <<"CONNECT">>, authority = undefined}, _State) ->
     throw({header_error, {missing_pseudo_header, <<":authority">>}});
 validate_request_headers(#h3_stream{method = <<"CONNECT">>}, _State) ->

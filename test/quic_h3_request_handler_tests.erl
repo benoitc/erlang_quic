@@ -12,6 +12,7 @@
 
 -define(REQUEST_CANCELLED, 16#010c).
 -define(REQUEST_REJECTED, 16#010b).
+-define(MESSAGE_ERROR, 16#010e).
 
 setup() ->
     meck:new(quic, [passthrough]),
@@ -225,8 +226,40 @@ wt_stream_after_goaway_is_claimed_test_() ->
     end}.
 
 %%====================================================================
+%% CONNECT (RFC 9114 Section 4.4)
+%%====================================================================
+
+%% A plain CONNECT needs no setting from either side: the client's
+%% SETTINGS here are empty.
+plain_connect_reaches_the_owner_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_server(),
+        Conn ! {quic, Fake, {stream_data, 0, connect_frame([]), false}},
+        receive
+            {quic_h3, Conn, {request, 0, <<"CONNECT">>, undefined, _}} -> ok
+        after 500 -> error(no_request)
+        end,
+        ?assertNot(meck:called(quic, reset_stream, ['_', 0, '_'])),
+        stop(Conn, Fake)
+    end}.
+
+connect_with_a_path_is_malformed_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_server(),
+        Conn ! {quic, Fake, {stream_data, 0, connect_frame([{<<":path">>, <<"/">>}]), false}},
+        meck:wait(quic, reset_stream, ['_', 0, ?MESSAGE_ERROR], 1000),
+        stop(Conn, Fake)
+    end}.
+
+%%====================================================================
 %% Helpers
 %%====================================================================
+
+connect_frame(Extra) ->
+    Block = quic_qpack:encode(
+        [{<<":method">>, <<"CONNECT">>}, {<<":authority">>, <<"example.com:443">>} | Extra]
+    ),
+    quic_h3_frame:encode({headers, Block}).
 
 goaway_sent(Conn) ->
     receive
@@ -259,6 +292,9 @@ start_server(Opts) ->
     wait_state(Conn, connected, 500),
     {Fake, Conn}.
 
+handle(_Test, _Conn, _StreamId, undefined) ->
+    %% a CONNECT
+    ok;
 handle(Test, _Conn, _StreamId, <<"/slow">>) ->
     Test ! {handler, self()},
     receive
