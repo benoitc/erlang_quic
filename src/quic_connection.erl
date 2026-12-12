@@ -8879,9 +8879,13 @@ process_tls_message(
                 TicketKey, Ticket, (State#state.hs)#hs.ticket_store
             ),
 
-            %% Notify owner about the new ticket
+            %% Notify the owner, unless it is behind: the ticket stays in
+            %% the store either way.
             #state{owner = Owner} = State,
-            Owner ! {quic, self(), {session_ticket, Ticket}},
+            case owner_behind(State) of
+                false -> Owner ! {quic, self(), {session_ticket, Ticket}};
+                true -> ok
+            end,
 
             State#state{
                 hs = (State#state.hs)#hs{

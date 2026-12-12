@@ -131,6 +131,11 @@ All notable changes to this project will be documented in this file.
   to fields other than the ones the peer meant. The connection is now
   closed with QPACK_DECOMPRESSION_FAILED (RFC 9204 Sections 2.2.3,
   4.5.1.1 and 4.5.1.2).
+- A client sent its owner a `{session_ticket, Ticket}` message for every
+  NewSessionTicket the server sent, also while the owner was behind
+  with its mailbox, and a server may send any number of them (RFC 9846
+  Section 4.7.1). While the owner has more than `max_owner_queue`
+  messages waiting, a ticket is now only kept by the connection.
 - Every distribution handshake, including one a peer never completed,
   logged several messages at info level, and a controller logged one
   more when it passed on early data. They are now debug reports.
