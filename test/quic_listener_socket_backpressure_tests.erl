@@ -5,7 +5,6 @@
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("quic/include/quic.hrl").
 
--define(PORT, 42200).
 -define(SOFT_MAX, 1024).
 -define(HARD_MAX, 4096).
 
@@ -60,12 +59,15 @@ with_listener(Fun) ->
         key => crypto:strong_rand_bytes(32),
         alpn => [<<"h3">>]
     },
-    {ok, Listener} = quic_listener:start(?PORT, Opts),
+    {ok, Listener} = quic_listener:start(0, Opts),
+    %% Connected to the listener, so send/2 needs no port.
     {ok, Sock} = gen_udp:open(0, [binary]),
+    ok = gen_udp:connect(Sock, {127, 0, 0, 1}, quic_listener:get_port(Listener)),
     Self = self(),
     Conn = spawn(fun() -> relay(Self) end),
     CID = crypto:strong_rand_bytes(8),
     ok = quic_listener:register_cid(Listener, CID, Conn),
+    %% A call, so the registration is handled before the test suspends it.
     _ = quic_listener:get_port(Listener),
     try
         Fun(Listener, Sock, CID, Conn)
@@ -84,7 +86,7 @@ relay(Pid) ->
     end.
 
 send(Sock, Packet) ->
-    ok = gen_udp:send(Sock, {127, 0, 0, 1}, ?PORT, Packet).
+    ok = gen_udp:send(Sock, Packet).
 
 forwarded(Listener) ->
     {messages, Msgs} = process_info(Listener, messages),
