@@ -15,6 +15,10 @@ All notable changes to this project will be documented in this file.
   and at most 32 others, leaving out the reserved identifiers that
   RFC 9114 Section 7.2.4.1 has peers send to be ignored. It used to keep
   every identifier the peer sent.
+- A distribution listener accepts at most 1024 connections at once,
+  set with the new `max_connections` distribution option (a positive
+  integer or `infinity`). It used to accept any number, also from
+  peers that never completed the distribution handshake.
 - Datagrams from concurrent `quic:send_datagram/2` calls share packets.
   Each used to leave in a packet of its own, so a burst of small
   datagrams met as many chances of loss as it had datagrams, and each

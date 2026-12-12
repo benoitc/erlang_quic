@@ -485,6 +485,9 @@ load_config() ->
         ),
         %% Pacing
         pacing_enabled = get_opt(pacing_enabled, DistOpts, true),
+        max_connections = validate_max_connections(
+            get_opt(max_connections, DistOpts, ?QUIC_DIST_MAX_CONNECTIONS)
+        ),
         %% Optional post-QUIC, pre-dist auth handshake
         auth_callback = parse_auth_callback(
             get_init_arg(auth_callback, get_opt(auth_callback, DistOpts))
@@ -506,6 +509,11 @@ load_config() ->
         external_psk = validate_external_psk(get_opt(external_psk, DistOpts))
     },
     validate_pairs(Config).
+
+%% @private
+validate_max_connections(infinity) -> infinity;
+validate_max_connections(N) when is_integer(N), N > 0 -> N;
+validate_max_connections(Other) -> error({bad_config, {max_connections, Other}}).
 
 %% @private
 validate_path(_Key, undefined) ->
@@ -775,6 +783,7 @@ start_quic_server(Name, Port, Config, _ExtraOpts) ->
                 %% instead of PMTU probing which adds overhead
                 max_udp_payload_size => ?DIST_MAX_UDP_PAYLOAD_SIZE,
                 pmtu_enabled => false,
+                max_connections => Config#quic_dist_config.max_connections,
                 connection_handler => fun(Conn) ->
                     handle_new_connection(Conn)
                 end
