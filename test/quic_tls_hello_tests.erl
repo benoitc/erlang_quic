@@ -255,6 +255,26 @@ resume_with_modes(Modes) ->
         ets:delete(Tab)
     end.
 
+%% RFC 9846 Section 4.3.11: a binder that does not verify aborts the
+%% handshake with decrypt_error, before the ticket is used up.
+bad_binder_keeps_ticket_test() ->
+    #session_ticket{ticket = Id} = Ticket = ticket(),
+    Tab = ets:new(issued, [set, public]),
+    try
+        quic_ticket:store_issued(Tab, Ticket),
+        CH = client_hello(#{session_ticket => Ticket}),
+        Size = byte_size(CH) - 1,
+        <<Head:Size/binary, Last>> = CH,
+        Bad = <<Head/binary, (Last bxor 1)>>,
+        ?assertExit({tls_alert, decrypt_error}, server_after(Bad, Tab)),
+        ?assertMatch({ok, _}, quic_ticket:lookup_issued(Tab, Id)),
+        S = server_after(CH, Tab),
+        ?assertMatch(#{identity := Id}, (S#state.hs)#hs.selected_psk),
+        ?assertEqual(error, quic_ticket:lookup_issued(Tab, Id))
+    after
+        ets:delete(Tab)
+    end.
+
 ticket() ->
     T = quic_ticket:create_ticket(<<"localhost">>, <<7:256>>, 0, aes_128_gcm, <<"h3">>),
     T#session_ticket{transport_params = #{}}.
