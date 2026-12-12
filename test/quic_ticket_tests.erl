@@ -77,6 +77,44 @@ issued_ticket_ends_with_its_lifetime_test() ->
         ets:delete(Tab)
     end.
 
+%% Must match quic_ticket.
+-define(MAX_TICKETS, 10000).
+
+%% A full table makes room by dropping its oldest tickets.
+full_table_evicts_oldest_test() ->
+    with_filled_table(?MAX_TICKETS, fun(Tab) ->
+        Ticket = issued_ticket(),
+        true = quic_ticket:store_issued(Tab, Ticket),
+        ?assert(ets:info(Tab, size) =< ?MAX_TICKETS),
+        ?assertEqual([], ets:lookup(Tab, filler_id(?MAX_TICKETS))),
+        ?assertMatch([_], ets:lookup(Tab, filler_id(1))),
+        ?assertMatch({ok, _}, quic_ticket:lookup_issued(Tab, Ticket#session_ticket.ticket))
+    end).
+
+%% A table already past the limit, filled by concurrent stores, shrinks.
+overfull_table_shrinks_test() ->
+    with_filled_table(?MAX_TICKETS + 5, fun(Tab) ->
+        true = quic_ticket:store_issued(Tab, issued_ticket()),
+        ?assert(ets:info(Tab, size) =< ?MAX_TICKETS)
+    end).
+
+%% N tickets stored 1..N seconds ago, filler N the oldest.
+with_filled_table(N, Fun) ->
+    Tab = ets:new(issued, [set, public]),
+    Now = erlang:monotonic_time(millisecond),
+    Ticket = issued_ticket(),
+    true = ets:insert(Tab, [{filler_id(I), Ticket, Now - I * 1000} || I <- lists:seq(1, N)]),
+    try
+        Fun(Tab)
+    after
+        ets:delete(Tab)
+    end.
+
+filler_id(I) -> <<"filler", I:32>>.
+
+issued_ticket() ->
+    quic_ticket:create_ticket(<<"example.com">>, <<0:256>>, 0, aes_128_gcm, <<"h3">>).
+
 ticket_store_clear_test() ->
     Store = quic_ticket:new_store(),
     Ticket = create_test_ticket(<<"example.com">>),

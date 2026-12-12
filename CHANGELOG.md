@@ -208,6 +208,11 @@ All notable changes to this project will be documented in this file.
   running after the path was validated, given up, dropped or the
   connection closed. The timer is now cancelled when the path leaves
   validation (RFC 9000 Section 8.2.1).
+- A server whose table of issued session tickets was full dropped an
+  arbitrary ticket for each new one, often one just issued, and with
+  several listeners in a pool storing at once the table could grow past
+  its limit and stay there. A full table now drops expired tickets and
+  then the oldest ones, down to 90% of the limit.
 
 ## [3.3.2] - 2026-11-23
 
