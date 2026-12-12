@@ -2528,11 +2528,12 @@ handle_common_event({call, From}, {stream_flow_control, StreamId, Mode}, StateNa
     case State#state.streams of
         #{StreamId := #stream_state{recv_flow = Mode}} ->
             {keep_state, State, [{reply, From, ok}]};
-        #{StreamId := _} ->
-            %% Everything delivered so far is still to be consumed.
+        #{StreamId := #stream_state{recv_offset = Delivered}} ->
+            %% Bytes delivered before the switch count as consumed; credit
+            %% waits only for what arrives after it.
             Flow =
                 case Mode of
-                    manual -> {manual, 0};
+                    manual -> {manual, Delivered};
                     auto -> auto
                 end,
             State1 = flush_after_grant(StateName, set_recv_flow(StreamId, Flow, StateName, State)),

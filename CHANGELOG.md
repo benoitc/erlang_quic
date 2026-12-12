@@ -48,6 +48,13 @@ All notable changes to this project will be documented in this file.
   STOP_SENDING, as before (RFC 9114 Section 4.1.1).
 
 ### Fixed
+- `quic:set_stream_flow_control(Conn, StreamId, manual)` on a stream
+  that had already received data counted every byte delivered so far
+  as not yet consumed. The connection then held back credit for all its
+  streams for as long as that stream stayed `manual`, and other streams
+  could stall. Bytes delivered before the switch now count as consumed,
+  as documented, and only what arrives after it waits for
+  `quic:consume/3`.
 - A node started with `erl -proto_dist quic -config File`, outside a
   release, ignored the `quic` settings in the file: distribution starts
   before the boot loads the `quic` application, so the certificate,
