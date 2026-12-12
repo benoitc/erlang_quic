@@ -8252,6 +8252,11 @@ process_tls_message(
         StateChIn
 ) ->
     case quic_tls:parse_client_hello(Body) of
+        {ok, #{session_id := SessionId}} when SessionId =/= <<>> ->
+            %% RFC 9001 Section 8.4: no middlebox compatibility mode.
+            close_with_transport_error(
+                ?QUIC_PROTOCOL_VIOLATION, <<"non-empty legacy_session_id">>, StateChIn
+            );
         {ok,
             #{
                 random := _ClientRandom,

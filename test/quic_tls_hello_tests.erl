@@ -334,6 +334,15 @@ client_hello_long_session_id_test() ->
         server_close(<<T, (byte_size(Body)):24, Body/binary>>)
     ).
 
+%% RFC 9001 Section 8.4: a ClientHello asking for middlebox
+%% compatibility mode is a PROTOCOL_VIOLATION.
+client_hello_with_session_id_test() ->
+    Accepted = server_after(client_hello(#{retry_session_id => <<>>}), undefined),
+    ?assertEqual(awaiting_client_finished, (Accepted#state.hs)#hs.tls_state),
+    Refused = server_after(client_hello(#{retry_session_id => binary:copy(<<7>>, 32)}), undefined),
+    ?assertMatch({transport, ?QUIC_PROTOCOL_VIOLATION, _}, Refused#state.close_reason),
+    ?assertEqual(awaiting_client_hello, (Refused#state.hs)#hs.tls_state).
+
 client_hello_trailing_data_test() ->
     ?assertEqual(
         {tls_alert, ?TLS_ALERT_DECODE_ERROR}, server_close(with_trailing_byte(client_hello()))

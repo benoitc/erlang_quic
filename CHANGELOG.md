@@ -160,6 +160,10 @@ All notable changes to this project will be documented in this file.
   line rate (RFC 9000 Section 17.3.1). It is now logged at debug, as are
   a failed UDP send, a PMTU black hole, a compatible version switch and
   each connection a listener accepts.
+- A server went on with a handshake whose ClientHello asked for TLS
+  middlebox compatibility mode (a non-empty legacy_session_id), which
+  has no use in QUIC. It now closes the connection with
+  PROTOCOL_VIOLATION (RFC 9001 Section 8.4).
 
 ## [3.3.2] - 2026-11-23
 
