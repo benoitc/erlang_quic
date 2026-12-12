@@ -127,6 +127,11 @@ All notable changes to this project will be documented in this file.
   to fields other than the ones the peer meant. The connection is now
   closed with QPACK_DECOMPRESSION_FAILED (RFC 9204 Sections 2.2.3,
   4.5.1.1 and 4.5.1.2).
+- With `socket_backend => socket`, the number of messages a connection
+  could have waiting before incoming datagrams were dropped grew with
+  its flow-control window, so a distribution connection, with its
+  256 MiB window, could hold over 200 000 of them. It is now at most
+  16384.
 - A distribution connection kept every byte a peer sent before the
   distribution handshake had checked its cookie, with no limit. It is
   now closed once more than 64 KiB waits there; handshake messages are

@@ -735,10 +735,13 @@ start_client_receiver(#socket_state{backend = adapter}, _Owner, _QueueMax) ->
 
 %% Mailbox bound for a receiver that advertised MaxData bytes of
 %% connection flow-control window: the window in full-size packets,
-%% never below ?MAX_CONN_RECV_QUEUE_MSGS.
+%% between ?MAX_CONN_RECV_QUEUE_MSGS and ?MAX_CONN_RECV_QUEUE_CEILING.
 -spec recv_queue_max(non_neg_integer()) -> pos_integer().
 recv_queue_max(MaxData) ->
-    max(?MAX_CONN_RECV_QUEUE_MSGS, MaxData div ?RECV_QUEUE_PACKET_BYTES).
+    min(
+        ?MAX_CONN_RECV_QUEUE_CEILING,
+        max(?MAX_CONN_RECV_QUEUE_MSGS, MaxData div ?RECV_QUEUE_PACKET_BYTES)
+    ).
 
 %% @doc Stop a client receiver process previously returned by
 %% `start_client_receiver/3'. Safe to call with `undefined'.

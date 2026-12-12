@@ -441,10 +441,12 @@
 %% the socket-backend receive path tail-drops incoming datagrams. The
 %% working bound is quic_socket:recv_queue_max/1: the connection's
 %% flow-control window in full-size packets, so a peer inside the
-%% window it was given is never dropped and the bound only catches one
-%% outside it. A bound below the window turned flow-control-permitted
-%% data into loss.
+%% window it was given is not dropped, up to the ceiling below. A bound
+%% below the window turned flow-control-permitted data into loss.
 -define(MAX_CONN_RECV_QUEUE_MSGS, 512).
+%% Ceiling on that bound, so a very large window (distribution's 256 MiB)
+%% does not let a mailbox hold hundreds of thousands of messages.
+-define(MAX_CONN_RECV_QUEUE_CEILING, 16384).
 %% Nominal packet size used to turn a byte window into that bound.
 -define(RECV_QUEUE_PACKET_BYTES, 1200).
 
