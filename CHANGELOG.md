@@ -59,6 +59,9 @@ All notable changes to this project will be documented in this file.
   a loss streak.
 
 ### Fixed
+- HTTP/3 datagrams that arrived for a stream whose peer had already
+  ended its side were still delivered to the application. They are now
+  dropped, as RFC 9297 Section 2.1 requires.
 - An HTTP/3 client checked its own SETTINGS_ENABLE_CONNECT_PROTOCOL
   before sending an extended CONNECT (one with `:protocol`, as for
   WebSocket), not the server's: it sent the request to servers that had

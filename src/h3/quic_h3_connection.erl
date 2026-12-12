@@ -5932,7 +5932,8 @@ peer_supports_datagrams(_) -> false.
 
 %% RFC 9297 §2.1 inbound datagram. Peel the quarter-stream-id varint
 %% and deliver the payload tagged with the full stream id to the owner.
-%% Datagrams for unknown streams are dropped silently per §5.
+%% Datagrams for unknown streams, or streams whose receive side is closed,
+%% are dropped silently.
 %%
 %% A datagram that does not decode, or whose quarter stream id is above
 %% 2^60-1 — a client-initiated bidirectional stream id divided by four
@@ -5941,11 +5942,12 @@ peer_supports_datagrams(_) -> false.
 deliver_h3_datagram(Data, #state{owner = Owner} = State) ->
     case decode_h3_datagram(Data) of
         {ok, StreamId, Payload} ->
-            case live_stream(StreamId, State#state.streams) of
-                {ok, _} ->
+            %% Dropped once the stream's receive side is closed.
+            case still_reading(StreamId, State) of
+                true ->
                     Owner ! {quic_h3, self(), {datagram, StreamId, Payload}},
                     {ok, State};
-                error ->
+                false ->
                     {ok, State}
             end;
         error ->

@@ -66,10 +66,10 @@ unknown_stream_is_dropped_connection_stays_up_test() ->
     %% and no error event reached the owner.
     ?assertEqual(normal, close_reason_of(State)).
 
-%% A datagram for a live stream is delivered to the owner as before.
+%% A datagram for a stream still being read is delivered to the owner.
 live_stream_is_delivered_test() ->
     State = make_state(#{
-        streams => #{0 => #h3_stream{id = 0}}
+        streams => #{0 => #h3_stream{id = 0, state = open}}
     }),
     {ok, _} = quic_h3_connection:deliver_h3_datagram(
         <<0, <<"payload">>/binary>>, State

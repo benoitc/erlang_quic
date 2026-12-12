@@ -252,8 +252,36 @@ connect_with_a_path_is_malformed_test_() ->
     end}.
 
 %%====================================================================
+%% HTTP/3 datagrams (RFC 9297 Section 2.1)
+%%====================================================================
+
+%% A datagram is delivered while the request's receive side is open, and
+%% dropped once the request's FIN has arrived.
+datagram_after_the_request_fin_is_dropped_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        meck:expect(quic, get_peer_transport_params, fun(_) ->
+            {ok, #{max_datagram_frame_size => 1200}}
+        end),
+        {Fake, Conn} = start_server(#{h3_datagram_enabled => true}, #{h3_datagram => 1}),
+        _ = request(Conn, Fake, 0, <<"/slow">>),
+        Conn ! {quic, Fake, {datagram, <<0, "open">>}},
+        ?assertEqual({datagram, 0, <<"open">>}, datagram(Conn)),
+        Conn ! {quic, Fake, {stream_data, 4, headers_frame(<<"/slow">>, []), true}},
+        _ = handler(),
+        Conn ! {quic, Fake, {datagram, <<1, "ended">>}},
+        ?assertEqual(none, datagram(Conn)),
+        stop(Conn, Fake)
+    end}.
+
+%%====================================================================
 %% Helpers
 %%====================================================================
+
+datagram(Conn) ->
+    receive
+        {quic_h3, Conn, {datagram, _, _} = Datagram} -> Datagram
+    after 200 -> none
+    end.
 
 connect_frame(Extra) ->
     Block = quic_qpack:encode(
@@ -278,6 +306,9 @@ start_server() ->
     start_server(#{}).
 
 start_server(Opts) ->
+    start_server(Opts, #{}).
+
+start_server(Opts, PeerSettings) ->
     Self = self(),
     Handler = fun(C, StreamId, _Method, Path, _Headers) -> handle(Self, C, StreamId, Path) end,
     Fake = spawn(fun fake_quic_loop/0),
@@ -287,7 +318,7 @@ start_server(Opts) ->
     Conn ! {quic, Fake, {connected, #{}}},
     wait_state(Conn, h3_connecting, 500),
     Type = quic_h3_frame:encode_stream_type(control),
-    Settings = quic_h3_frame:encode_settings(#{}),
+    Settings = quic_h3_frame:encode_settings(PeerSettings),
     Conn ! {quic, Fake, {stream_data, 2, <<Type/binary, Settings/binary>>, false}},
     wait_state(Conn, connected, 500),
     {Fake, Conn}.
