@@ -86,7 +86,7 @@ on `inet6`, `{ip, _}` or `{ifaddr, _}`.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `pool_size` | integer | 1 | Number of listener processes |
+| `pool_size` | integer | 1 | Number of listener processes; they share one port, also when the server is started on port 0 |
 | `connection_handler` | function | - | Callback for new connections: returns `{ok, OwnerPid}`, or `{error, Reason}` to decline; a declined client is answered with CONNECTION_REFUSED |
 | `alpn_handler` | fun/2 | - | Picks each connection's owner by the negotiated ALPN; see below |
 | `max_connections` | integer or `infinity` | `infinity` | Cap on concurrent connections; a client past it is answered with CONNECTION_REFUSED. Connections whose client address is not yet validated do not count against a client whose address is |

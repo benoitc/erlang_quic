@@ -55,6 +55,13 @@ All notable changes to this project will be documented in this file.
   could stall. Bytes delivered before the switch now count as consumed,
   as documented, and only what arrives after it waits for
   `quic:consume/3`.
+- A server started on port 0 with `pool_size` above 1 put each listener
+  on a port of its own. Only the first one, on the port
+  `quic:get_server_port/1` reports, could be reached, and the others
+  sat on ports nobody knew. A listener restarted after a crash also
+  moved to a new port, even with a single listener. All of a server's
+  listeners now share one port, and a restarted listener binds it
+  again.
 - A node started with `erl -proto_dist quic -config File`, outside a
   release, ignored the `quic` settings in the file: distribution starts
   before the boot loads the `quic` application, so the certificate,

@@ -13,7 +13,8 @@
 
 -export([
     start_link/3,
-    init/1
+    init/1,
+    start_listener/2
 ]).
 
 -spec start_link(inet:port_number(), map() | fun(() -> map()), pid()) ->
@@ -45,7 +46,7 @@ init({Port, Sealed, Parent}) ->
     Children = [
         #{
             id => {quic_listener, N},
-            start => {quic_listener, start_link, [Port, quic_redact:seal(PoolOpts)]},
+            start => {?MODULE, start_listener, [Port, quic_redact:seal(PoolOpts)]},
             restart => permanent,
             shutdown => 5000,
             type => worker,
@@ -55,3 +56,32 @@ init({Port, Sealed, Parent}) ->
     ],
 
     {ok, {SupFlags, Children}}.
+
+%% @private
+%% Start one listener of the pool. A supervisor runs this in its own
+%% process. On port 0 the first listener takes an ephemeral port and the
+%% supervisor keeps it, so the other listeners join that port through
+%% SO_REUSEPORT and a restarted listener binds it again.
+-spec start_listener(inet:port_number(), fun(() -> map())) -> {ok, pid()} | {error, term()}.
+start_listener(0, Sealed) ->
+    case get({?MODULE, port}) of
+        undefined ->
+            Opts = (quic_redact:open(Sealed))#{report_port_to => self()},
+            case quic_listener:start_link(0, quic_redact:seal(Opts)) of
+                {ok, Pid} = Started ->
+                    %% Sent before the listener's start returned, so it is here.
+                    receive
+                        {quic_listener, bound_port, Pid, Port} ->
+                            put({?MODULE, port}, Port)
+                    after 0 ->
+                        ok
+                    end,
+                    Started;
+                Other ->
+                    Other
+            end;
+        Port ->
+            quic_listener:start_link(Port, Sealed)
+    end;
+start_listener(Port, Sealed) ->
+    quic_listener:start_link(Port, Sealed).
