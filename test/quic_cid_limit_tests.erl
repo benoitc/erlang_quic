@@ -49,8 +49,8 @@ new_cid_with_retirement_test() ->
     S2 = new_cid(2, 2, <<2:64>>, S1),
     ?assertEqual(undefined, quic_connection_test_support:close_reason(S2)),
     ?assertEqual(1, active_count(S2)),
-    %% Retired entries are pruned, not kept with a retired status.
-    ?assertEqual(1, length(quic_connection_test_support:peer_cids(S2))).
+    %% Retired entries stay until the peer acknowledges their retirement.
+    ?assertEqual(3, length(quic_connection_test_support:peer_cids(S2))).
 
 %% A repeated sequence number with the same CID and token is ignored.
 duplicate_seq_ignored_test() ->
@@ -189,7 +189,10 @@ retire_frames_only_for_retired_seqs_test() ->
     ?assertEqual([0, 1], retired_seqs(S3)),
     ?assertEqual(
         [2, 3],
-        lists:sort([S || #cid_entry{seq_num = S} <- quic_connection_test_support:peer_cids(S3)])
+        lists:sort([
+            S
+         || #cid_entry{seq_num = S, status = active} <- quic_connection_test_support:peer_cids(S3)
+        ])
     ).
 
 %% A frame retiring nothing sends nothing.
@@ -246,14 +249,18 @@ issue_at_peer_limit_is_noop_test() ->
 %%====================================================================
 
 %% Moving to a new path retires the CID the old path used, or it keeps
-%% counting against the limit we advertised and is never pruned.
+%% counting against the limit we advertised.
 migration_retires_the_abandoned_cid_test() ->
     S0 = quic_connection_test_support:state_for_cid_limit(3),
     S1 = new_cid(1, 0, <<1:64>>, S0),
     S2 = quic_connection:migrate_to({{127, 0, 0, 1}, 4433}, S1),
     ?assertEqual([0], retired_seqs(S2)),
     ?assertEqual(
-        [1], [S || #cid_entry{seq_num = S} <- quic_connection_test_support:peer_cids(S2)]
+        [{1, active}, {0, retired}],
+        [
+            {S, St}
+         || #cid_entry{seq_num = S, status = St} <- quic_connection_test_support:peer_cids(S2)
+        ]
     ).
 
 %% The new path's CID is in use from its first packet, not adopted later:

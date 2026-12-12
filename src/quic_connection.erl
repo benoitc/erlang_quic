@@ -7902,8 +7902,9 @@ app_ack_tail(AckedPackets, LostPackets0, LateAcked, State0) ->
             FinSids -> lists:foldl(fun settle_fin_ack/2, State4, FinSids)
         end,
 
+    State4c = prune_retired_peer_cids(AckedPackets, LateAcked, State4a),
     %% Ask the peer for the ACK frequency the controller wants now.
-    State4b = maybe_request_ack_frequency(ack_frequency_acked(AckedPackets, LateAcked, State4a)),
+    State4b = maybe_request_ack_frequency(ack_frequency_acked(AckedPackets, LateAcked, State4c)),
 
     %% cwnd may have reopened: held handshake packets, then held control
     %% frames, then the send queue, retransmit_stream entries included.
@@ -15956,16 +15957,16 @@ retire_abandoned_path_cid(_PathState, State) ->
 retire_replaced_dcid(Same, Same, State) -> State;
 retire_replaced_dcid(OldDCID, _NewDCID, State) -> retire_path_cid(OldDCID, State).
 
-%% Retire a CID a path has stopped using, announce it and drop the entry.
-%% RFC 9000 Section 5.1.2: a CID we will not use again is retired rather
-%% than left outstanding against the peer's limit.
+%% Retire a CID a path has stopped using and announce it; the entry goes
+%% once the peer acknowledges that. RFC 9000 Section 5.1.2: a CID we will
+%% not use again is retired rather than left outstanding against the
+%% peer's limit.
 retire_path_cid(undefined, State) ->
     State;
 retire_path_cid(CID, #state{cid_pool_state = Pool} = State) ->
     case quic_cid:retire_peer(Pool, CID) of
         {ok, Pool1, SeqNum} ->
-            State1 = send_retire_connection_ids([SeqNum], State#state{cid_pool_state = Pool1}),
-            prune_retired_peer_cids(State1);
+            send_retire_connection_ids([SeqNum], State#state{cid_pool_state = Pool1});
         not_found ->
             State
     end.
@@ -17448,6 +17449,13 @@ add_peer_connection_id(SeqNum, RetirePrior, CID, ResetToken, #state{cid_pool_sta
                 <<"active_connection_id_limit exceeded">>,
                 State
             );
+        {error, retire_limit_exceeded} ->
+            %% RFC 9000 Section 5.1.2
+            close_with_transport_error(
+                ?QUIC_CONNECTION_ID_LIMIT_ERROR,
+                <<"too many unacknowledged RETIRE_CONNECTION_ID">>,
+                State
+            );
         {ok, NewPool, ToRetire} ->
             %% RFC 9000 §5.1.2: if the CID we are sending with is among
             %% the retired ones, switch to an active CID BEFORE retiring.
@@ -17456,10 +17464,8 @@ add_peer_connection_id(SeqNum, RetirePrior, CID, ResetToken, #state{cid_pool_sta
             %% whose token we discarded with the pruned pool entry - the
             %% connection goes irrecoverably deaf.
             State0 = replace_retired_dcid(State#state{cid_pool_state = NewPool}),
-            %% Announce the retirements, then drop the entries so the pool
-            %% cannot grow without bound.
-            State1 = send_retire_connection_ids(ToRetire, State0),
-            prune_retired_peer_cids(State1)
+            %% The entries go once the peer acknowledges their retirement.
+            send_retire_connection_ids(ToRetire, State0)
     end.
 
 replace_retired_dcid(#state{cid_pool_state = Pool, dcid = DCID} = State) ->
@@ -17471,8 +17477,16 @@ replace_retired_dcid(#state{cid_pool_state = Pool, dcid = DCID} = State) ->
             State
     end.
 
-prune_retired_peer_cids(#state{cid_pool_state = Pool} = State) ->
-    State#state{cid_pool_state = quic_cid:prune_retired_peer(Pool)}.
+%% Drop the peer CIDs whose RETIRE_CONNECTION_ID was acknowledged, late
+%% acknowledgements included.
+prune_retired_peer_cids(AckedPackets, LateAcked, #state{cid_pool_state = Pool} = State) ->
+    case
+        [S || #sent_packet{frames = Fs} <- AckedPackets, {retire_connection_id, S} <- Fs] ++
+            [S || Fs <- LateAcked, {retire_connection_id, S} <- Fs]
+    of
+        [] -> State;
+        Seqs -> State#state{cid_pool_state = quic_cid:prune_retired_peer(Pool, Seqs)}
+    end.
 
 %% RFC 9000 Section 19.16: one RETIRE_CONNECTION_ID per retired sequence.
 send_retire_connection_ids(SeqNums, State) ->

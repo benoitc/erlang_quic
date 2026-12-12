@@ -195,6 +195,15 @@ All notable changes to this project will be documented in this file.
   its packets as ECN-capable and so cannot validate those counts. A
   peer could shrink the window at will by reporting them. ECN counts
   are now ignored (RFC 9000 Section 13.4.2.1, RFC 9002 Section 7.1).
+- Retired peer connection IDs were forgotten as soon as their
+  RETIRE_CONNECTION_ID was sent, so nothing bounded how many such
+  frames could wait for acknowledgement, and a peer that kept asking
+  for retirements could fill the control queue and see the connection
+  close with INTERNAL_ERROR. A retired connection ID is now kept until
+  the peer acknowledges its retirement, a repeated NEW_CONNECTION_ID
+  for it is ignored, and more than twice `active_connection_id_limit`
+  retirements awaiting acknowledgement close the connection with
+  CONNECTION_ID_LIMIT_ERROR (RFC 9000 Section 5.1.2).
 
 ## [3.3.2] - 2026-11-23
 
