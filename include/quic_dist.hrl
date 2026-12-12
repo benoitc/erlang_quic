@@ -263,7 +263,9 @@
     %% Stream priority (16=highest user, 255=lowest)
     priority = ?USER_STREAM_DEFAULT_PRIORITY :: 16..255,
     recv_fin = false :: boolean(),
-    send_fin = false :: boolean()
+    send_fin = false :: boolean(),
+    %% Bytes forwarded to a lagging owner, credit not yet returned
+    unconsumed = 0 :: non_neg_integer()
 }).
 
 % QUIC_DIST_HRL

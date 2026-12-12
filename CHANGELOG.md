@@ -127,6 +127,11 @@ All notable changes to this project will be documented in this file.
   to fields other than the ones the peer meant. The connection is now
   closed with QPACK_DECOMPRESSION_FAILED (RFC 9204 Sections 2.2.3,
   4.5.1.1 and 4.5.1.2).
+- A distribution user stream granted the sending node credit however
+  far behind the process reading it was, so everything sent on it
+  could pile up in that process's mailbox. Credit now waits while the
+  reader has more than 1000 messages queued, and the sender is held
+  back one stream window later.
 - With `socket_backend => socket`, the number of messages a connection
   could have waiting before incoming datagrams were dropped grew with
   its flow-control window, so a distribution connection, with its

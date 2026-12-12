@@ -46,7 +46,8 @@
     close_stream_test/1,
     owner_death_test/1,
     accept_streams_test/1,
-    fin_flag_test/1
+    fin_flag_test/1,
+    slow_reader_test/1
 ]).
 
 %% Run on the peers.
@@ -62,10 +63,19 @@
     open_and_close/1,
     open_many/2,
     send_after_close/1,
-    owner_dies/1
+    owner_dies/1,
+    start_stalled_receiver/1,
+    stalled_receiver/1,
+    mailbox/1,
+    start_sender/2,
+    sender/3,
+    release/1
 ]).
 
 -define(CALL_MS, 90000).
+%% quic.hrl's DIST_INITIAL_MAX_STREAM_DATA and DEFAULT_MAX_OWNER_QUEUE.
+-define(STREAM_WINDOW, 4194304).
+-define(OWNER_QUEUE, 1000).
 
 %%====================================================================
 %% CT Callbacks
@@ -88,7 +98,8 @@ groups() ->
             close_stream_test,
             owner_death_test,
             accept_streams_test,
-            fin_flag_test
+            fin_flag_test,
+            slow_reader_test
         ]}
     ].
 
@@ -206,6 +217,26 @@ fin_flag_test(Config) ->
     {_, LastFin} = lists:last(Chunks),
     ?assertEqual(true, LastFin).
 
+%% A receiver that does not read holds the sender back: its mailbox stays
+%% bounded while 32 MiB wait at the sender, and every byte arrives, in
+%% order, once it reads.
+slow_reader_test(Config) ->
+    {Peer1, Node1, Peer2, Node2} = pair(Config),
+    Receiver = peer:call(Peer2, ?MODULE, start_stalled_receiver, [Node1], ?CALL_MS),
+    {Sender, Hash} = peer:call(Peer1, ?MODULE, start_sender, [Node2, 32], ?CALL_MS),
+    timer:sleep(3000),
+    {_, Bytes1, Max1} = peer:call(Peer2, ?MODULE, mailbox, [Receiver], ?CALL_MS),
+    timer:sleep(2000),
+    {Len, Bytes, Max} = peer:call(Peer2, ?MODULE, mailbox, [Receiver], ?CALL_MS),
+    ct:pal("stalled owner mailbox: ~p messages, ~p bytes, largest ~p", [Len, Bytes, Max]),
+    Bound = ?OWNER_QUEUE * max(Max1, Max) + 2 * ?STREAM_WINDOW,
+    ?assert(Bytes1 > 0),
+    ?assert(Bytes1 < Bound),
+    ?assert(Bytes < Bound),
+    Result = peer:call(Peer2, ?MODULE, release, [Receiver], 150000),
+    peer:call(Peer1, erlang, send, [Sender, stop], ?CALL_MS),
+    ?assertEqual({collected, Hash}, Result).
+
 %%====================================================================
 %% Driving a case
 %%====================================================================
@@ -279,6 +310,40 @@ owner_dies(Node2) ->
         end,
     {Dead, quic_dist:open_stream(Node2)}.
 
+%% Sends Mb MiB from a process that keeps the stream until told to stop.
+start_sender(Node2, Mb) ->
+    Data = crypto:strong_rand_bytes(Mb * 1024 * 1024),
+    Caller = self(),
+    Pid = spawn(?MODULE, sender, [Node2, Data, Caller]),
+    receive
+        {opened, Pid} -> {Pid, crypto:hash(sha256, Data)}
+    after 10000 -> open_timeout
+    end.
+
+sender(Node2, Data, Caller) ->
+    {ok, Stream} = quic_dist:open_stream(Node2),
+    Caller ! {opened, self()},
+    send_all(Stream, Data),
+    receive
+        stop -> ok
+    after 300000 -> ok
+    end.
+
+send_all(Stream, <<Chunk:65536/binary, Rest/binary>>) when Rest =/= <<>> ->
+    ok = send_retry(Stream, Chunk, false),
+    send_all(Stream, Rest);
+send_all(Stream, Last) ->
+    ok = send_retry(Stream, Last, true).
+
+send_retry(Stream, Chunk, Fin) ->
+    case quic_dist:send(Stream, Chunk, Fin) of
+        {error, send_queue_full} ->
+            timer:sleep(20),
+            send_retry(Stream, Chunk, Fin);
+        Other ->
+            Other
+    end.
+
 %%====================================================================
 %% Run on node2
 %%====================================================================
@@ -292,12 +357,42 @@ start_receiver(Node1, Kind) ->
 %% Do the work, leave the acceptor pool, then hold the outcome for
 %% whoever asks for it.
 receiver(Ctrl, Kind) ->
-    Result = ?MODULE:Kind(),
+    receiver_result(Ctrl, ?MODULE:Kind()).
+
+receiver_result(Ctrl, Result) ->
     ok = quic_dist_controller:stop_accepting_streams(Ctrl),
     receive
         {get, From} -> From ! {result, self(), Result}
     after 60000 -> ok
     end.
+
+start_stalled_receiver(Node1) ->
+    {ok, Ctrl} = quic_dist:get_controller(Node1),
+    Pid = spawn(?MODULE, stalled_receiver, [Ctrl]),
+    ok = quic_dist_controller:accept_user_streams(Ctrl, Pid),
+    Pid.
+
+%% Reads nothing until told to go.
+stalled_receiver(Ctrl) ->
+    receive
+        go -> ok
+    end,
+    receiver_result(Ctrl, collect_hash()).
+
+%% Let it read, and wait for what it collected.
+release(Receiver) ->
+    Receiver ! go,
+    Receiver ! {get, self()},
+    receive
+        {result, Receiver, R} -> R
+    after 120000 -> result_timeout
+    end.
+
+%% Message count, data bytes and largest chunk in Pid's mailbox.
+mailbox(Pid) ->
+    {messages, Msgs} = process_info(Pid, messages),
+    Sizes = [byte_size(D) || {quic_dist_stream, _, {data, D, _}} <- Msgs],
+    {length(Msgs), lists:sum(Sizes), lists:max([0 | Sizes])}.
 
 first_data() ->
     receive
