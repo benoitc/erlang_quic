@@ -971,7 +971,8 @@ handle_common_event(
                     family = inet
                 }
         end,
-    {keep_state, State, [{reply, From, {ok, Address}}]};
+    %% dist_util asks once both cookies have been checked.
+    {keep_state, State#state{node = Node}, [{reply, From, {ok, Address}}]};
 handle_common_event(cast, {set_supervisor, Pid}, _StateName, State) ->
     {keep_state, State#state{supervisor = Pid, kernel = Pid}};
 handle_common_event(
@@ -1815,6 +1816,8 @@ handle_control_data(
                 ?QUIC_LOG_META
             ),
             {keep_state, State};
+        _ when byte_size(Buffer) + byte_size(Data) > ?QUIC_DIST_HANDSHAKE_BUFFER_MAX ->
+            handshake_buffer_exceeded(State);
         _ ->
             %% During handshake, buffer data for f_recv
             NewBuffer = <<Buffer/binary, Data/binary>>,
@@ -1827,6 +1830,11 @@ handle_control_data(
             {State2, Actions} = satisfy_waiters(Waiters, State1, []),
             {keep_state, State2, Actions}
     end.
+
+%% terminate/3 closes the connection.
+handshake_buffer_exceeded(#state{conn = Conn} = State) ->
+    ?LOG_DEBUG(#{what => handshake_buffer_exceeded, conn => Conn}, ?QUIC_LOG_META),
+    {stop, normal, State}.
 
 %% @private
 %% Handle data received on data streams.
@@ -1857,10 +1865,27 @@ handle_stream_data(
                 recv_oct = RecvOct + byte_size(Data)
             }}
     end;
+%% Until dist_util has checked both cookies (get_address/2 names the
+%% peer) only a bounded amount is buffered.
 handle_stream_data(
     StreamId,
     Data,
     _StateName,
+    #state{node = undefined, pending_data_buffers = Buffers} = State
+) ->
+    case buffered_bytes(Buffers) + byte_size(Data) > ?QUIC_DIST_HANDSHAKE_BUFFER_MAX of
+        true -> handshake_buffer_exceeded(State);
+        false -> buffer_stream_data(StreamId, Data, State)
+    end;
+handle_stream_data(StreamId, Data, _StateName, State) ->
+    buffer_stream_data(StreamId, Data, State).
+
+buffered_bytes(Buffers) ->
+    maps:fold(fun(_Sid, B, Acc) -> Acc + byte_size(B) end, 0, Buffers).
+
+buffer_stream_data(
+    StreamId,
+    Data,
     #state{
         pending_data_buffers = Buffers,
         recv_cnt = RecvCnt,

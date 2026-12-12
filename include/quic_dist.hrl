@@ -49,6 +49,10 @@
 % 4-byte length prefix post-handshake
 -define(QUIC_DIST_MSG_LEN_SIZE, 4).
 
+%% Most bytes a controller buffers before the distribution handshake has
+%% named the peer; handshake messages are far smaller.
+-define(QUIC_DIST_HANDSHAKE_BUFFER_MAX, 65536).
+
 %% Tick interval (milliseconds)
 -define(QUIC_DIST_TICK_INTERVAL, 60000).
 

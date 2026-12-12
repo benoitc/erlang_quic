@@ -123,6 +123,10 @@ All notable changes to this project will be documented in this file.
   to fields other than the ones the peer meant. The connection is now
   closed with QPACK_DECOMPRESSION_FAILED (RFC 9204 Sections 2.2.3,
   4.5.1.1 and 4.5.1.2).
+- A distribution connection kept every byte a peer sent before the
+  distribution handshake had checked its cookie, with no limit. It is
+  now closed once more than 64 KiB waits there; handshake messages are
+  far smaller.
 - A distribution listener without an `auth_callback` that names the
   node made an atom of the node name a connecting peer announced,
   before the cookie had been checked. Atoms are never freed, so

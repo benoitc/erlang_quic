@@ -234,6 +234,56 @@ peer_name_test_() ->
     ].
 
 %%====================================================================
+%% Handshake buffer bound
+%%====================================================================
+
+%% Bytes that are not a tick frame.
+filler(N) -> binary:copy(<<1>>, N).
+
+handshaking_controller() ->
+    Conn = fake_conn(self()),
+    {ok, Ctrl} = start_server_controller(Conn, undefined),
+    handshaking = wait_for_state(Ctrl, handshaking, 40),
+    {Conn, Ctrl}.
+
+control_stream_over_bound_stops_test() ->
+    {Conn, Ctrl} = handshaking_controller(),
+    MRef = erlang:monitor(process, Ctrl),
+    Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_CONTROL_STREAM, filler(70000), false}},
+    ?assertEqual(normal, down_reason(MRef)),
+    Conn ! stop.
+
+control_stream_under_bound_is_read_test() ->
+    {Conn, Ctrl} = handshaking_controller(),
+    Data = filler(1000),
+    Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_CONTROL_STREAM, Data, false}},
+    ?assertEqual({ok, binary_to_list(Data)}, quic_dist_controller:recv(Ctrl, 0, 1000)),
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
+data_stream_over_bound_before_naming_stops_test() ->
+    {Conn, Ctrl} = handshaking_controller(),
+    MRef = erlang:monitor(process, Ctrl),
+    Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_DATA_STREAM_BASE, filler(70000), false}},
+    ?assertEqual(normal, down_reason(MRef)),
+    Conn ! stop.
+
+data_stream_buffered_once_named_test() ->
+    {Conn, Ctrl} = handshaking_controller(),
+    {ok, _} = quic_dist_controller:get_address(Ctrl, 'b@host'),
+    Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_DATA_STREAM_BASE, filler(70000), false}},
+    ?assertEqual(handshaking, current_state(Ctrl)),
+    ?assert(is_process_alive(Ctrl)),
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
+down_reason(MRef) ->
+    receive
+        {'DOWN', MRef, process, _, Reason} -> Reason
+    after 2000 -> still_alive
+    end.
+
+%%====================================================================
 %% Client handoff
 %%====================================================================
 
