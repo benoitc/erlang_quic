@@ -12,11 +12,13 @@
 
 -behaviour(gen_server).
 
--export([get_tables/1, cid_index_heir/1, delete_routes/2]).
+-export([get_tables/1, cid_index_heir/1, delete_routes/3]).
 
 -export([start_link/0, init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
--type state() :: {ets:table(), ets:table()}.
+%% Routing table, ticket table, and the pool's connections whose client
+%% address is not yet validated.
+-type state() :: {ets:table(), ets:table(), ets:table()}.
 
 -spec get_tables(pid()) -> {ok, state()}.
 get_tables(Pid) ->
@@ -31,13 +33,15 @@ cid_index_heir(Pid) ->
     {heir, Pid, cid_index}.
 
 %% @doc Remove one listener's connection IDs, as listed in its index,
-%% from the shared routing table, and drop the index.
--spec delete_routes(ets:table(), ets:table()) -> ok.
-delete_routes(Index, ConnTab) ->
+%% from the shared routing table and its connections from the
+%% unvalidated count, and drop the index.
+-spec delete_routes(ets:table(), ets:table(), ets:table()) -> ok.
+delete_routes(Index, ConnTab, Unvalidated) ->
     try
         ets:foldl(
             fun({Pid, CID}, ok) ->
                 ets:delete_object(ConnTab, {CID, Pid}),
+                ets:delete(Unvalidated, Pid),
                 ok
             end,
             ok,
@@ -58,7 +62,8 @@ init(noargs) ->
     Opts = [set, public, {read_concurrency, true}, {write_concurrency, auto}],
     ConnTab = ets:new(quic_pool_connections, Opts),
     TicketTab = ets:new(quic_server_tickets, Opts),
-    {ok, {ConnTab, TicketTab}}.
+    Unvalidated = ets:new(quic_unvalidated, [set, public, {write_concurrency, auto}]),
+    {ok, {ConnTab, TicketTab, Unvalidated}}.
 
 -spec handle_call(term(), gen_server:from(), state()) ->
     {reply, {ok, state()} | not_implemented, state()}.
@@ -72,8 +77,8 @@ handle_cast(_Msg, Tabs) ->
     {noreply, Tabs}.
 
 -spec handle_info(term(), state()) -> {noreply, state()}.
-handle_info({'ETS-TRANSFER', Index, _Listener, cid_index}, {ConnTab, _} = Tabs) ->
-    delete_routes(Index, ConnTab),
+handle_info({'ETS-TRANSFER', Index, _Listener, cid_index}, {ConnTab, _, Unvalidated} = Tabs) ->
+    delete_routes(Index, ConnTab, Unvalidated),
     {noreply, Tabs};
 handle_info(_Msg, Tabs) ->
     {noreply, Tabs}.

@@ -63,6 +63,50 @@ validated_connection_leaves_the_count() ->
         _ = quic:close(Conn, normal)
     end).
 
+%% The listeners of a pool share max_connections, so they share the
+%% unvalidated count too: connections one listener started do not hold
+%% the cap against a validated client of another.
+pool_shares_unvalidated_count_test_() ->
+    {timeout, 30, fun pool_shares_unvalidated_count/0}.
+
+pool_shares_unvalidated_count() ->
+    Test = self(),
+    {Cert, Key} = quic_test_echo_server:cert_and_key(),
+    {ok, Sup} = quic_listener_sup:start_link(0, #{
+        cert => Cert,
+        key => Key,
+        alpn => [<<"echo">>],
+        pool_size => 2,
+        max_connections => 2,
+        connection_handler => fun(Conn, _DCID) ->
+            Test ! {conn, Conn},
+            {ok, Test}
+        end
+    }),
+    unlink(Sup),
+    [A, B] = quic_listener_sup:get_listeners(Sup),
+    {ok, Sock} = gen_udp:open(0, [binary, {active, false}]),
+    {ok, LocalPort} = inet:port(Sock),
+    try
+        %% Both Initials go to listener A: its socket is
+        %% #listener_state.socket, and both listeners share the port.
+        Socket = element(3, sys:get_state(A)),
+        ?assert(is_port(Socket)),
+        [A ! {udp, Socket, {127, 0, 0, 1}, LocalPort, client_initial()} || _ <- [1, 2]],
+        [
+            receive
+                {conn, _} -> ok
+            after 5000 -> error(no_connection)
+            end
+         || _ <- [1, 2]
+        ],
+        ?assertNot(quic_listener:connection_limit_reached(true, sys:get_state(B))),
+        ?assert(quic_listener:connection_limit_reached(false, sys:get_state(B)))
+    after
+        gen_udp:close(Sock),
+        quic_listener_sup:stop(Sup)
+    end.
+
 never_policy_accepts_retry_token_test() ->
     Secret = binary:copy(<<7>>, 32),
     Addr = {{127, 0, 0, 1}, 40000},

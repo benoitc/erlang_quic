@@ -454,7 +454,7 @@ handle_continue(discover_manager, {Socket, SocketState, Backend, Opts, Preferred
     ALPNList = maps:get(alpn, Opts, [<<"h3">>]),
     ConnHandler = maps:get(connection_handler, Opts, undefined),
 
-    {ConnTab, TicketTab, IndexOpts, OwnsTables} = get_tables(Opts),
+    {ConnTab, TicketTab, Unvalidated, IndexOpts, OwnsTables} = get_tables(Opts),
 
     %% Get actual port and bound address
     ActualPort = get_socket_port(Socket, SocketState, Backend),
@@ -489,7 +489,7 @@ handle_continue(discover_manager, {Socket, SocketState, Backend, Opts, Preferred
         },
         connections = ConnTab,
         cid_index = ets:new(quic_cid_index, [bag, private | IndexOpts]),
-        unvalidated = ets:new(quic_unvalidated, [set, private]),
+        unvalidated = Unvalidated,
         max_unvalidated = maps:get(
             max_unvalidated_connections, Opts, ?DEFAULT_MAX_UNVALIDATED_CONNECTIONS
         ),
@@ -1012,6 +1012,7 @@ recv_drops() ->
 terminate(_Reason, #listener_state{
     connections = ConnTab,
     cid_index = Index,
+    unvalidated = Unvalidated,
     tickets_table = TicketTab,
     owns_tables = OwnsTables,
     socket_state = SocketState,
@@ -1034,7 +1035,7 @@ terminate(_Reason, #listener_state{
             safe_delete_table(ConnTab),
             safe_delete_table(TicketTab);
         false ->
-            quic_listener_manager:delete_routes(Index, ConnTab)
+            quic_listener_manager:delete_routes(Index, ConnTab, Unvalidated)
     end,
     ok;
 terminate(_Reason, _) ->
@@ -1157,22 +1158,25 @@ cleanup_connection(Pid, #listener_state{
 %% Use provided ETS table or create new one for connection tracking
 %% When using pool mode, the supervisor is in the options, query it for the
 %% table manager and get the table from it.
-%% Returns {ConnTab, TicketTab, IndexOpts, OwnsTable} where OwnsTable
-%% indicates if this listener should delete the tables on terminate.
+%% Returns {ConnTab, TicketTab, Unvalidated, IndexOpts, OwnsTable} where
+%% OwnsTable indicates if this listener should delete the tables on
+%% terminate. In pool mode the listeners share the unvalidated count, as
+%% they share the routing table max_connections is read from.
 %% In pool mode the manager inherits the listener's CID index, so it can
 %% remove the listener's routes when the listener is killed.
 get_tables(#{supervisor := SupPid}) ->
     Children = supervisor:which_children(SupPid),
     {quic_listener_manager, ManagerPid, _, _} = lists:keyfind(quic_listener_manager, 1, Children),
-    {ok, {ConnTab, TicketTab}} = quic_listener_manager:get_tables(ManagerPid),
+    {ok, {ConnTab, TicketTab, Unvalidated}} = quic_listener_manager:get_tables(ManagerPid),
     % Pool mode - don't own tables
-    {ConnTab, TicketTab, [quic_listener_manager:cid_index_heir(ManagerPid)], false};
+    {ConnTab, TicketTab, Unvalidated, [quic_listener_manager:cid_index_heir(ManagerPid)], false};
 get_tables(_) ->
     ConnTab = ets:new(quic_connections, [set, protected]),
     %% Public: the connections store the tickets they issue here.
     TicketTab = ets:new(quic_tickets, [set, public]),
+    Unvalidated = ets:new(quic_unvalidated, [set, private]),
     % Standalone mode - own tables
-    {ConnTab, TicketTab, [], true}.
+    {ConnTab, TicketTab, Unvalidated, [], true}.
 
 handle_packet(Packet, RemoteAddr, #listener_state{dcid_len = DCIDLen} = State) ->
     case parse_packet_header(Packet, DCIDLen) of
