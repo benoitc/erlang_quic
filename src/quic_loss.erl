@@ -54,6 +54,7 @@
     detect_lost_packets/3,
     get_loss_time_and_space/1,
     largest_acked/2,
+    peer_largest_acked/2,
 
     %% RTT
     update_rtt/3,
@@ -925,6 +926,12 @@ largest_acked(#loss_state{} = State, Space) ->
         undefined -> 0;
         LargestAcked -> LargestAcked
     end.
+
+%% @doc The highest packet number acknowledged in a space, or
+%% `undefined' before anything has been.
+-spec peer_largest_acked(loss_state() | undefined, space()) -> non_neg_integer() | undefined.
+peer_largest_acked(undefined, _Space) -> undefined;
+peer_largest_acked(#loss_state{} = State, Space) -> (pn(Space, State))#pn_loss.largest_acked.
 
 %% @doc The path's RTT estimate, read through quic_rtt.
 -spec rtt(loss_state()) -> quic_rtt:state().

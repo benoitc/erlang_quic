@@ -266,21 +266,20 @@ hp_block(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     return out_term;
 }
 
-/* protect_run(AeadCtx, HpCtx, IV12, PN0, FirstByteBase, DCID, Payloads)
+/* protect_run(AeadCtx, HpCtx, IV12, PN0, FirstByte, PNLen, DCID, Payloads)
  *   -> [WirePacket] | {error, badarg}
  *
  * Seals a run of short-header packets with consecutive packet numbers
  * in one call. For I = 0..K-1 with PN = PN0 + I:
- *   PNLen   = 1..4 (smallest big-endian encoding of PN)
- *   header  = (FirstByteBase | (PNLen-1)) ++ DCID ++ PN[PNLen]
+ *   PNLen   = 1..4, the same for the whole run; FirstByte's low two
+ *             bits must be PNLen-1
+ *   header  = FirstByte ++ DCID ++ PN[PNLen] (low PNLen bytes of PN)
  *   nonce   = IV with PN xored into the low 64 bits
  *   body    = AEAD_seal(aead, nonce, header, Payload) ++ tag
  *   mask    = ECB(hp, body[4-PNLen .. +16])
  *   header protection: first byte ^= mask[0] & 0x1f (short header),
  *   PN bytes ^= mask[1..PNLen]
- * FirstByteBase must have the PN-length bits (0-1) clear. AES only -
- * the HP context is an ECB or ChaCha20 context, see hp_mask(); the per-packet
- * path.
+ * The HP context is an ECB or ChaCha20 context, see hp_mask().
  */
 #define MAX_RUN 256
 
@@ -290,7 +289,7 @@ protect_run(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     qc_ctx *aead, *hp;
     ErlNifBinary iv, dcid, plain;
     ErlNifUInt64 pn0;
-    unsigned int fbase;
+    unsigned int fbase, pnlen;
     ERL_NIF_TERM list, head, tail;
     ERL_NIF_TERM packets[MAX_RUN];
     unsigned k = 0, i;
@@ -300,17 +299,18 @@ protect_run(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         enif_get_resource(env, argv[1], qc_ctx_type, (void **)&hp) == 0 ||
         enif_inspect_binary(env, argv[2], &iv) == 0 || iv.size != NONCE_LEN ||
         enif_get_uint64(env, argv[3], &pn0) == 0 || enif_get_uint(env, argv[4], &fbase) == 0 ||
-        fbase > 255 || enif_inspect_iolist_as_binary(env, argv[5], &dcid) == 0 ||
+        fbase > 255 || enif_get_uint(env, argv[5], &pnlen) == 0 ||
+        pnlen != (fbase & 0x03) + 1 || enif_inspect_iolist_as_binary(env, argv[6], &dcid) == 0 ||
         dcid.size > 20)
         return enif_make_tuple2(env, am_error, am_badarg);
 
-    list = argv[6];
+    list = argv[7];
     while (enif_get_list_cell(env, list, &head, &tail)) {
         ErlNifUInt64 pn = pn0 + k;
         unsigned char header[1 + 20 + 4];
         unsigned char nonce[NONCE_LEN];
         unsigned char mask[16], sample_off;
-        unsigned pnlen, hlen;
+        unsigned hlen;
         unsigned char *out, *body;
         ERL_NIF_TERM pkt;
         int hdrout = 0, len = 0, len2 = 0;
@@ -319,8 +319,7 @@ protect_run(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
             plain.size < 4)
             return enif_make_tuple2(env, am_error, am_badarg);
 
-        pnlen = (pn < 0x100) ? 1 : (pn < 0x10000) ? 2 : (pn < 0x1000000) ? 3 : 4;
-        header[0] = (unsigned char)(fbase | (pnlen - 1));
+        header[0] = (unsigned char)fbase;
         memcpy(header + 1, dcid.data, dcid.size);
         for (i = 0; i < pnlen; i++)
             header[1 + dcid.size + i] = (unsigned char)(pn >> (8 * (pnlen - 1 - i)));
@@ -789,7 +788,7 @@ static ErlNifFunc nif_funcs[] = {
     {"seal", 4, seal, 0},
     {"open", 5, open_, 0},
     {"hp_block", 2, hp_block, 0},
-    {"protect_run", 7, protect_run, 0},
+    {"protect_run", 8, protect_run, 0},
     {"open_packet", 7, open_packet, 0},
     {"open_run", 7, open_run, 0},
 };

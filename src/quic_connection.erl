@@ -3986,7 +3986,7 @@ send_initial_packet(Payload, Frames, State) ->
         end,
 
     PN = PNSpace#pn_space.next_pn,
-    PNLen = quic_packet:pn_length(PN),
+    PNLen = send_pn_length(initial, PN, State),
 
     %% Encode the retry token (RFC 9000 Section 17.2.2)
     %% Token is a variable-length field preceded by a varint length
@@ -4228,7 +4228,7 @@ send_handshake_packet(Payload, Frames, State) ->
         end,
 
     PN = PNSpace#pn_space.next_pn,
-    PNLen = quic_packet:pn_length(PN),
+    PNLen = send_pn_length(handshake, PN, State),
 
     %% First byte for Handshake: 1110 0000 | (PNLen - 1)
     FirstByte =
@@ -4588,7 +4588,7 @@ send_app_packet_now(Payload0, Frames0, State0, Pend, CCState) ->
         end,
 
     PN = PNSpace#pn_space.next_pn,
-    PNLen = quic_packet:pn_length(PN),
+    PNLen = send_pn_length(app, PN, State),
 
     %% Get current key phase for encoding
     KeyPhase = get_current_key_phase(State),
@@ -7828,7 +7828,8 @@ flight_end_immediate_ack(Bytes, More, CC, State) ->
 
 %% The packet with IMMEDIATE_ACK added still fits the current MTU.
 immediate_ack_fits(Payload, #state{dcid = Dcid, pn_app = #pn_space{next_pn = PN}} = State) ->
-    Size = 1 + byte_size(Dcid) + quic_packet:pn_length(PN) + erlang:iolist_size(Payload) + 1 + 16,
+    Size =
+        1 + byte_size(Dcid) + send_pn_length(app, PN, State) + erlang:iolist_size(Payload) + 1 + 16,
     Size =< get_current_mtu(State).
 
 %% Section 7: a PTO probe can carry IMMEDIATE_ACK, so its ACK is not
@@ -12221,7 +12222,7 @@ send_zero_rtt_packet(Payload, Frames, EarlyKeys, State) ->
     } = State,
 
     PN = PNSpace#pn_space.next_pn,
-    PNLen = quic_packet:pn_length(PN),
+    PNLen = send_pn_length(app, PN, State),
 
     %% Pad payload if needed for header protection sampling
     PaddedPayload = pad_for_header_protection(Payload),
@@ -12351,6 +12352,11 @@ spin_bit_enabled(Opts) ->
 %%   bits 4-3 = reserved (0)
 %%   bit 2   = key phase
 %%   bits 1-0 = PN length - 1
+%% RFC 9000 Section 17.1: the PN length covers twice the distance to
+%% the largest packet the peer has acknowledged in the space.
+send_pn_length(Space, PN, #state{loss_state = LossState}) ->
+    quic_packet:pn_length(PN, quic_loss:peer_largest_acked(LossState, Space)).
+
 short_header_first_byte(KeyPhase, PNLen, #state{
     spin_outgoing = Spin, cfg = #conn_cfg{spin_bit_enabled = true}
 }) ->
@@ -12674,17 +12680,17 @@ send_stream_chunk_run(StreamId, Offset, Data, Fin, State0, BytesSentSoFar, Ctx, 
             true -> with_immediate_ack_last(Payloads0);
             false -> Payloads0
         end,
-    FirstByteBase = short_header_first_byte(KeyPhase, 1, State),
+    %% One PN length for the run, the one its last packet needs.
+    FirstByte = short_header_first_byte(
+        KeyPhase, send_pn_length(app, PN0 + length(Payloads) - 1, State), State
+    ),
     Packets =
-        case quic_aead_ctx:protect_run(Cipher, Key, IV, HP, PN0, FirstByteBase, DCID, Payloads) of
+        case quic_aead_ctx:protect_run(Cipher, Key, IV, HP, PN0, FirstByte, DCID, Payloads) of
             {ok, Ps} ->
                 Ps;
             fallback ->
                 {Ps, _} = lists:mapfoldl(
                     fun(Payload, PN) ->
-                        FirstByte = short_header_first_byte(
-                            KeyPhase, quic_packet:pn_length(PN), State
-                        ),
                         {
                             quic_aead:protect_short_packet(
                                 Cipher, Key, IV, HP, PN, FirstByte, DCID, Payload
@@ -16039,7 +16045,7 @@ send_path_challenge(
 
             %% Get packet number and key phase
             PN = PNSpace#pn_space.next_pn,
-            PNLen = quic_packet:pn_length(PN),
+            PNLen = send_pn_length(app, PN, State),
             Room = path_room({IP, Port}, Via, State),
             PaddedPayload = pad_for_path_validation(Payload, DCID, PNLen, Room),
             KeyPhase = get_current_key_phase(State),
@@ -16253,7 +16259,7 @@ send_path_frames(
                 end,
             Payload = iolist_to_binary([quic_frame:encode(F) || F <- Frames]),
             PN = PNSpace#pn_space.next_pn,
-            PNLen = quic_packet:pn_length(PN),
+            PNLen = send_pn_length(app, PN, State),
             Room = path_room({IP, Port}, Via, State),
             PaddedPayload = pad_for_path_validation(Payload, DCID, PNLen, Room),
             KeyPhase = get_current_key_phase(State),
@@ -18053,7 +18059,7 @@ pmtu_probe_payload(ProbeSize, Frames, PN, #state{dcid = DCID} = State) ->
     EncodedFrames = <<Immediate/binary, (encode_pmtu_frames(Frames))/binary>>,
     %% Account for: header (1 + DCID), PN (1-4), auth tag (16)
     HeaderLen = 1 + byte_size(DCID),
-    CurrentSize = HeaderLen + quic_packet:pn_length(PN) + byte_size(EncodedFrames) + 16,
+    CurrentSize = HeaderLen + send_pn_length(app, PN, State) + byte_size(EncodedFrames) + 16,
     ExtraPadding = max(0, ProbeSize - CurrentSize),
     Tracked =
         case Immediate of

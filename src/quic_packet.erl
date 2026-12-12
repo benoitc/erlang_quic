@@ -57,7 +57,8 @@
     decode_short_key_phase/1,
     encode_pn/2,
     decode_pn/2,
-    pn_length/1
+    pn_length/1,
+    pn_length/2
 ]).
 
 -export_type([packet_type/0, packet/0]).
@@ -248,6 +249,18 @@ pn_length(PN) when PN < 256 -> 1;
 pn_length(PN) when PN < 65536 -> 2;
 pn_length(PN) when PN < 16777216 -> 3;
 pn_length(_) -> 4.
+
+%% @doc Packet number length for sending PN when the peer has acknowledged
+%% up to LargestAcked (RFC 9000 Section 17.1 and Appendix A.2, erratum
+%% 9281): the smallest L with num_unacked below 2^(8L-1).
+-spec pn_length(non_neg_integer(), non_neg_integer() | undefined) -> 1..4.
+pn_length(PN, undefined) -> unacked_pn_length(PN + 1);
+pn_length(PN, LargestAcked) -> unacked_pn_length(PN - LargestAcked).
+
+unacked_pn_length(N) when N < 16#80 -> 1;
+unacked_pn_length(N) when N < 16#8000 -> 2;
+unacked_pn_length(N) when N < 16#800000 -> 3;
+unacked_pn_length(_) -> 4.
 
 %%====================================================================
 %% Internal Functions

@@ -16,7 +16,7 @@
     seal/4,
     open/5,
     hp_block/2,
-    protect_run/7,
+    protect_run/8,
     open_packet/7,
     open_run/7
 ]).
@@ -28,7 +28,7 @@
     seal/4,
     open/5,
     hp_block/2,
-    protect_run/7,
+    protect_run/8,
     open_packet/7,
     open_run/7
 ]).
@@ -86,9 +86,9 @@ open(_Ctx, _Nonce, _AAD, _CipherText, _Tag) -> erlang:nif_error(not_loaded).
 -spec hp_block(reference(), binary()) -> binary() | {error, atom()}.
 hp_block(_Ctx, _Sample) -> erlang:nif_error(not_loaded).
 -spec protect_run(
-    reference(), reference(), binary(), non_neg_integer(), byte(), iodata(), [iodata()]
+    reference(), reference(), binary(), non_neg_integer(), byte(), 1..4, iodata(), [iodata()]
 ) -> [binary()] | {error, atom()}.
-protect_run(_AeadCtx, _HpCtx, _IV, _PN0, _FirstByteBase, _DCID, _Payloads) ->
+protect_run(_AeadCtx, _HpCtx, _IV, _PN0, _FirstByte, _PNLen, _DCID, _Payloads) ->
     erlang:nif_error(not_loaded).
 -spec open_packet(
     reference(), reference(), binary(), integer(), 0 | 1, binary(), binary()

@@ -99,6 +99,7 @@ hp_block(Cipher, Key, Sample) ->
 
 %% @doc Seal a run of short-header packets with consecutive PNs in one
 %% NIF call (header build + nonce + AEAD + header protection fused).
+%% FirstByte's PN-length bits apply to every packet of the run.
 %% Returns `{ok, [WirePacket]}' or `fallback' when the NIF is not
 %% loaded, the cipher is ChaCha (its HP is not ECB) or the NIF rejects
 %% the input - callers then take the per-packet path.
@@ -112,14 +113,21 @@ hp_block(Cipher, Key, Sample) ->
     binary(),
     [iodata()]
 ) -> {ok, [binary()]} | fallback.
-protect_run(Cipher, Key, IV, HP, PN0, FirstByteBase, DCID, Payloads) ->
+protect_run(Cipher, Key, IV, HP, PN0, FirstByte, DCID, Payloads) ->
     case nif_enabled() of
         true ->
             case {ctx(qc_enc, Cipher, Key), hp_ctx(hp_cipher(Cipher), HP)} of
                 {{ok, AeadCtx}, {ok, HpCtx}} ->
                     case
                         quic_crypto_nif:protect_run(
-                            AeadCtx, HpCtx, IV, PN0, FirstByteBase, DCID, Payloads
+                            AeadCtx,
+                            HpCtx,
+                            IV,
+                            PN0,
+                            FirstByte,
+                            (FirstByte band 3) + 1,
+                            DCID,
+                            Payloads
                         )
                     of
                         Packets when is_list(Packets) -> {ok, Packets};

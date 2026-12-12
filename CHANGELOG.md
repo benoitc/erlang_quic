@@ -174,6 +174,15 @@ All notable changes to this project will be documented in this file.
   VERSION_NEGOTIATION_ERROR when the client's Chosen Version is not the
   version of its first packets, and a client when the server's is not
   one it offered or not the version in use (RFC 9368 Section 4).
+- The packet number length was chosen from the packet number alone,
+  not from its distance to the largest packet the peer had
+  acknowledged. Packets 128 to 255 of a space with nothing yet
+  acknowledged went out with one byte, too few for the peer to recover
+  the number reliably, and later packets carried more bytes than
+  needed. The length now covers more than twice that distance (RFC 9000
+  Section 17.1 and Appendix A.2, with erratum 9281). A stale build of
+  the optional crypto NIF no longer loads; rebuild it with
+  `QUIC_BUILD_NIF=1`, or quic uses the Erlang path.
 
 ## [3.3.2] - 2026-11-23
 

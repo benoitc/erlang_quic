@@ -31,7 +31,9 @@ roundtrip(PN0, K) ->
 roundtrip(Cipher, PN0, K) ->
     {Key, IV, HP} = keys(Cipher),
     Payloads = [crypto:strong_rand_bytes(60 + I) || I <- lists:seq(1, K)],
-    case quic_aead_ctx:protect_run(Cipher, Key, IV, HP, PN0, ?BASE, ?DCID, Payloads) of
+    %% Nothing acknowledged: the whole PN, sized for the run's last packet.
+    Base = ?BASE bor (quic_packet:pn_length(PN0 + K - 1) - 1),
+    case quic_aead_ctx:protect_run(Cipher, Key, IV, HP, PN0, Base, ?DCID, Payloads) of
         fallback ->
             ok;
         {ok, Packets} ->
@@ -44,7 +46,7 @@ roundtrip(Cipher, PN0, K) ->
                         ),
                     ?assertEqual(Payload, Plain),
                     %% Fixed bit set, key phase 0, PN length as encoded.
-                    ?assertEqual(?BASE bor (quic_packet:pn_length(PN) - 1), FirstByte),
+                    ?assertEqual(Base, FirstByte),
                     PN
                 end,
                 undefined,
