@@ -2,8 +2,9 @@
 %%%
 %%% The process a server request is dispatched to lives no longer than
 %%% the request: a peer reset, a STOP_SENDING, a stream error or the peer
-%%% closing the connection stops it, unless it registered for the stream with
-%%% set_stream_handler/3 and so hears about it (RFC 9114 Section 4.1.1).
+%%% closing the connection stops it, unless it, or a process it handed
+%%% the stream to, registered for the stream with set_stream_handler/3 and
+%%% so hears about it (RFC 9114 Section 4.1.1).
 
 -module(quic_h3_request_handler_tests).
 
@@ -91,6 +92,28 @@ registered_handler_is_told_and_keeps_running_test_() ->
         stop(Conn, Fake)
     end}.
 
+%% A handler that hands the stream to another process, as a WebSocket or
+%% WebTransport upgrade does, is not stopped: the new handler is told.
+handler_that_hands_the_stream_over_keeps_running_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_server(),
+        Handler = request(Conn, Fake, 0, <<"/hand_over">>),
+        Session =
+            receive
+                {handed_over, Handler, S} -> S
+            after 500 -> error(not_handed_over)
+            end,
+        Conn ! {quic, Fake, {stream_reset, 0, ?REQUEST_CANCELLED}},
+        receive
+            {told, Session, {stream_reset, 0, ?REQUEST_CANCELLED}} -> ok
+        after 500 -> error(not_told)
+        end,
+        ?assert(is_process_alive(Handler)),
+        exit(Handler, kill),
+        exit(Session, kill),
+        stop(Conn, Fake)
+    end}.
+
 handler_that_cancels_keeps_running_test_() ->
     {setup, fun setup/0, fun teardown/1, fun() ->
         {Fake, Conn} = start_server(),
@@ -154,6 +177,18 @@ handle(Test, Conn, StreamId, <<"/register">>) ->
     receive
         {quic_h3, Conn, {stream_reset, _, _} = Reset} -> Test ! {told, self(), Reset}
     end,
+    receive
+    after infinity -> ok
+    end;
+handle(Test, Conn, StreamId, <<"/hand_over">>) ->
+    Test ! {handler, self()},
+    Session = spawn(fun() ->
+        receive
+            {quic_h3, Conn, {stream_reset, _, _} = Reset} -> Test ! {told, self(), Reset}
+        end
+    end),
+    ok = quic_h3:set_stream_handler(Conn, StreamId, Session),
+    Test ! {handed_over, self(), Session},
     receive
     after infinity -> ok
     end;

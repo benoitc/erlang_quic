@@ -26,6 +26,26 @@ All notable changes to this project will be documented in this file.
   leaves 60 to 170 KiB of garbage on the connection process, and a
   connection that never hibernates kept it for as long as it lived.
   With `infinity` an idle connection's heap is now a few KiB.
+- Breaking: nothing bounded the connections a listener kept for
+  clients that had not yet proved their address (RFC 9000 Section
+  8.1). Each lasted until its handshake timed out, and with
+  `max_connections` set they counted against it, so they could keep
+  other clients out. Past 1024 such
+  connections per server (the new `max_unvalidated_connections`
+  option), a client without a token now gets a Retry (RFC 9000 Section
+  8.1.2) even with `address_validation => never`, and these connections
+  no longer count against `max_connections` for a client whose address
+  is validated.
+- Breaking: an HTTP/3 server kept running the handler of a request the
+  client had cancelled, so a client that sent requests and reset them at
+  once could start any number of handlers on one connection, past its
+  stream limit. The handler is now stopped, with exit reason
+  `{shutdown, Event}`, when the client resets the stream or sends
+  STOP_SENDING, when the server resets the stream for an error, or when
+  the client closes the connection. A handler keeps running when it, or
+  a process it handed the stream to, registered for the stream with
+  `set_stream_handler/3,4`; that process is told of a reset or
+  STOP_SENDING, as before (RFC 9114 Section 4.1.1).
 
 ### Fixed
 - The 32 MiB limit on stream data a connection holds for reassembly
@@ -69,15 +89,6 @@ All notable changes to this project will be documented in this file.
 - With `address_validation => always`, an Initial whose Token field
   could not be read skipped the Retry and started a connection that
   waited out its handshake timeout. Such an Initial is now dropped.
-- Nothing bounded the connections a listener kept for clients that had
-  not yet proved their address (RFC 9000 Section 8.1). Each lasted until
-  its handshake timed out, and with `max_connections` set they counted
-  against it, so they could keep other clients out. Past 1024 such
-  connections per server (the new `max_unvalidated_connections`
-  option), a client without a token now gets a Retry (RFC 9000 Section
-  8.1.2) even with `address_validation => never`, and these connections
-  no longer count against `max_connections` for a client whose address
-  is validated.
 - A server whose client moved to a new address during the handshake
   sent its Initial and Handshake packets there without limit once the
   client's first address had been validated. Until the new address is
@@ -117,15 +128,6 @@ All notable changes to this project will be documented in this file.
   they did, so a client that withheld SETTINGS could make the server
   queue any number of requests. Such a request is now dropped, and the
   queue holds no more requests than the client's stream limit.
-- An HTTP/3 server kept running the handler of a request the client had
-  cancelled, so a client that sent requests and reset them at once could
-  start any number of handlers on one connection, past its stream limit.
-  The handler is now stopped, with exit reason `{shutdown, Event}`, when
-  the client resets the stream or sends STOP_SENDING, when the server
-  resets the stream for an error, or when the client closes the
-  connection. A handler that registered for its stream with
-  `set_stream_handler/3,4` keeps running and is told of a reset or
-  STOP_SENDING, as before (RFC 9114 Section 4.1.1).
 - With `defer_requests_until_settings` and a `stream_type_handler`, what
   a server holds for streams that arrive before the client's SETTINGS
   was counted against `max_buffered_body` by payload alone, so many

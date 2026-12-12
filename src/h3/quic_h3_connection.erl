@@ -3816,14 +3816,15 @@ dispatch_request(Owner, {StreamId, Method, Path, Headers}, State) ->
 
 %% RFC 9114 Section 4.1.1: a client cancels a request whose response is
 %% no longer of interest, and a request this side reset for an error gets
-%% no response either. Its handler is stopped unless it registered for
-%% the stream, in which case it was told.
+%% no response either. Its handler is stopped unless a process, the
+%% handler or one it handed the stream to, registered for the stream,
+%% in which case that process was told.
 stop_request_handler(StreamId, Reason, #state{request_handlers = Handlers} = State) ->
     case maps:take(StreamId, Handlers) of
         {Pid, Rest} ->
-            case State#state.stream_handlers of
-                #{StreamId := {Pid, _}} -> ok;
-                _ -> exit(Pid, {shutdown, Reason})
+            case is_map_key(StreamId, State#state.stream_handlers) of
+                true -> ok;
+                false -> exit(Pid, {shutdown, Reason})
             end,
             State#state{request_handlers = Rest};
         error ->
