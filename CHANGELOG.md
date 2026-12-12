@@ -123,6 +123,14 @@ All notable changes to this project will be documented in this file.
   to fields other than the ones the peer meant. The connection is now
   closed with QPACK_DECOMPRESSION_FAILED (RFC 9204 Sections 2.2.3,
   4.5.1.1 and 4.5.1.2).
+- A client offered the ticket passed in `session_ticket` to whatever
+  server it connected to, also one with another name, and with an ALPN
+  or cipher suites the ticket was not issued for. RFC 9846 Section
+  4.7.1 allows resuming only with the server name of the original
+  connection and a cipher suite of the same hash. The ticket is now
+  offered only when the server name matches, its ALPN is among those
+  offered and one of the offered suites has its hash; otherwise the
+  connection makes a full handshake.
 - `quic:set_stream_flow_control(Conn, StreamId, manual)` on a stream
   that had already received data counted every byte delivered so far
   as not yet consumed. The connection then held back credit for all its

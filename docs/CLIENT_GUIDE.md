@@ -393,6 +393,11 @@ StoredTicket = get_ticket(Host),
 }, self()).
 ```
 
+The ticket is offered only when the server name (`server_name`, else the
+host you dial) is the one it was issued for, its ALPN is among those you
+offer, and one of your `ciphers` has its hash. Otherwise the connection
+makes a full handshake.
+
 ### Connection Information
 
 ```erlang

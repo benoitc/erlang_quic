@@ -1303,8 +1303,14 @@ init_client_state(Host, Opts, Owner, SCID, DCID, RemoteAddr, Sock, LocalAddr) ->
     CCState = quic_cc:new(CCOpts),
     LossState = quic_loss:new(),
 
-    %% Extract session ticket for resumption (if provided)
-    SessionTicket = upgrade_ticket(maps:get(session_ticket, Opts, undefined)),
+    %% A ticket is offered only to the server, ALPN and hash it was
+    %% issued for (RFC 9846 Section 4.7.1).
+    SessionTicket = offered_ticket(
+        upgrade_ticket(maps:get(session_ticket, Opts, undefined)),
+        ServerName,
+        AlpnList,
+        maps:get(ciphers, Opts, default_cipher_preference())
+    ),
 
     %% Extract external PSK (RFC 9846 §4.3.11). Mutually exclusive
     %% with session_ticket; validated when ClientHello is built.
@@ -3049,6 +3055,32 @@ reference_name(Name) ->
         error when is_binary(Name) -> Name;
         error -> list_to_binary(Name)
     end.
+
+offered_ticket(undefined, _ServerName, _AlpnList, _Ciphers) ->
+    undefined;
+offered_ticket(Ticket, ServerName, AlpnList, Ciphers) ->
+    case resumable(Ticket, ServerName, AlpnList, Ciphers) of
+        true ->
+            Ticket;
+        false ->
+            ?LOG_DEBUG(#{what => session_ticket_not_offered}, ?QUIC_LOG_META),
+            undefined
+    end.
+
+%% RFC 9846 Section 4.7.1: the same server name, an offered ALPN and an
+%% offered suite with the ticket's hash.
+-spec resumable(term(), binary(), [binary()], [atom()]) -> boolean().
+resumable(
+    #session_ticket{server_name = ServerName, alpn = Alpn, cipher = Cipher},
+    ServerName,
+    AlpnList,
+    Ciphers
+) ->
+    Hash = quic_crypto:cipher_to_hash(Cipher),
+    ((Alpn =:= undefined) orelse lists:member(Alpn, AlpnList)) andalso
+        lists:any(fun(C) -> quic_crypto:cipher_to_hash(C) =:= Hash end, Ciphers);
+resumable(_Ticket, _ServerName, _AlpnList, _Ciphers) ->
+    false.
 
 %% A ticket stored before tickets kept transport parameters.
 upgrade_ticket(Ticket) when is_tuple(Ticket), element(1, Ticket) =:= session_ticket ->

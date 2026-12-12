@@ -456,10 +456,57 @@ offers_early_data(MaxEarlyData) ->
 has_early_keys(MaxEarlyData) ->
     {ok, Silent} = gen_udp:open(0, [binary, {active, false}]),
     {ok, Port} = inet:port(Silent),
-    Opts = #{verify => false, alpn => [<<"h3">>], session_ticket => ticket(MaxEarlyData)},
+    Opts = #{
+        verify => false,
+        server_name => <<"example.com">>,
+        alpn => [<<"h3">>],
+        session_ticket => ticket(MaxEarlyData)
+    },
     {ok, Conn} = quic:connect(<<"127.0.0.1">>, Port, Opts, self()),
     try
         quic:has_early_keys(Conn)
+    after
+        quic:close(Conn, normal),
+        gen_udp:close(Silent)
+    end.
+
+%% RFC 9846 Section 4.7.1: a ticket is offered only to the server name
+%% it was issued for, with an offered ALPN and a suite of its hash.
+ticket_offered_only_to_its_server_test() ->
+    {ok, _} = application:ensure_all_started(quic),
+    T = ticket(16384),
+    ?assertNot(offered(T, #{server_name => <<"other.example">>})),
+    ?assertNot(offered(T, #{})),
+    ?assert(offered(T, #{server_name => <<"example.com">>})),
+    IpTicket = T#session_ticket{server_name = <<"127.0.0.1">>},
+    ?assert(offered(IpTicket, #{})).
+
+ticket_offered_only_with_its_alpn_test() ->
+    {ok, _} = application:ensure_all_started(quic),
+    T = ticket(16384),
+    Opts = #{server_name => <<"example.com">>},
+    ?assertNot(offered(T, Opts#{alpn => [<<"hq-interop">>]})),
+    ?assert(offered(T, Opts#{alpn => [<<"hq-interop">>, <<"h3">>]})).
+
+ticket_offered_only_with_a_suite_of_its_hash_test() ->
+    {ok, _} = application:ensure_all_started(quic),
+    T = (ticket(16384))#session_ticket{cipher = aes_256_gcm},
+    Opts = #{server_name => <<"example.com">>},
+    ?assertNot(offered(T, Opts#{ciphers => [aes_128_gcm]})),
+    ?assert(offered(T, Opts#{ciphers => [aes_128_gcm, aes_256_gcm]})).
+
+offered(#session_ticket{ticket = Id} = Ticket, Extra) ->
+    {ok, Silent} = gen_udp:open(0, [binary, {active, false}]),
+    {ok, Port} = inet:port(Silent),
+    Opts = maps:merge(
+        #{verify => false, alpn => [<<"h3">>], session_ticket => Ticket}, Extra
+    ),
+    {ok, Conn} = quic:connect(<<"127.0.0.1">>, Port, Opts, self()),
+    try
+        case quic_connection_test_support:offered_ticket(Conn) of
+            #session_ticket{ticket = Id} -> true;
+            undefined -> false
+        end
     after
         quic:close(Conn, normal),
         gen_udp:close(Silent)
