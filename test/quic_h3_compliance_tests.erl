@@ -1237,11 +1237,6 @@ stream_id_parity_client_rejects_even_test() ->
     Result = quic_h3_connection:handle_new_stream(0, bidirectional, State),
     ?assertMatch({error, {connection_error, ?H3_STREAM_CREATION_ERROR, _}}, Result).
 
-stream_id_parity_client_accepts_odd_test() ->
-    State = make_test_state(#{role => client}),
-    Result = quic_h3_connection:handle_new_stream(1, bidirectional, State),
-    ?assertMatch({ok, _}, Result).
-
 %%====================================================================
 %% Per-stream Handler Registration Tests
 %%====================================================================
@@ -5356,20 +5351,6 @@ held_request_stream_reports_its_headers_test() ->
     {ok, State1} = quic_h3_connection:handle_stream_data(0, Headers, false, State0),
     ?assertMatch(#h3_stream{flow = held}, quic_h3_connection:test_stream(0, State1)),
     ?assertEqual([{stream_consumed, 0, byte_size(Headers)}], recorded_casts(Quic)),
-    flush_owner_events().
-
-%% A client hands a held stream's body to its owner, who never consumes,
-%% so the stream goes back to automatic credit first.
-held_stream_given_to_the_client_owner_is_released_test() ->
-    Quic = cast_recorder(),
-    State0 = make_test_state(#{role => client, quic_conn => Quic}),
-    Response = <<
-        (quic_h3_frame:encode_headers(quic_qpack:encode([{<<":status">>, <<"200">>}])))/binary,
-        (quic_h3_frame:encode_data(<<"abc">>))/binary
-    >>,
-    {ok, State1} = quic_h3_connection:handle_stream_data(1, Response, false, State0),
-    ?assertMatch(#h3_stream{flow = auto}, quic_h3_connection:test_stream(1, State1)),
-    ?assert(lists:member({set_stream_flow_control, 1, auto}, recorded_casts(Quic))),
     flush_owner_events().
 
 cast_recorder() ->

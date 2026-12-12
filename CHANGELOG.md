@@ -59,6 +59,11 @@ All notable changes to this project will be documented in this file.
   a loss streak.
 
 ### Fixed
+- An HTTP/3 client read a bidirectional stream the server opened as if
+  it were a request stream of its own. HTTP/3 has no such streams, and
+  the client now closes the connection with H3_STREAM_CREATION_ERROR,
+  unless its `stream_type_handler` claims the stream (RFC 9114 Section
+  6.1).
 - An HTTP/3 server that sent GOAWAY still served requests the client
   opened at or above the identifier it named, and the identifier was
   always 4, whatever requests it had taken. The GOAWAY now names the

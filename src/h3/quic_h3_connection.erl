@@ -3134,9 +3134,9 @@ read_request_stream(StreamId, Data, Fin, Stream0, #state{stream_buffers = Buffer
     Combined = <<Buffer/binary, Data/binary>>,
     handle_request_stream_data(StreamId, Combined, Fin, Stream, State).
 
-%% Every request stream the peer opens starts here. RFC 9114 Section 5.2: a
-%% server that sent GOAWAY rejects the requests at or above its identifier,
-%% before anyone sees them.
+%% Every bidirectional stream the peer opens and no stream type handler
+%% claimed starts here. RFC 9114 Section 5.2: a server that sent GOAWAY
+%% rejects the requests at or above its identifier, before anyone sees them.
 new_peer_request(StreamId, _Data, Fin, #state{role = server, goaway_id = GoawayId} = State) when
     is_integer(GoawayId), StreamId >= GoawayId
 ->
@@ -3148,8 +3148,12 @@ new_peer_request(StreamId, _Data, Fin, #state{role = server, goaway_id = GoawayI
 new_peer_request(StreamId, Data, Fin, #state{role = server} = State) ->
     State1 = accepted_request(StreamId, State),
     read_request_stream(StreamId, Data, Fin, new_request_stream(StreamId, State1), State1);
-new_peer_request(StreamId, Data, Fin, State) ->
-    read_request_stream(StreamId, Data, Fin, new_request_stream(StreamId, State), State).
+%% RFC 9114 Section 6.1: HTTP/3 has no server-initiated bidirectional
+%% stream; only one a stream type handler claimed is allowed.
+new_peer_request(_StreamId, _Data, _Fin, #state{role = client} = State) ->
+    {error,
+        {connection_error, ?H3_STREAM_CREATION_ERROR, <<"server-initiated bidirectional stream">>},
+        State}.
 
 handle_request_stream_data(StreamId, _Data, true, #h3_stream{state = closed}, State) ->
     %% The peer has finished a stream this side gave up on.
@@ -5402,21 +5406,11 @@ deliver_body(StreamId, Payload, false, #h3_stream{flow = abandoned}, _State) whe
 deliver_body(StreamId, Payload, Fin, Stream, State) ->
     case body_fits(StreamId, Payload, State) of
         true ->
-            Stream1 = release_for_owner(StreamId, Stream, State),
             State1 = notify_stream_data(StreamId, Payload, Fin, State),
-            {ok, finish_on_fin(owe(Stream1, Payload), Fin), State1};
+            {ok, finish_on_fin(owe(Stream, Payload), Fin), State1};
         false ->
             {error, {stream_reset, StreamId, ?H3_EXCESSIVE_LOAD}}
     end.
-
-%% A client hands a held stream's body to its owner, who does not consume.
-release_for_owner(StreamId, #h3_stream{flow = held} = Stream, #state{role = client} = State) ->
-    case maps:is_key(StreamId, State#state.stream_handlers) of
-        true -> Stream;
-        false -> make_auto(StreamId, Stream, State)
-    end;
-release_for_owner(_StreamId, Stream, _State) ->
-    Stream.
 
 finish_on_fin(Stream, true) ->
     close_half(remote, Stream#h3_stream{frame_state = complete});
