@@ -127,6 +127,14 @@ All notable changes to this project will be documented in this file.
   to fields other than the ones the peer meant. The connection is now
   closed with QPACK_DECOMPRESSION_FAILED (RFC 9204 Sections 2.2.3,
   4.5.1.1 and 4.5.1.2).
+- When an `sni_callback`, `psk_callback` or `alpn_handler` crashed, or
+  a server failed to build its handshake flight, the log event carried
+  the stack trace with the arguments of every call, which could include
+  private keys and PSKs, and the error in full. It now shows each
+  call's arity instead of its arguments, and for the certificate and
+  PSK paths only the kind of error. The result of an `sni_callback` or
+  `alpn_handler` that refused a connection is logged with its secrets
+  redacted.
 - A distribution user stream granted the sending node credit however
   far behind the process reading it was, so everything sent on it
   could pile up in that process's mailbox. Credit now waits while the

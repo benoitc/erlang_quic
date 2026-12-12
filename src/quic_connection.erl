@@ -3283,8 +3283,8 @@ server_handshake_flight(Cipher, TranscriptHash, State) ->
                 #{
                     what => server_handshake_flight_failed,
                     class => Class,
-                    reason => Reason,
-                    stacktrace => Stack
+                    reason => quic_redact:error_tag(Reason),
+                    stacktrace => quic_redact:stack(Stack)
                 },
                 ?QUIC_LOG_META
             ),
@@ -9414,7 +9414,7 @@ run_alpn_handler(ALPN, #state{cfg = #conn_cfg{alpn_handler = Fn}} = State) ->
             {ok, held_by_handler(reown(State, Owner))};
         Other ->
             ?LOG_DEBUG(
-                #{what => alpn_handler_rejected, alpn => ALPN, result => Other},
+                #{what => alpn_handler_rejected, alpn => ALPN, result => quic_redact:term(Other)},
                 ?QUIC_LOG_META
             ),
             {error, <<"alpn handler rejected the connection">>}
@@ -9425,8 +9425,8 @@ run_alpn_handler(ALPN, #state{cfg = #conn_cfg{alpn_handler = Fn}} = State) ->
                     what => alpn_handler_failed,
                     alpn => ALPN,
                     class => Class,
-                    reason => Reason,
-                    stacktrace => Stack
+                    reason => quic_redact:term(Reason),
+                    stacktrace => quic_redact:stack(Stack)
                 },
                 ?QUIC_LOG_META
             ),
@@ -9477,7 +9477,11 @@ resolve_server_cert(ClientHelloInfo, #state{cfg = #conn_cfg{sni_callback = Fn}} 
             }};
         Other ->
             ?LOG_DEBUG(
-                #{what => sni_callback_rejected, server_name => ServerName, result => Other},
+                #{
+                    what => sni_callback_rejected,
+                    server_name => ServerName,
+                    result => quic_redact:term(Other)
+                },
                 ?QUIC_LOG_META
             ),
             {error, <<"sni callback rejected server name">>}
@@ -9488,8 +9492,8 @@ resolve_server_cert(ClientHelloInfo, #state{cfg = #conn_cfg{sni_callback = Fn}} 
                     what => sni_callback_failed,
                     server_name => ServerName,
                     class => Class,
-                    reason => Reason,
-                    stacktrace => Stack
+                    reason => quic_redact:error_tag(Reason),
+                    stacktrace => quic_redact:stack(Stack)
                 },
                 ?QUIC_LOG_META
             ),

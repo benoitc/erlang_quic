@@ -15,7 +15,7 @@
 
 -include("quic.hrl").
 
--export([term/1, value/1, fields/2, status/2, seal/1, open/1]).
+-export([term/1, value/1, fields/2, status/2, seal/1, open/1, stack/1, error_tag/1]).
 -export([install_log_filter/0, remove_log_filter/0, log_filter/2]).
 -export_type([sealed/0]).
 
@@ -76,6 +76,19 @@ status(Status, Keys) ->
         end,
         Status
     ).
+
+%% @doc A stack trace with each frame's arguments replaced by their count.
+-spec stack([tuple()]) -> [tuple()].
+stack(Stack) ->
+    [frame(all, F) || F <- Stack].
+
+%% @doc The tag of an error reason, without the terms it carries.
+-spec error_tag(term()) -> atom().
+error_tag(Reason) when is_atom(Reason) -> Reason;
+error_tag(Reason) when is_tuple(Reason), tuple_size(Reason) > 0, is_atom(element(1, Reason)) ->
+    element(1, Reason);
+error_tag(_Reason) ->
+    ?REDACTED.
 
 %% @doc Redact every secret found in `T'.
 -spec term(term()) -> term().

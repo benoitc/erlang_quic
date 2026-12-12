@@ -102,8 +102,8 @@ safe_callback(Fn, Identity) ->
                 #{
                     what => psk_callback_failed,
                     class => Class,
-                    reason => Reason,
-                    stack => Stack
+                    reason => quic_redact:error_tag(Reason),
+                    stack => quic_redact:stack(Stack)
                 },
                 #{domain => [erlang_quic, tls]}
             ),
