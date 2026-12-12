@@ -101,6 +101,34 @@ reserved_frame_is_ignored_test_() ->
     end}.
 
 %%====================================================================
+%% Control stream frames elsewhere (RFC 9114 Sections 7.2.3 to 7.2.7)
+%%====================================================================
+
+%% Each is refused for being on a request stream, whatever its payload,
+%% and before the payload arrives.
+control_frame_on_a_request_stream_is_unexpected_test_() ->
+    [
+        {setup, fun setup/0, fun teardown/1, fun() ->
+            {Fake, Conn} = start_server(#{}),
+            Conn ! {quic, Fake, {stream_data, 0, Frame, false}},
+            ?assertEqual(?H3_FRAME_UNEXPECTED, error_code(Conn)),
+            stop(Conn, Fake)
+        end}
+     || Frame <- [
+            %% SETTINGS with the HTTP/2 setting 0x02
+            <<4, 2, 2, 0>>,
+            %% GOAWAY with a byte after its identifier
+            <<7, 2, 0, 0>>,
+            %% SETTINGS announcing 1 MiB, none of it sent
+            <<4, 16#80, 16#10, 16#00, 16#00>>,
+            <<3, 1, 0>>,
+            <<16#0D, 1, 0>>,
+            %% a PUSH_PROMISE, malformed or not, to a server
+            <<5, 0>>
+        ]
+    ].
+
+%%====================================================================
 %% QPACK decoder stream (RFC 9204 Section 4.4.3)
 %%====================================================================
 

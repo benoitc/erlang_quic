@@ -55,6 +55,13 @@ All notable changes to this project will be documented in this file.
   a loss streak.
 
 ### Fixed
+- A SETTINGS, GOAWAY, CANCEL_PUSH or MAX_PUSH_ID frame on a request or
+  push stream was read in full before being refused, and a malformed one
+  was refused with the wrong error code: a peer could make the
+  connection hold up to 1 MiB per stream for a frame it would never
+  accept. Such a frame, and a PUSH_PROMISE sent to a server or on a push
+  stream, is now refused with H3_FRAME_UNEXPECTED as soon as its type is
+  read (RFC 9114 Sections 4.1, 7.2.3 to 7.2.7).
 - HTTP/3 ignored a QPACK Section Acknowledgment for a stream with no
   field section waiting for one. RFC 9204 Section 4.4.1 makes it a
   connection error, and the connection is now closed with

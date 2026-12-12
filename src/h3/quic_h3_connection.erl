@@ -2677,6 +2677,11 @@ process_push_frames(StreamId, PushId, Data, Fin, State) ->
             {error,
                 {connection_error, ?H3_FRAME_UNEXPECTED,
                     iolist_to_binary(io_lib:format("reserved HTTP/2 frame type: 0x~.16B", [Type]))}};
+        {error, {unexpected_frame, Type}} ->
+            {error, unexpected_frame(Type)};
+        %% RFC 9114 Section 4.1: no PUSH_PROMISE on a push stream.
+        {error, {frame_error, push_promise, _}} ->
+            {error, unexpected_frame(?H3_FRAME_PUSH_PROMISE)};
         {error, {frame_error, FrameType, Reason}} ->
             {error,
                 {connection_error, ?H3_FRAME_ERROR,
@@ -3291,19 +3296,16 @@ process_request_frames(StreamId, Data, Fin, Stream, State) ->
             process_request_frame(
                 StreamId, Frame, Fin andalso Rest =:= <<>>, Rest, Fin, Stream, State
             );
-        %% RFC 9114 Section 7.2.4: duplicate settings use H3_SETTINGS_ERROR
-        {error, {frame_error, settings, {duplicate_setting, _Key}}} ->
-            {error, {connection_error, ?H3_SETTINGS_ERROR, <<"duplicate setting identifier">>}};
-        %% RFC 9114 Section 7.2.4.1: HTTP/2 settings forbidden in HTTP/3
-        {error, {frame_error, settings, {forbidden_setting, Id}}} ->
-            {error,
-                {connection_error, ?H3_SETTINGS_ERROR,
-                    iolist_to_binary(io_lib:format("forbidden HTTP/2 setting: 0x~.16B", [Id]))}};
         %% RFC 9114 §7.2.8: HTTP/2 reserved frame types
         {error, {h2_reserved_frame, Type}} ->
             {error,
                 {connection_error, ?H3_FRAME_UNEXPECTED,
                     iolist_to_binary(io_lib:format("reserved HTTP/2 frame type: 0x~.16B", [Type]))}};
+        {error, {unexpected_frame, Type}} ->
+            {error, unexpected_frame(Type)};
+        %% RFC 9114 Section 7.2.5: a server receives no PUSH_PROMISE at all.
+        {error, {frame_error, push_promise, _}} when State#state.role =:= server ->
+            {error, unexpected_frame(?H3_FRAME_PUSH_PROMISE)};
         {error, {frame_error, FrameType, Reason}} ->
             %% Other frame errors use H3_FRAME_ERROR
             {error,
@@ -3312,6 +3314,12 @@ process_request_frames(StreamId, Data, Fin, Stream, State) ->
         {more, _} ->
             {ok, Data, Stream, State}
     end.
+
+%% A frame of the control stream on a request or push stream (RFC 9114
+%% Sections 7.2.3 to 7.2.7).
+unexpected_frame(Type) ->
+    {connection_error, ?H3_FRAME_UNEXPECTED,
+        iolist_to_binary(io_lib:format("frame type 0x~.16B not allowed on this stream", [Type]))}.
 
 process_request_frame(StreamId, Frame, FrameFin, Rest, Fin, Stream, State) ->
     case handle_request_frame(StreamId, Frame, FrameFin, Stream, State) of
