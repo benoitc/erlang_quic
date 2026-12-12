@@ -5,7 +5,6 @@
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("quic/include/quic.hrl").
 
--define(PORT, 42220).
 -define(SOURCES, 10).
 
 single_datagrams_are_bounded_test_() ->
@@ -13,16 +12,18 @@ single_datagrams_are_bounded_test_() ->
 
 single_datagrams_are_bounded() ->
     Opts = #{cert => <<"cert">>, key => crypto:strong_rand_bytes(32), alpn => [<<"h3">>]},
-    {ok, Listener} = quic_listener:start(?PORT, Opts),
+    {ok, Listener} = quic_listener:start(0, Opts),
+    Port = quic_listener:get_port(Listener),
     Socks = [element(2, {ok, _} = gen_udp:open(0, [binary])) || _ <- lists:seq(1, ?SOURCES)],
     Conn = stalled_connection(2 * queue_max() + 1),
     try
         CID = crypto:strong_rand_bytes(8),
         ok = quic_listener:register_cid(Listener, CID, Conn),
+        %% A call, so the registration is handled before the datagrams.
         _ = quic_listener:get_port(Listener),
         Drops = quic_listener:recv_drops(),
         [
-            ok = gen_udp:send(S, {127, 0, 0, 1}, ?PORT, <<16#40, CID/binary, 0:(40 * 8)>>)
+            ok = gen_udp:send(S, {127, 0, 0, 1}, Port, <<16#40, CID/binary, 0:(40 * 8)>>)
          || S <- Socks
         ],
         ok = wait_until(fun() -> quic_listener:recv_drops() >= Drops + ?SOURCES end),
