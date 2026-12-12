@@ -191,6 +191,35 @@ h3_crash_keeps_registered_handler_test_() ->
     end}.
 
 %%====================================================================
+%% Early data (RFC 8470 Section 3)
+%%====================================================================
+
+%% Technique 2: a request that arrives before the handshake completes,
+%% in 0-RTT, is processed only once it has.
+request_in_early_data_waits_for_the_handshake_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        Self = self(),
+        Handler = fun(C, StreamId, _Method, Path, _Headers) -> handle(Self, C, StreamId, Path) end,
+        Fake = spawn(fun fake_quic_loop/0),
+        {ok, Conn} = gen_statem:start(
+            quic_h3_connection, {server, Fake, #{handler => Handler}, Self}, []
+        ),
+        Conn ! {quic, Fake, {stream_data, 0, headers_frame(<<"/slow">>, []), false}},
+        ?assertEqual(
+            none,
+            receive
+                {handler, P} -> P
+            after 100 -> none
+            end
+        ),
+        ?assertEqual([], flush_requests()),
+        Conn ! {quic, Fake, {connected, #{}}},
+        _ = handler(),
+        ?assertEqual([0], flush_requests()),
+        stop(Conn, Fake)
+    end}.
+
+%%====================================================================
 %% GOAWAY (RFC 9114 Section 5.2)
 %%====================================================================
 
