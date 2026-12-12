@@ -105,7 +105,6 @@
 %% this many the oldest are forgotten.
 -define(MAX_ACK_ONLY, 128).
 % 1 millisecond
--define(MAX_PTO_MS, 5000).
 -define(GRANULARITY, 1).
 -define(PERSISTENT_CONGESTION_THRESHOLD, 3).
 % RFC 9002 default is 333ms, but 100ms is more aggressive for faster ramp-up
@@ -1244,13 +1243,8 @@ spans(_Start, _End, _Duration) -> false.
 
 pto(#loss_state{rtt = RTT, pto_count = PTOCount}, MaxAckDelay) ->
     PTO = quic_rtt:smoothed(RTT) + max(4 * quic_rtt:var(RTT), ?GRANULARITY) + MaxAckDelay,
-    %% Exponential backoff
-    %% Exponential backoff, capped: uncapped doubling reaches tens of
-    %% seconds after a loss streak, and a probe that arrives after the
-    %% peer's patience is a probe that never happened. Probes are tiny,
-    %% so a bounded worst-case interval costs nothing while keeping
-    %% recovery inside real-world request timeouts.
-    min(PTO bsl PTOCount, ?MAX_PTO_MS).
+    %% RFC 9002 Section 6.2.1: each expiration doubles it; the idle timeout bounds the total.
+    PTO bsl PTOCount.
 
 %% @doc The application-space PTO without backoff: how long an ACK for a
 %% packet sent now should take on this path.

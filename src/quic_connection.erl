@@ -2421,12 +2421,12 @@ draining(
     quic_qlog:connection_closed(QlogCtx, close_reason_to_code(Reason), ReasonPhrase),
 
     Owner ! {quic, self(), {closed, Reason}},
-    %% Start drain timer (3 * PTO per RFC 9000 Section 10.2)
+    %% Start drain timer (3 * PTO per RFC 9000 Section 10.2), without backoff
     DrainTimeout =
         case LossState of
             % Fallback if loss state not initialized
             undefined -> 3000;
-            _ -> 3 * quic_loss:get_pto(LossState, app)
+            _ -> 3 * quic_loss:base_pto(LossState)
         end,
     TimerRef = erlang:send_after(DrainTimeout, self(), drain_timeout),
     {keep_state, State#state{timer_ref = TimerRef}};
@@ -5115,10 +5115,11 @@ server_schedule_0rtt_discard(
 server_schedule_0rtt_discard(_Type, State) ->
     State.
 
-%% Three times the application-space PTO (RFC 9001 Section 4.9.3), the
-%% same measure the drain timer uses (RFC 9000 Section 10.2).
+%% Three times the application-space PTO without backoff (RFC 9001
+%% Section 4.9.3), the same measure the drain timer uses (RFC 9000
+%% Section 10.2).
 early_keys_discard_delay(undefined) -> 3000;
-early_keys_discard_delay(LossState) -> 3 * quic_loss:get_pto(LossState, app).
+early_keys_discard_delay(LossState) -> 3 * quic_loss:base_pto(LossState).
 
 %% Batched variant of handle_packet/2: same anti-amplification
 %% accounting per datagram, one drain per batch. The batched delivery
@@ -6674,7 +6675,7 @@ opened_with(
     } = State
 ) when PrevKeys =/= undefined ->
     Now = erlang:monotonic_time(millisecond),
-    Delay = 3 * quic_loss:get_pto(LossState, app),
+    Delay = 3 * quic_loss:base_pto(LossState),
     {ok, State#state{
         key_state = KS#key_update_state{recv_first_pn = PN},
         prev_keys_retire_deadline = Now + Delay,
@@ -15095,8 +15096,10 @@ arm_pto_timer(Delay, State) ->
     {Ref, ArmedAt} = start_pto_timer(Delay),
     State#state{pto_timer = Ref, pto_armed_at = ArmedAt}.
 
+%% A doubled PTO can pass the longest timer the runtime arms; the timer
+%% fires then and is re-armed for the rest (pto_due/1).
 start_pto_timer(Delay) ->
-    Ref = erlang:start_timer(Delay, self(), pto_timeout),
+    Ref = erlang:start_timer(min(Delay, ?MAX_TIMER_MS), self(), pto_timeout),
     {Ref, erlang:monotonic_time(millisecond) + Delay}.
 
 %% What a firing PTO timer should do: nothing (flight drained since it
@@ -15884,7 +15887,7 @@ arm_path_probe_timer(#path_state{remote_addr = Addr, challenge_data = Data}, Sta
 path_validation_timeout(#state{loss_state = undefined}) ->
     3000;
 path_validation_timeout(#state{loss_state = LossState}) ->
-    3 * quic_loss:get_pto(LossState, app).
+    3 * quic_loss:base_pto(LossState).
 
 handle_path_probe_timeout(Addr, Data, #state{mig = #mig{alt_paths = Paths}} = State) ->
     case lists:keytake(Addr, #path_state.remote_addr, Paths) of
@@ -16951,7 +16954,7 @@ path_validation_deadline(#state{loss_state = undefined}) ->
 path_validation_deadline(#state{loss_state = LossState}) ->
     3 *
         max(
-            quic_loss:get_pto(LossState, app),
+            quic_loss:base_pto(LossState),
             quic_loss:initial_path_pto(LossState, ?K_INITIAL_RTT)
         ).
 

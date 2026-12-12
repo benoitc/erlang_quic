@@ -8,6 +8,8 @@
 %% Stays well below the RFC 9002 minimum PTO so it does not break
 %% retransmission semantics.
 -define(PTO_RESET_TOLERANCE_MS, 2).
+%% Longest delay erlang:start_timer/3 accepts.
+-define(MAX_TIMER_MS, 16#FFFFFFFF).
 
 %% Most handshake bytes per space the congestion window may hold back at
 %% once. A large certificate chain runs to tens of kilobytes and a

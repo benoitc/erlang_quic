@@ -93,10 +93,11 @@ path's congestion controller.
   data to resend and the controller's configuration
 - [x] RTT measurement (smoothed RTT, RTT variance)
 
-The probe interval is capped at 5 seconds, which RFC 9002's unbounded
-exponential backoff does not require; this is a deliberate bound on how late a
-probe may arrive. Time-threshold loss detection runs on acknowledgement rather
-than from its own timer.
+The probe interval doubles on each expiration with no ceiling (RFC 9002
+Section 6.2.1); the idle timeout bounds how long recovery can last. The timers
+that wait three PTOs (draining, discarding old keys, path validation) use the
+PTO without its backoff. Time-threshold loss detection runs on acknowledgement
+rather than from its own timer.
 
 ### Congestion Control
 - [x] Pluggable congestion control behavior

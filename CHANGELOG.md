@@ -46,6 +46,13 @@ All notable changes to this project will be documented in this file.
   a process it handed the stream to, registered for the stream with
   `set_stream_handler/3,4`; that process is told of a reset or
   STOP_SENDING, as before (RFC 9114 Section 4.1.1).
+- The probe timeout no longer stops growing at 5 seconds. It doubles on
+  each expiration as RFC 9002 Section 6.2.1 requires, so a long loss
+  streak backs off further and the idle timeout bounds how long
+  recovery can last. The timers that wait three probe timeouts
+  (draining after a close, discarding old keys, validating a path) use
+  the probe timeout without its backoff, so they no longer grow after
+  a loss streak.
 
 ### Fixed
 - `quic:set_stream_flow_control(Conn, StreamId, manual)` on a stream
