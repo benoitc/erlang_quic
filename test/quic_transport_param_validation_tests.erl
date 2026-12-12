@@ -51,6 +51,54 @@ valid_parameters_test() ->
     ?assertEqual(undefined, apply_tp(server_tp(#{}))).
 
 %%====================================================================
+%% Connection ID authentication (RFC 9000 Section 7.3)
+%%====================================================================
+
+missing_original_dcid_test() ->
+    ?assertMatch(
+        {pending_close, transport, ?QUIC_TRANSPORT_PARAMETER_ERROR, _},
+        apply_tp(maps:remove(original_dcid, server_tp(#{})))
+    ).
+
+mismatched_original_dcid_test() ->
+    ?assertMatch(
+        {pending_close, transport, ?QUIC_TRANSPORT_PARAMETER_ERROR, _},
+        apply_tp(server_tp(#{original_dcid => <<"other-dc">>}))
+    ).
+
+missing_initial_scid_test() ->
+    ?assertMatch(
+        {pending_close, transport, ?QUIC_TRANSPORT_PARAMETER_ERROR, _},
+        apply_tp(maps:remove(initial_scid, server_tp(#{})))
+    ).
+
+mismatched_initial_scid_test() ->
+    ?assertMatch(
+        {pending_close, transport, ?QUIC_TRANSPORT_PARAMETER_ERROR, _},
+        apply_tp(server_tp(#{initial_scid => <<"other-sc">>}))
+    ).
+
+retry_scid_matching_the_retry_test() ->
+    ?assertEqual(undefined, apply_tp(server_tp(#{retry_scid => <<"retry-sc">>}), after_retry())).
+
+missing_retry_scid_after_retry_test() ->
+    ?assertMatch(
+        {pending_close, transport, ?QUIC_TRANSPORT_PARAMETER_ERROR, _},
+        apply_tp(server_tp(#{}), after_retry())
+    ).
+
+mismatched_retry_scid_after_retry_test() ->
+    ?assertMatch(
+        {pending_close, transport, ?QUIC_TRANSPORT_PARAMETER_ERROR, _},
+        apply_tp(server_tp(#{retry_scid => <<"other-rs">>}), after_retry())
+    ).
+
+%% A client that took a Retry from the server whose SCID was retry-sc.
+after_retry() ->
+    #state{hs = HS} = C = client(),
+    C#state{hs = HS#hs{retry_received = true, retry_scid = <<"retry-sc">>}}.
+
+%%====================================================================
 %% version_information (RFC 9368 Sections 3 and 4)
 %%====================================================================
 
