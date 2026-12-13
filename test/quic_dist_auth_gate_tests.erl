@@ -36,6 +36,10 @@ fake_conn_loop(Watcher, Delay, NextStream) ->
         {'$gen_call', From, open_stream} ->
             gen_statem:reply(From, {ok, NextStream}),
             fake_conn_loop(Watcher, Delay, NextStream + 4);
+        {'$gen_call', From, {stream_flow_control, StreamId, Mode}} ->
+            Watcher ! {flow, StreamId, Mode},
+            gen_statem:reply(From, ok),
+            fake_conn_loop(Watcher, Delay, NextStream);
         {'$gen_call', From, _Other} ->
             gen_statem:reply(From, ok),
             fake_conn_loop(Watcher, Delay, NextStream);
@@ -286,12 +290,41 @@ dialing_controller() ->
     handshaking = wait_for_state(Ctrl, handshaking, 40),
     {Conn, Ctrl}.
 
-dialing_data_stream_over_bound_stops_test() ->
+%% A legitimate peer may send as soon as it is up, before this side has
+%% finished: past the bound the stream is held back by its credit.
+dialing_data_stream_over_bound_is_held_test() ->
+    {Conn, Ctrl} = dialing_controller(),
+    Sid = ?QUIC_DIST_DATA_STREAM_BASE + 1,
+    Ctrl ! {quic, Conn, {stream_data, Sid, filler(70000), false}},
+    ?assertEqual({flow, Sid, manual}, next_flow()),
+    ?assertEqual(handshaking, current_state(Ctrl)),
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
+%% Once the handshake completes the held stream gets its credit back.
+dialing_held_stream_is_released_on_handshake_complete_test() ->
+    {Conn, Ctrl} = dialing_controller(),
+    Sid = ?QUIC_DIST_DATA_STREAM_BASE + 1,
+    Ctrl ! {quic, Conn, {stream_data, Sid, filler(70000), false}},
+    ?assertEqual({flow, Sid, manual}, next_flow()),
+    Ctrl ! {handshake_complete, 'b@host'},
+    ?assertEqual({flow, Sid, auto}, next_flow()),
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
+%% A held stream that ends would release its credit.
+dialing_held_stream_that_ends_stops_test() ->
     {Conn, Ctrl} = dialing_controller(),
     MRef = erlang:monitor(process, Ctrl),
-    Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_DATA_STREAM_BASE + 1, filler(70000), false}},
+    Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_DATA_STREAM_BASE + 1, filler(70000), true}},
     ?assertEqual(normal, down_reason(MRef)),
     Conn ! stop.
+
+next_flow() ->
+    receive
+        {flow, _, _} = Flow -> Flow
+    after 1000 -> none
+    end.
 
 dialing_data_stream_under_bound_is_buffered_test() ->
     {Conn, Ctrl} = dialing_controller(),

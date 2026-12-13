@@ -158,9 +158,11 @@ All notable changes to this project will be documented in this file.
   256 MiB window, could hold over 200 000 of them. It is now at most
   16384.
 - A distribution connection kept every byte a peer sent before the
-  distribution handshake had checked its cookie, with no limit. It is
-  now closed once more than 64 KiB waits there; handshake messages are
-  far smaller.
+  distribution handshake had checked its cookie, with no limit. Past
+  64 KiB, an accepting node now closes the connection; handshake
+  messages are far smaller. A dialing node instead holds the peer back
+  with flow control until the handshake completes, since a legitimate
+  peer may start sending as soon as its own side is done.
 - A distribution listener without an `auth_callback` that names the
   node made an atom of the node name a connecting peer announced,
   before the cookie had been checked. Atoms are never freed, so
