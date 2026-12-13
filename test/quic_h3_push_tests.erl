@@ -569,7 +569,7 @@ make_test_state(Overrides) ->
         settings_sent => false,
         settings_received => false,
         goaway_id => undefined,
-        last_stream_id => 0,
+        last_stream_id => undefined,
         streams => #{},
         next_stream_id => 0,
         stream_buffers => #{},

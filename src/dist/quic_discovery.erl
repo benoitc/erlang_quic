@@ -61,7 +61,7 @@
     | {error, Reason :: term()}.
 
 -callback list_nodes(Host :: string()) ->
-    {ok, [{NodeName :: atom(), inet:port_number()}]}
+    {ok, [{NodeName :: node() | string(), inet:port_number()}]}
     | {error, Reason :: term()}.
 
 %% Optional callbacks

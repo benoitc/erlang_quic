@@ -517,7 +517,7 @@ apply_header_mask(Header, Mask, PNOffset) ->
 %% IV: AEAD initialization vector
 %% HP: Header protection key
 %% PN: Packet number
-%% FirstByte: First byte of header (includes spin bit, key phase, etc.)
+%% FirstByte: First byte of header (spin bit, key phase, PN length bits)
 %% DCID: Destination Connection ID
 %% Plaintext: Payload to encrypt
 %%
@@ -533,7 +533,7 @@ apply_header_mask(Header, Mask, PNOffset) ->
     iodata()
 ) -> binary().
 protect_short_packet(Cipher, Key, IV, HP, PN, FirstByte, DCID, Plaintext) ->
-    PNLen = pn_length(PN),
+    PNLen = (FirstByte band 3) + 1,
     PNBin = encode_pn(PN, PNLen),
     HeaderPrefix = <<FirstByte, DCID/binary>>,
     protect_packet_common(Cipher, Key, IV, HP, PN, HeaderPrefix, PNBin, Plaintext).
@@ -546,7 +546,8 @@ protect_short_packet(Cipher, Key, IV, HP, PN, FirstByte, DCID, Plaintext) ->
 %% IV: AEAD initialization vector
 %% HP: Header protection key
 %% PN: Packet number
-%% HeaderPrefix: Long header up to (but not including) the packet number
+%% HeaderPrefix: Long header up to (but not including) the packet number;
+%%   its first byte's low two bits give the PN length
 %% Plaintext: Payload to encrypt
 %%
 %% Returns: Complete protected packet binary
@@ -559,8 +560,8 @@ protect_short_packet(Cipher, Key, IV, HP, PN, FirstByte, DCID, Plaintext) ->
     binary(),
     iodata()
 ) -> binary().
-protect_long_packet(Cipher, Key, IV, HP, PN, HeaderPrefix, Plaintext) ->
-    PNLen = pn_length(PN),
+protect_long_packet(Cipher, Key, IV, HP, PN, <<FirstByte, _/binary>> = HeaderPrefix, Plaintext) ->
+    PNLen = (FirstByte band 3) + 1,
     PNBin = encode_pn(PN, PNLen),
     protect_packet_common(Cipher, Key, IV, HP, PN, HeaderPrefix, PNBin, Plaintext).
 
@@ -771,12 +772,7 @@ adjust_candidate_pn(CandidatePN, ExpectedPN, PNWin, PNHalfWin) when
 adjust_candidate_pn(CandidatePN, _ExpectedPN, _PNWin, _PNHalfWin) ->
     CandidatePN.
 
-%% Local packet number helpers (avoid circular dependency with quic_packet)
-pn_length(PN) when PN < 256 -> 1;
-pn_length(PN) when PN < 65536 -> 2;
-pn_length(PN) when PN < 16777216 -> 3;
-pn_length(_) -> 4.
-
+%% Truncated packet number encoding (avoids a dependency on quic_packet)
 encode_pn(PN, 1) -> <<PN:8>>;
 encode_pn(PN, 2) -> <<PN:16>>;
 encode_pn(PN, 3) -> <<PN:24>>;

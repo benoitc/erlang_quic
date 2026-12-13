@@ -1,9 +1,9 @@
 %%% -*- erlang -*-
 %%%
-%%% ECN in the congestion response, RFC 9002 Section 7.1 and Appendix
-%%% B.7: each packet number space keeps the highest ECN-CE count its
-%%% peer reported, and an increase is a congestion event for the
-%%% largest acknowledged packet.
+%%% ECN counts in a peer's ACK_ECN frames. quic sends no packet with an
+%%% ECT codepoint, so the counts can never pass ECN validation (RFC 9000
+%%% Section 13.4.2.1) and are ignored: an ACK_ECN acknowledges like an
+%%% ACK, and its CE count is no congestion signal (RFC 9002 Section 7.1).
 %%%
 %%% Copyright (c) 2024-2026 Benoit Chesneau
 %%% Apache License 2.0
@@ -17,77 +17,46 @@
 -define(SIZE, 1200).
 
 %%====================================================================
-%% CE counts and the congestion event
+%% ECN counts are ignored
 %%====================================================================
 
-ce_increase_is_a_congestion_event_test() ->
+ecn_counts_are_ignored_test_() ->
+    [
+        {lists:flatten(io_lib:format("~p ~p", [Algorithm, ECN])), fun() ->
+            S0 = state(Algorithm, [{initial, 0, -100}]),
+            Plain = ack(initial, 0, undefined, S0),
+            S1 = ack(initial, 0, ECN, S0),
+            ?assertNot(quic_cc:in_recovery(S1#state.cc_state)),
+            ?assertEqual(cwnd(Plain), cwnd(S1))
+        end}
+     || Algorithm <- [newreno, cubic, bbr],
+        ECN <- [{0, 0, 1}, {0, 0, 1000}, {100, 50, 0}, {7, 0, 7}]
+    ].
+
+%% An ACK_ECN acknowledges its packets and grows the window as an ACK does.
+ack_ecn_acknowledges_like_an_ack_test() ->
     S0 = state(newreno, [{initial, 0, -100}]),
     Cwnd = cwnd(S0),
     S1 = ack(initial, 0, {0, 0, 1}, S0),
-    ?assert(quic_cc:in_recovery(S1#state.cc_state)),
-    ?assert(cwnd(S1) < Cwnd),
-    ?assertEqual(1, ce_count(initial, S1)).
+    ?assert(cwnd(S1) > Cwnd),
+    ?assertEqual([], sent(initial, S1)),
+    ?assertEqual([0], sent(initial, S0)).
 
-%% A count no higher than the space's last one is no event.
-ce_without_increase_is_no_event_test() ->
-    S0 = set_ce_count(initial, 5, state(newreno, [{initial, 0, -100}])),
-    Plain = ack(initial, 0, undefined, S0),
-    [
-        ?assertEqual(cwnd(Plain), cwnd(ack(initial, 0, {0, 0, CE}, S0)))
-     || CE <- [3, 5]
-    ],
-    ?assertEqual(5, ce_count(initial, ack(initial, 0, {0, 0, 3}, S0))).
+%% The ACK_ECN frame as it comes off the wire takes the same path.
+decoded_ack_ecn_acknowledges_test() ->
+    S0 = state(newreno, [{initial, 0, -100}]),
+    {Frame, <<>>} = quic_frame:decode(<<16#03, 0, 0, 0, 0, 0, 0, 5>>),
+    ?assertMatch({ack, [{0, 0}], 0, {0, 0, 5}}, Frame),
+    S1 = quic_connection:process_frame(initial, Frame, S0),
+    ?assertEqual(cwnd(ack(initial, 0, undefined, S0)), cwnd(S1)),
+    ?assertEqual([], sent(initial, S1)).
 
-%% Each space counts on its own: a CE increase in one space after a
-%% higher count in another is still an event.
-ce_counts_are_per_space_test() ->
-    %% Packet 1 goes out after the recovery the first ACK starts.
-    S0 = state(
-        newreno,
-        [{initial, 0, -100}, {handshake, 0, -100}, {handshake, 1, 1000}],
-        #{min_recovery_duration => 0}
-    ),
-    S1 = ack(initial, 0, {0, 0, 5}, S0),
-    ?assert(quic_cc:in_recovery(S1#state.cc_state)),
-    WithCe = ack(handshake, 1, {0, 0, 1}, S1),
-    Without = ack(handshake, 1, undefined, S1),
-    ?assert(cwnd(WithCe) < cwnd(Without)),
-    ?assertEqual(5, ce_count(initial, WithCe)),
-    ?assertEqual(1, ce_count(handshake, WithCe)).
-
-%% A CE increase for a packet sent before the current recovery started
-%% does not cut the window again.
-ce_for_packet_sent_before_recovery_does_not_cut_again_test() ->
-    S0 = state(newreno, [{initial, 0, -100}, {initial, 1, -100}]),
-    S1 = ack(initial, 0, {0, 0, 1}, S0),
-    Cwnd = cwnd(S1),
-    S2 = ack(initial, 1, {0, 0, 2}, S1),
-    ?assertEqual(Cwnd, cwnd(S2)),
-    ?assertEqual(2, ce_count(initial, S2)).
-
-%% BBR enters recovery on a CE mark without counting it as loss.
-bbr_ce_enters_recovery_without_loss_test() ->
-    S1 = ack(initial, 0, {0, 0, 1}, state(bbr, [{initial, 0, -100}])),
-    #state{cc_state = CC} = S1,
-    ?assert(quic_cc:in_recovery(CC)),
-    ?assertEqual(0, maps:get(lost, quic_cc_bbr:info(element(3, CC)))).
-
-%% A CE mark is real congestion: the loss episode it joins is no longer
-%% undone when its losses later prove spurious.
-ce_keeps_the_window_cut_test() ->
+%% A CE count does not keep a window cut whose losses prove spurious.
+ce_does_not_keep_a_spurious_cut_test() ->
     S0 = state(newreno, [{initial, PN, -100} || PN <- lists:seq(0, 4)]),
     %% ACK of 4 declares 0 and 1 lost.
     S1 = ack(initial, 4, undefined, S0),
     S2 = ack(initial, 2, {0, 0, 1}, S1),
-    Cwnd = cwnd(S2),
-    Late = quic_connection:process_frame(initial, {ack, [{4, 4}], 0, undefined}, S2),
-    ?assertEqual(Cwnd, cwnd(Late)).
-
-%% The same late ACK without the CE mark undoes the cut.
-spurious_loss_without_ce_is_undone_test() ->
-    S0 = state(newreno, [{initial, PN, -100} || PN <- lists:seq(0, 4)]),
-    S1 = ack(initial, 4, undefined, S0),
-    S2 = ack(initial, 2, undefined, S1),
     Late = quic_connection:process_frame(initial, {ack, [{4, 4}], 0, undefined}, S2),
     ?assert(cwnd(Late) > cwnd(S2)).
 
@@ -153,9 +122,5 @@ ack(Space, PN, ECN, State) ->
 
 cwnd(#state{cc_state = CC}) -> quic_cc:cwnd(CC).
 
-ce_count(Space, State) ->
-    (quic_connection:pn_space(Space, State))#pn_space.ecn_ce_count.
-
-set_ce_count(Space, Count, State) ->
-    PN = quic_connection:pn_space(Space, State),
-    quic_connection:put_pn_space(Space, PN#pn_space{ecn_ce_count = Count}, State).
+sent(Space, #state{loss_state = L}) ->
+    lists:sort(maps:keys(quic_loss:sent_packets(Space, L))).

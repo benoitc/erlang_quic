@@ -156,7 +156,10 @@ decode(Data) ->
 %% DATA payload as it arrives instead of waiting for the whole frame.
 %% `Remaining' is what the previous call left of a DATA frame, 0 between
 %% frames. A DATA piece comes back as `{data, Piece, Remaining, Rest}';
-%% other frames decode as in decode/1, capped at ?H3_MAX_FRAME_SIZE.
+%% other frames decode as in decode/1, capped at ?H3_MAX_FRAME_SIZE. A frame
+%% that belongs on the control stream only is refused as soon as its type is
+%% read, with `{error, {unexpected_frame, Type}}', and an HTTP/2 frame type
+%% with `{error, {h2_reserved_frame, Type}}': neither waits for its payload.
 -spec decode_streaming(binary(), non_neg_integer()) ->
     {data, binary(), non_neg_integer(), binary()}
     | {ok, frame(), binary()}
@@ -168,6 +171,19 @@ decode_streaming(Data, 0) ->
     case decode_type_and_length(Data) of
         {ok, ?H3_FRAME_DATA, Length, Rest} ->
             take_data(Length, Rest);
+        {ok, Type, _Length, _Rest} when
+            Type =:= ?H3_FRAME_CANCEL_PUSH;
+            Type =:= ?H3_FRAME_SETTINGS;
+            Type =:= ?H3_FRAME_GOAWAY;
+            Type =:= ?H3_FRAME_MAX_PUSH_ID
+        ->
+            %% RFC 9114 Sections 7.2.3, 7.2.4, 7.2.6 and 7.2.7.
+            {error, {unexpected_frame, Type}};
+        {ok, Type, _Length, _Rest} when
+            Type =:= 16#02; Type =:= 16#06; Type =:= 16#08; Type =:= 16#09
+        ->
+            %% RFC 9114 Section 7.2.8.
+            {error, {h2_reserved_frame, Type}};
         {ok, Type, Length, Rest} ->
             decode_with_payload(Type, Length, Rest);
         Other ->

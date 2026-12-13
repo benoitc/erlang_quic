@@ -106,11 +106,20 @@ change. Docs and CHANGELOG entries go in the same pull request.
   English, no inflated or pseudo-technical wording, and a person has read the
   change before it is opened.
 
+## Releases
+
+Before a version bump, run the docs-maintainability review and then the
+[release-audit](.agents/skills/release-audit/SKILL.md) skill on the commit
+you intend to release. The release waits until the audit returns PASS and
+the maintainer says go. The steps are in
+[CONTRIBUTING.md](CONTRIBUTING.md#releases). Tags have no `v` prefix
+(`3.4.0`, not `v3.4.0`). The maintainer publishes to Hex.
+
 ## Specifications
 
 The specs erlang_quic implements, at the version the code follows. Where a
 newer one exists it is listed under [Pending updates](#pending-updates).
-Last checked: 2026-11-23.
+Last checked: 2026-12-13.
 
 ### QUIC
 
@@ -201,7 +210,7 @@ citations and the table, with no CHANGELOG entry.
 
 | Spec followed | Newer version | Known to differ |
 |---|---|---|
-| RFC 8305 Happy Eyeballs v2 | draft-ietf-happy-happyeyeballs-v3-05, found 2026-11-20; it updates the RFC 8305 algorithm | Adds SVCB/HTTPS records, grouping attempts by ALPN and service priority, and NAT64 handling. Section 6.1 counts a QUIC attempt as established once its handshake completes, which `quic_happy` follows. Not diffed yet (step 2). |
+| RFC 8305 Happy Eyeballs v2 | draft-ietf-happy-happyeyeballs-v3-06 (posted 2026-12-04), found 2026-12-12; it updates the RFC 8305 algorithm | Adds SVCB/HTTPS records, grouping attempts by ALPN and service priority, and NAT64 handling. Section 6.1 counts a QUIC attempt as established once its handshake completes, which `quic_happy` follows. Not diffed yet (step 2). |
 
 A newer version found later goes in this table, with what is known
 to differ, and needs the diff in step 2 before any code changes.
@@ -217,6 +226,9 @@ directories, so there is one copy.
   commit or a pull request.
 - [rfc-compliance](.agents/skills/rfc-compliance/SKILL.md): check a change or
   pull request against RFC 9000, 9001, 9002 and the related specs.
+- [release-audit](.agents/skills/release-audit/SKILL.md): the read-only
+  audit that gates a release, eight hard gates ending in PASS or NOT
+  CERTIFIED.
 
 ## Build & Development Commands
 

@@ -49,6 +49,16 @@ byte_cap_test() ->
     S = crypto(1, <<0>>, S1),
     ?assertMatch({transport, ?QUIC_CRYPTO_BUFFER_EXCEEDED, _}, S#state.close_reason).
 
+%% At most 2048 out-of-order CRYPTO chunks are held (MAX_CRYPTO_BUFFER_ENTRIES).
+entry_cap_test() ->
+    Full = lists:foldl(
+        fun(Off, S) -> crypto(Off, <<0>>, S) end, server(), lists:seq(2, 2 * 2048, 2)
+    ),
+    ?assertEqual(undefined, Full#state.close_reason),
+    ?assertEqual(2048, buffered(Full)),
+    S = crypto(2 * 2049, <<0>>, Full),
+    ?assertMatch({transport, ?QUIC_CRYPTO_BUFFER_EXCEEDED, _}, S#state.close_reason).
+
 byte_cap_after_drain_test() ->
     S1 = crypto(0, <<1, 16#03ffff:24>>, server()),
     S2 = crypto(100, <<0:(131072 * 8)>>, S1),

@@ -193,9 +193,9 @@ retry_packet_no_pn_test() ->
 
 %% Test QUIC v2 constants
 retry_integrity_v2_test() ->
-    %% RFC 9369 specifies different constants for QUIC v2
-    %% Key: 8fb4b01b56ac48e260fbcbcead7cba00
-    %% Nonce: d8696950c90679a4da887ece
+    %% RFC 9369 Section 3.3.3 specifies different constants for QUIC v2
+    %% Key: 8fb4b01b56ac48e260fbcbcead7ccc92
+    %% Nonce: d86969bc2d7c6d9990efb04a
     OriginalDCID = <<16#83, 16#94, 16#c8, 16#f0, 16#3e, 16#51, 16#57, 16#08>>,
     NewSCID = <<16#f0, 16#67, 16#a5, 16#50, 16#2a, 16#42, 16#62, 16#b5>>,
     Token = <<"v2_token">>,

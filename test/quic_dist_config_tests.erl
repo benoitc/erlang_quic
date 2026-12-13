@@ -68,6 +68,22 @@ trust_anchor_test_() ->
     end}.
 
 %%====================================================================
+%% Connection cap
+%%====================================================================
+
+max_connections_test_() ->
+    {setup, fun pki/0, fun cleanup_pki/1, fun(Pki) ->
+        Base = file_creds(Pki),
+        [
+            {"default cap", ?_assertEqual({ok, 1024}, listener_opt(Base, max_connections))},
+            {"configured cap",
+                ?_assertEqual(
+                    {ok, 8}, listener_opt(Base ++ [{max_connections, 8}], max_connections)
+                )}
+        ]
+    end}.
+
+%%====================================================================
 %% Malformed settings
 %%====================================================================
 
@@ -105,7 +121,9 @@ bad_app_env_test_() ->
                     {cert_file, maps:get(cert_file, Pki)}
                 ]},
                 {"external_psk unknown mode", external_psk,
-                    Base ++ [{external_psk, {<<"id">>, <<"secret">>, [bogus]}}]}
+                    Base ++ [{external_psk, {<<"id">>, <<"secret">>, [bogus]}}]},
+                {"max_connections zero", max_connections, Base ++ [{max_connections, 0}]},
+                {"max_connections atom", max_connections, Base ++ [{max_connections, foo}]}
             ]
         ] ++
             [
@@ -282,11 +300,15 @@ listen(Mode, DistOpts, Args) ->
 
 %% The trust anchors the supervised listener was started with.
 server_cacerts(DistOpts) ->
+    listener_opt(DistOpts, cacerts).
+
+%% An option the supervised listener was started with.
+listener_opt(DistOpts, Key) ->
     with_peer(supervised, DistOpts, [], fun(Peer) ->
         case peer:call(Peer, quic_dist, listen, [cfgtest], 30000) of
             {ok, _} ->
                 {ok, #{opts := Opts}} = peer:call(Peer, quic, get_server_info, [?SERVER]),
-                {ok, maps:get(cacerts, Opts, undefined)};
+                {ok, maps:get(Key, Opts, undefined)};
             Other ->
                 Other
         end

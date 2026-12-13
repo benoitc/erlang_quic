@@ -138,6 +138,12 @@ bound_is_the_window_in_packets_floored_test() ->
     Window = 16 * 1024 * 1024,
     ?assertEqual(Window div ?RECV_QUEUE_PACKET_BYTES, quic_socket:recv_queue_max(Window)).
 
+%% A 256 MiB distribution window would allow 223696 messages.
+bound_has_a_ceiling_test() ->
+    ?assertEqual(16384, quic_socket:recv_queue_max(?DIST_INITIAL_MAX_DATA)),
+    ?assertEqual(655, quic_socket:recv_queue_max(768 * 1024)),
+    ?assertEqual(512, quic_socket:recv_queue_max(1200)).
+
 listener_honours_a_wider_bound_test() ->
     Pid = sink(?MAX_CONN_RECV_QUEUE_MSGS + 1),
     Ps = packets(3),

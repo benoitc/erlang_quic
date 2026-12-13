@@ -52,6 +52,26 @@ every_challenge_of_a_packet_is_answered_test() ->
         )
     end).
 
+%% At most 64 challenges of one packet are answered (MAX_PATH_RESPONSES).
+answers_are_bounded_test_() ->
+    [
+        {integer_to_list(N), fun() ->
+            with_peer(fun(Peer, Sock) ->
+                S = recv(1, challenges(N), Peer, (state())#state{remote_addr = Peer}),
+                ?assertMatch([_], recv_all(Sock)),
+                ?assertEqual([[{path_response, <<I:64>>} || I <- lists:seq(1, 64)]], answers(S))
+            end)
+        end}
+     || N <- [64, 65]
+    ].
+
+answers(S) ->
+    [
+        Fs
+     || #sent_packet{frames = Fs} <- maps:values(quic_loss:sent_packets(app, S#state.loss_state)),
+        lists:keymember(path_response, 1, Fs)
+    ].
+
 %% A packet whose frames close the connection gets no answer.
 no_answer_from_a_closing_connection_test() ->
     with_peer(fun(Peer, Sock) ->

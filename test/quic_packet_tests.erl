@@ -22,6 +22,25 @@ pn_length_test() ->
     ?assertEqual(3, quic_packet:pn_length(16777215)),
     ?assertEqual(4, quic_packet:pn_length(16777216)).
 
+%% RFC 9000 Section 17.1 and Appendix A.2, with erratum 9281: more than
+%% twice the distance to the largest acknowledged packet.
+pn_length_from_largest_acked_test() ->
+    ?assertEqual(2, quic_packet:pn_length(16#ac5c02, 16#abe8b3)),
+    ?assertEqual(3, quic_packet:pn_length(16#ace8fe, 16#abe8b3)),
+    ?assertEqual(1, quic_packet:pn_length(127, 0)),
+    ?assertEqual(2, quic_packet:pn_length(128, 0)),
+    ?assertEqual(2, quic_packet:pn_length(32767, 0)),
+    ?assertEqual(3, quic_packet:pn_length(32768, 0)),
+    ?assertEqual(3, quic_packet:pn_length(16#800000 - 1, 0)),
+    ?assertEqual(4, quic_packet:pn_length(16#800000, 0)),
+    ?assertEqual(1, quic_packet:pn_length(1000, 999)).
+
+%% Nothing acknowledged yet: every packet number so far counts.
+pn_length_before_any_ack_test() ->
+    ?assertEqual(1, quic_packet:pn_length(126, undefined)),
+    ?assertEqual(2, quic_packet:pn_length(127, undefined)),
+    ?assertEqual(2, quic_packet:pn_length(200, undefined)).
+
 encode_pn_test() ->
     ?assertEqual(<<0>>, quic_packet:encode_pn(0, 1)),
     ?assertEqual(<<255>>, quic_packet:encode_pn(255, 1)),

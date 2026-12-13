@@ -49,6 +49,13 @@
 % 4-byte length prefix post-handshake
 -define(QUIC_DIST_MSG_LEN_SIZE, 4).
 
+%% Default cap on a distribution listener's connections.
+-define(QUIC_DIST_MAX_CONNECTIONS, 1024).
+
+%% Most bytes a controller buffers before the distribution handshake has
+%% named the peer; handshake messages are far smaller.
+-define(QUIC_DIST_HANDSHAKE_BUFFER_MAX, 65536).
+
 %% Tick interval (milliseconds)
 -define(QUIC_DIST_TICK_INTERVAL, 60000).
 
@@ -124,6 +131,9 @@
 
     %% Pacing
     pacing_enabled = true :: boolean(),
+
+    %% Connections the listener accepts at once
+    max_connections = ?QUIC_DIST_MAX_CONNECTIONS :: pos_integer() | infinity,
 
     %% Authentication callback invoked after the QUIC handshake but
     %% before the dist_util handshake. Either side may refuse the
@@ -253,7 +263,9 @@
     %% Stream priority (16=highest user, 255=lowest)
     priority = ?USER_STREAM_DEFAULT_PRIORITY :: 16..255,
     recv_fin = false :: boolean(),
-    send_fin = false :: boolean()
+    send_fin = false :: boolean(),
+    %% Bytes forwarded to a lagging owner, credit not yet returned
+    unconsumed = 0 :: non_neg_integer()
 }).
 
 % QUIC_DIST_HRL

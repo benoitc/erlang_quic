@@ -85,7 +85,8 @@ limit_counts_the_handshake_cid_test() ->
     ).
 
 %% retire_prior_to reports what it retires, and the entries stay until
-%% pruned so a retired DCID can still be replaced first.
+%% their retirement is acknowledged, so a retired DCID can still be
+%% replaced first.
 retirement_reports_sequences_then_prunes_test() ->
     {ok, Pool1, []} = quic_cid:add_peer_cid(peer_pool(), 1, 0, <<1:64>>, undefined),
     {ok, Pool2, ToRetire} = quic_cid:add_peer_cid(Pool1, 2, 2, <<2:64>>, undefined),
@@ -94,7 +95,9 @@ retirement_reports_sequences_then_prunes_test() ->
     ?assertEqual(
         [2], [
             S
-         || #cid_entry{seq_num = S} <- quic_cid:peer_entries(quic_cid:prune_retired_peer(Pool2))
+         || #cid_entry{seq_num = S} <- quic_cid:peer_entries(
+                quic_cid:prune_retired_peer(Pool2, ToRetire)
+            )
         ]
     ).
 
@@ -105,19 +108,62 @@ retirement_reports_sequences_then_prunes_test() ->
 late_cid_below_retire_prior_to_is_retired_test() ->
     {ok, Pool1, [0]} = quic_cid:add_peer_cid(peer_pool(), 2, 1, <<2:64>>, undefined),
     {ok, Pool2, []} = quic_cid:add_peer_cid(
-        quic_cid:prune_retired_peer(Pool1), 3, 2, <<3:64>>, undefined
+        quic_cid:prune_retired_peer(Pool1, [0]), 3, 2, <<3:64>>, undefined
     ),
-    {ok, Pool3, [1]} = quic_cid:add_peer_cid(
-        quic_cid:prune_retired_peer(Pool2), 1, 0, <<1:64>>, undefined
-    ),
+    {ok, Pool3, [1]} = quic_cid:add_peer_cid(Pool2, 1, 0, <<1:64>>, undefined),
     ?assertEqual(2, quic_cid:peer_active_count(Pool3)),
     ?assertEqual(
         [2, 3],
         lists:sort([
             S
-         || #cid_entry{seq_num = S} <- quic_cid:peer_entries(quic_cid:prune_retired_peer(Pool3))
+         || #cid_entry{seq_num = S} <- quic_cid:peer_entries(
+                quic_cid:prune_retired_peer(Pool3, [1])
+            )
         ])
     ).
+
+%% A NEW_CONNECTION_ID retired on arrival and sent again is a duplicate:
+%% it is retired once.
+repeated_retired_on_arrival_is_a_duplicate_test() ->
+    {ok, Pool1, [0]} = quic_cid:add_peer_cid(peer_pool(), 2, 2, <<2:64>>, undefined),
+    {ok, Pool2, [1]} = quic_cid:add_peer_cid(Pool1, 1, 0, <<1:64>>, undefined),
+    ?assertEqual({duplicate, Pool2}, quic_cid:add_peer_cid(Pool2, 1, 0, <<1:64>>, undefined)),
+    ?assertMatch(
+        {error, {reuse, 1}}, quic_cid:add_peer_cid(Pool2, 1, 0, <<9:64>>, undefined)
+    ).
+
+%% Only acknowledged retirements leave the pool.
+prune_keeps_unacknowledged_retirements_test() ->
+    {ok, Pool1, []} = quic_cid:add_peer_cid(peer_pool(), 1, 0, <<1:64>>, undefined),
+    {ok, Pool2, _} = quic_cid:add_peer_cid(Pool1, 2, 2, <<2:64>>, undefined),
+    Seqs = fun(P) -> lists:sort([S || #cid_entry{seq_num = S} <- quic_cid:peer_entries(P)]) end,
+    ?assertEqual([0, 1, 2], Seqs(quic_cid:prune_retired_peer(Pool2, []))),
+    ?assertEqual([1, 2], Seqs(quic_cid:prune_retired_peer(Pool2, [0]))),
+    %% An active CID is never pruned, whatever the sequence.
+    ?assertEqual([0, 1, 2], Seqs(quic_cid:prune_retired_peer(Pool2, [2]))).
+
+%% RFC 9000 Section 5.1.2: retirements awaiting acknowledgement are
+%% bounded by twice our active_connection_id_limit (2 here).
+unacknowledged_retirements_are_bounded_test() ->
+    {Pool, Seq} = rotate(peer_pool(), 1, 4),
+    ?assertEqual(4, retired_count(Pool)),
+    ?assertEqual(
+        {error, retire_limit_exceeded},
+        quic_cid:add_peer_cid(Pool, Seq, Seq, <<Seq:64>>, undefined)
+    ),
+    %% Once the peer has acknowledged them there is room again.
+    Acked = quic_cid:prune_retired_peer(Pool, lists:seq(0, Seq)),
+    ?assertMatch({ok, _, [_]}, quic_cid:add_peer_cid(Acked, Seq, Seq, <<Seq:64>>, undefined)).
+
+%% Each NEW_CONNECTION_ID from Seq retires the one before it.
+rotate(Pool, Seq, 0) ->
+    {Pool, Seq};
+rotate(Pool, Seq, N) ->
+    {ok, Pool1, [_]} = quic_cid:add_peer_cid(Pool, Seq, Seq, <<Seq:64>>, undefined),
+    rotate(Pool1, Seq + 1, N - 1).
+
+retired_count(Pool) ->
+    length([E || #cid_entry{status = retired} = E <- quic_cid:peer_entries(Pool)]).
 
 %% The retire_prior_to in force is the largest one received, not the one
 %% on the frame at hand.
@@ -126,7 +172,7 @@ earlier_retire_prior_to_does_not_lower_the_bar_test() ->
     {ok, Pool2, ToRetire} = quic_cid:add_peer_cid(Pool1, 3, 3, <<3:64>>, undefined),
     ?assertEqual([0, 1], lists:sort(ToRetire)),
     {ok, Pool3, [2]} = quic_cid:add_peer_cid(
-        quic_cid:prune_retired_peer(Pool2), 2, 2, <<2:64>>, undefined
+        quic_cid:prune_retired_peer(Pool2, ToRetire), 2, 2, <<2:64>>, undefined
     ),
     ?assertEqual(1, quic_cid:peer_active_count(Pool3)).
 

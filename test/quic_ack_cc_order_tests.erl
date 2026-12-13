@@ -1,7 +1,7 @@
 %%% -*- erlang -*-
 %%%
-%%% RFC 9002 Appendix A.7: an ACK's ECN counts and the losses it reveals
-%%% reach the congestion controller before the packets it acknowledges.
+%%% RFC 9002 Appendix A.7: the losses an ACK reveals reach the
+%%% congestion controller before the packets it acknowledges.
 %%% A packet sent before the recovery this ACK starts does not grow the
 %%% window.
 %%%

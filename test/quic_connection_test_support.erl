@@ -94,7 +94,8 @@
     handshake_with_timeouts/3,
     state_for_datagram/2,
     app_packets_sent/1,
-    state_receiving_datagrams/1
+    state_receiving_datagrams/1,
+    offered_ticket/1
 ]).
 
 %% Update the spin-bit tracking state from a received 1-RTT packet.
@@ -568,6 +569,12 @@ state_set(#state{} = S, peer_active_cid_limit, V) ->
     S#state{cid_pool_state = quic_cid:set_peer_active_limit(S#state.cid_pool_state, V)};
 state_set(#state{} = S, dcid, V) ->
     S#state{dcid = V};
+state_set(#state{} = S, version, V) ->
+    S#state{version = V};
+state_set(#state{} = S, supported_versions, V) ->
+    S#state{cfg = (S#state.cfg)#conn_cfg{supported_versions = V}};
+state_set(#state{} = S, initial_keys_alt, V) ->
+    S#state{hs = (S#state.hs)#hs{initial_keys_alt = V}};
 state_set(#state{} = S, retry_scid, V) ->
     S#state{hs = (S#state.hs)#hs{retry_scid = V}};
 state_set(#state{} = S, transport_params, V) ->
@@ -1217,3 +1224,8 @@ app_packets_sent(#state{loss_state = L}) ->
 state_receiving_datagrams(LocalMax) ->
     S = state_for_datagram(65535, undefined),
     S#state{cfg = (S#state.cfg)#conn_cfg{max_datagram_frame_size_local = LocalMax}}.
+
+%% The session ticket a client connection put in its ClientHello.
+offered_ticket(Conn) ->
+    {_StateName, #state{hs = #hs{tls_ch1_opts = Opts}}} = sys:get_state(Conn),
+    maps:get(session_ticket, Opts, undefined).

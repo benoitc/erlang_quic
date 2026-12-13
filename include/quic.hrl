@@ -96,6 +96,8 @@
 -define(QUIC_KEY_UPDATE_ERROR, 16#0e).
 -define(QUIC_AEAD_LIMIT_REACHED, 16#0f).
 -define(QUIC_NO_VIABLE_PATH, 16#10).
+%% RFC 9368 Section 10.2
+-define(QUIC_VERSION_NEGOTIATION_ERROR, 16#11).
 % 0x100-0x1ff for TLS alerts
 -define(QUIC_CRYPTO_ERROR_BASE, 16#100).
 
@@ -439,10 +441,12 @@
 %% the socket-backend receive path tail-drops incoming datagrams. The
 %% working bound is quic_socket:recv_queue_max/1: the connection's
 %% flow-control window in full-size packets, so a peer inside the
-%% window it was given is never dropped and the bound only catches one
-%% outside it. A bound below the window turned flow-control-permitted
-%% data into loss.
+%% window it was given is not dropped, up to the ceiling below. A bound
+%% below the window turned flow-control-permitted data into loss.
 -define(MAX_CONN_RECV_QUEUE_MSGS, 512).
+%% Ceiling on that bound, so a very large window (distribution's 256 MiB)
+%% does not let a mailbox hold hundreds of thousands of messages.
+-define(MAX_CONN_RECV_QUEUE_CEILING, 16384).
 %% Nominal packet size used to turn a byte window into that bound.
 -define(RECV_QUEUE_PACKET_BYTES, 1200).
 
@@ -526,8 +530,8 @@
     bytes_sent = 0 :: non_neg_integer(),
     bytes_received = 0 :: non_neg_integer(),
 
-    %% RTT estimation for this path
-    rtt :: non_neg_integer() | undefined,
+    %% Timer that resends an unanswered PATH_CHALLENGE on this path
+    probe_timer :: reference() | undefined,
 
     %% CID used on this path, and its sequence number so it can be retired
     %% when the path is abandoned (RFC 9000 Section 9.5)
@@ -763,10 +767,7 @@
     ack_ranges :: [{non_neg_integer(), non_neg_integer()}],
     %% Packet numbers below this are no longer accepted.
     recv_floor = 0 :: non_neg_integer(),
-    ack_eliciting_in_flight :: non_neg_integer(),
-    %% Highest ECN-CE count the peer reported for this space (RFC 9002
-    %% Appendix B.7).
-    ecn_ce_count = 0 :: non_neg_integer()
+    ack_eliciting_in_flight :: non_neg_integer()
 }).
 
 %% QUIC packet

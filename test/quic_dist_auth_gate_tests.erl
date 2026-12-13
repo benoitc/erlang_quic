@@ -159,8 +159,8 @@ refused_claim(Claim) ->
 claimed({static, Name}) -> Name;
 claimed(Claim) -> Claim.
 
-%% A callback that does not name a node keeps today's behaviour: the
-%% announced name is recorded, whatever it is.
+%% A callback that does not name a node admits any claim; the peer is
+%% named once dist_util completes the handshake.
 claim_without_authenticated_node_is_admitted_test() ->
     Conn = fake_conn(self()),
     Cb = fun(_C, _Side, _T) -> {ok, anything} end,
@@ -168,7 +168,28 @@ claim_without_authenticated_node_is_admitted_test() ->
     Ctrl ! {quic, Conn, {connected, #{}}},
     handshaking = wait_for_state(Ctrl, handshaking, 40),
     ?assertEqual(ok, quic_dist_controller:claim_node(Ctrl, {static, "b@host"})),
-    ?assertEqual({ok, 'b@host'}, quic_dist_controller:get_node(Ctrl)),
+    ?assertEqual(undefined, quic_dist_controller:get_node(Ctrl)),
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
+%% An unauthenticated claim makes no atom: the name comes from the peer
+%% before any cookie check.
+claim_creates_no_atom_test_() ->
+    U =
+        "zq" ++ integer_to_list(erlang:system_time()) ++
+            integer_to_list(erlang:unique_integer([positive])),
+    Claims = [{static, U ++ "@host"}, {dynamic, U}, {static, U ++ "x@"}],
+    [
+        {lists:flatten(io_lib:format("~p", [C])), fun() -> claim_creates_no_atom(C) end}
+     || C <- Claims
+    ].
+
+claim_creates_no_atom({_, Name} = Claim) ->
+    Conn = fake_conn(self()),
+    {ok, Ctrl} = start_server_controller(Conn, undefined),
+    handshaking = wait_for_state(Ctrl, handshaking, 40),
+    ?assertEqual(ok, quic_dist_controller:claim_node(Ctrl, Claim)),
+    ?assertError(badarg, list_to_existing_atom(Name)),
     gen_statem:stop(Ctrl),
     Conn ! stop.
 
@@ -211,6 +232,56 @@ peer_name_test_() ->
         ?_assertEqual(not_name, quic_dist_auth:peer_name([$r, 0, 0, 0, 1])),
         ?_assertEqual(not_name, quic_dist_auth:peer_name(<<"Nbinary">>))
     ].
+
+%%====================================================================
+%% Handshake buffer bound
+%%====================================================================
+
+%% Bytes that are not a tick frame.
+filler(N) -> binary:copy(<<1>>, N).
+
+handshaking_controller() ->
+    Conn = fake_conn(self()),
+    {ok, Ctrl} = start_server_controller(Conn, undefined),
+    handshaking = wait_for_state(Ctrl, handshaking, 40),
+    {Conn, Ctrl}.
+
+control_stream_over_bound_stops_test() ->
+    {Conn, Ctrl} = handshaking_controller(),
+    MRef = erlang:monitor(process, Ctrl),
+    Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_CONTROL_STREAM, filler(70000), false}},
+    ?assertEqual(normal, down_reason(MRef)),
+    Conn ! stop.
+
+control_stream_under_bound_is_read_test() ->
+    {Conn, Ctrl} = handshaking_controller(),
+    Data = filler(1000),
+    Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_CONTROL_STREAM, Data, false}},
+    ?assertEqual({ok, binary_to_list(Data)}, quic_dist_controller:recv(Ctrl, 0, 1000)),
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
+data_stream_over_bound_before_naming_stops_test() ->
+    {Conn, Ctrl} = handshaking_controller(),
+    MRef = erlang:monitor(process, Ctrl),
+    Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_DATA_STREAM_BASE, filler(70000), false}},
+    ?assertEqual(normal, down_reason(MRef)),
+    Conn ! stop.
+
+data_stream_buffered_once_named_test() ->
+    {Conn, Ctrl} = handshaking_controller(),
+    {ok, _} = quic_dist_controller:get_address(Ctrl, 'b@host'),
+    Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_DATA_STREAM_BASE, filler(70000), false}},
+    ?assertEqual(handshaking, current_state(Ctrl)),
+    ?assert(is_process_alive(Ctrl)),
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
+down_reason(MRef) ->
+    receive
+        {'DOWN', MRef, process, _, Reason} -> Reason
+    after 2000 -> still_alive
+    end.
 
 %%====================================================================
 %% Client handoff

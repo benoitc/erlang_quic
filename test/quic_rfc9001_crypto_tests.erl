@@ -293,6 +293,18 @@ chacha20_header_protection_mask_test() ->
 
     ?assertEqual(ExpectedMask, Mask).
 
+%% The whole A.5 packet: a 3-byte packet number, as its first byte says.
+rfc9001_a5_chacha20_short_header_test() ->
+    Key = hexstr_to_bin("c6d98ff3441c3fe1b2182094f69caa2ed4b716b65488960a7a984979fb23e1c8"),
+    IV = hexstr_to_bin("e0459b3474bdd0e44a41c144"),
+    HP = hexstr_to_bin("25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4"),
+    ?assertEqual(
+        hexstr_to_bin("4cfe4189655e5cd55c41f69080575d7999c25a5bfb"),
+        quic_aead:protect_short_packet(
+            chacha20_poly1305, Key, IV, HP, 654360564, 16#42, <<>>, <<1>>
+        )
+    ).
+
 %%====================================================================
 %% Integration: Full Packet Protection Test
 %%====================================================================

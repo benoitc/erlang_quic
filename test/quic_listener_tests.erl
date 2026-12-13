@@ -690,14 +690,14 @@ cleanup_connection_match_spec_variants_test() ->
 %%====================================================================
 
 %% Minimal logger handler that forwards only the listener_send_failed
-%% report to the configured pid. Any other log event is silently
+%% report, with its level, to the configured pid. Any other log event is
 %% ignored so the test process mailbox is not polluted by unrelated
-%% warnings from concurrent eunit tests.
+%% events from concurrent eunit tests.
 log(
-    #{level := warning, msg := {report, #{what := listener_send_failed} = R}},
+    #{level := Level, msg := {report, #{what := listener_send_failed} = R}},
     #{config := #{pid := Pid}}
 ) ->
-    Pid ! {listener_send_failed, R};
+    Pid ! {listener_send_failed, Level, R};
 log(_Event, _Config) ->
     ok.
 
@@ -706,18 +706,22 @@ install_capture() ->
         "quic_listener_capture_" ++
             integer_to_list(erlang:unique_integer([positive, monotonic]))
     ),
+    #{level := Primary} = logger:get_primary_config(),
+    ok = logger:set_primary_config(level, all),
     ok = logger:add_handler(Id, ?MODULE, #{
-        level => warning,
+        level => all,
         config => #{pid => self()}
     }),
-    Id.
+    {Id, Primary}.
 
-remove_capture(Id) ->
-    logger:remove_handler(Id).
+remove_capture({Id, Primary}) ->
+    logger:remove_handler(Id),
+    logger:set_primary_config(level, Primary).
 
+%% A failed send is the network's doing and is logged at debug.
 wait_for_listener_warning(Timeout) ->
     receive
-        {listener_send_failed, R} -> {ok, R}
+        {listener_send_failed, debug, R} -> {ok, R}
     after Timeout ->
         timeout
     end.

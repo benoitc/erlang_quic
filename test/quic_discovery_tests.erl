@@ -137,6 +137,28 @@ dns_init_test() ->
     {ok, State} = quic_discovery_dns:init(Opts),
     ?assert(is_map(State)).
 
+%% A name read from DNS is no atom: a resolver answer is not trusted input.
+dns_list_nodes_makes_no_atom_test() ->
+    Name = "zq" ++ integer_to_list(erlang:system_time()),
+    Target = Name ++ ".example.",
+    Old = application:get_env(quic, dist),
+    ok = meck:new(inet_res, [unstick, passthrough]),
+    try
+        meck:expect(inet_res, lookup, fun(_, in, srv) -> [{0, 0, 4433, Target}] end),
+        application:set_env(quic, dist, [
+            {discovery_module, quic_discovery_dns}, {dns_domain, "example"}
+        ]),
+        ?assertEqual({ok, [{Name ++ "@example", 4433}]}, quic_discovery_dns:list_nodes("any")),
+        ?assertError(badarg, list_to_existing_atom(Name ++ "@example")),
+        ?assertEqual({ok, [{Name, 4433}]}, quic_epmd:names("any"))
+    after
+        meck:unload(inet_res),
+        case Old of
+            {ok, V} -> application:set_env(quic, dist, V);
+            undefined -> application:unset_env(quic, dist)
+        end
+    end.
+
 %% Note: DNS tests are limited without actual DNS server.
 %% Full DNS testing is done in CT suites with mocking.
 

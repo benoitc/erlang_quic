@@ -126,10 +126,12 @@ goaway_received_after_sent_keeps_our_id_test() ->
     }),
     {transition, goaway_received, State1} =
         quic_h3_connection:handle_control_frame({goaway, 0}, State),
-    {ok, State2} = quic_h3_connection:handle_new_stream(4, bidirectional, State1),
-    ?assert(maps:is_key(4, element(21, State2))),
-    {ok, State3} = quic_h3_connection:handle_new_stream(8, bidirectional, State2),
-    ?assertNot(maps:is_key(8, element(21, State3))),
+    Request = request_frame(<<"GET">>, <<"/">>),
+    {ok, State2} = quic_h3_connection:handle_stream_data(4, Request, false, State1),
+    ?assertMatch(#h3_stream{state = open}, quic_h3_connection:test_stream(4, State2)),
+    {ok, State3} = quic_h3_connection:handle_stream_data(8, Request, false, State2),
+    ?assertMatch(#h3_stream{reset = true}, quic_h3_connection:test_stream(8, State3)),
+    flush_owner_events(),
     exit(Stub, normal).
 
 %%====================================================================
@@ -1176,10 +1178,9 @@ authority_required_non_connect_test() ->
         path = <<"/">>,
         authority = undefined
     },
-    State = make_test_state(#{role => server}),
     ?assertThrow(
         {header_error, {missing_pseudo_header, <<":authority">>}},
-        quic_h3_connection:validate_request_headers(Stream, State)
+        quic_h3_connection:validate_request_headers(Stream, false)
     ).
 
 authority_not_required_connect_test() ->
@@ -1190,9 +1191,8 @@ authority_not_required_connect_test() ->
         path = undefined,
         authority = <<"example.com:443">>
     },
-    %% CONNECT requires peer_connect_enabled = true
-    State = make_test_state(#{role => server, peer_connect_enabled => true}),
-    ?assertEqual(ok, quic_h3_connection:validate_request_headers(Stream, State)).
+    %% a plain CONNECT needs no SETTINGS_ENABLE_CONNECT_PROTOCOL
+    ?assertEqual(ok, quic_h3_connection:validate_request_headers(Stream, false)).
 
 %%====================================================================
 %% Outbound Field Section Size Tests (RFC 9114 Section 4.2.2)
@@ -1221,26 +1221,18 @@ outbound_field_section_size_ok_test() ->
 %% Stream ID Parity Tests (RFC 9114 Section 4.1)
 %%====================================================================
 
-stream_id_parity_server_rejects_odd_test() ->
-    %% Server should reject odd-numbered streams (server-initiated parity)
-    State = make_test_state(#{role => server}),
-    Result = quic_h3_connection:handle_new_stream(1, bidirectional, State),
-    ?assertMatch({error, {connection_error, ?H3_STREAM_CREATION_ERROR, _}}, Result).
-
+%% A peer can only open streams of its own parity: QUIC closes the
+%% connection on a frame for one of ours not yet opened (RFC 9000 Section
+%% 19.8), so only the peer's are admitted here.
 stream_id_parity_server_accepts_even_test() ->
-    State = make_test_state(#{role => server}),
-    Result = quic_h3_connection:handle_new_stream(0, bidirectional, State),
-    ?assertMatch({ok, _}, Result).
-
-stream_id_parity_client_rejects_even_test() ->
-    State = make_test_state(#{role => client}),
-    Result = quic_h3_connection:handle_new_stream(0, bidirectional, State),
-    ?assertMatch({error, {connection_error, ?H3_STREAM_CREATION_ERROR, _}}, Result).
-
-stream_id_parity_client_accepts_odd_test() ->
-    State = make_test_state(#{role => client}),
-    Result = quic_h3_connection:handle_new_stream(1, bidirectional, State),
-    ?assertMatch({ok, _}, Result).
+    Stub = spawn_quic_stub(),
+    State = make_test_state(#{role => server, quic_conn => Stub}),
+    Result = quic_h3_connection:handle_stream_data(
+        0, request_frame(<<"GET">>, <<"/">>), false, State
+    ),
+    ?assertMatch({ok, _}, Result),
+    flush_owner_events(),
+    exit(Stub, normal).
 
 %%====================================================================
 %% Per-stream Handler Registration Tests
@@ -2049,9 +2041,14 @@ goaway_server_sends_next_stream_test() ->
     State = make_test_state(#{role => server, last_stream_id => 4}),
     ?assertEqual(8, quic_h3_connection:goaway_id_to_send(State)).
 
-goaway_server_sends_4_when_none_processed_test() ->
+goaway_server_sends_4_after_stream_0_test() ->
     State = make_test_state(#{role => server, last_stream_id => 0}),
     ?assertEqual(4, quic_h3_connection:goaway_id_to_send(State)).
+
+%% RFC 9114 Section 5.2: zero when no request was processed.
+goaway_server_sends_0_when_none_processed_test() ->
+    State = make_test_state(#{role => server}),
+    ?assertEqual(0, quic_h3_connection:goaway_id_to_send(State)).
 
 %% Client sends the next push ID it will refuse based on the watermark of
 %% the highest validated PUSH_PROMISE; this is independent of whether the
@@ -2994,11 +2991,14 @@ goaway_blocks_new_request_stream_test() ->
         goaway_id => 8,
         quic_conn => Stub
     }),
-    Result = quic_h3_connection:handle_new_stream(8, bidirectional, State),
+    Result = quic_h3_connection:handle_stream_data(
+        8, request_frame(<<"GET">>, <<"/">>), false, State
+    ),
     ?assertMatch({ok, _}, Result),
     {ok, State1} = Result,
-    Streams = element(21, State1),
-    ?assertNot(maps:is_key(8, Streams)),
+    ?assertMatch(
+        #h3_stream{state = closed, reset = true}, quic_h3_connection:test_stream(8, State1)
+    ),
     exit(Stub, normal).
 
 %% Streams below the goaway_id are still accepted.
@@ -3009,11 +3009,13 @@ goaway_allows_in_progress_streams_test() ->
         goaway_id => 12,
         quic_conn => Stub
     }),
-    Result = quic_h3_connection:handle_new_stream(4, bidirectional, State),
+    Result = quic_h3_connection:handle_stream_data(
+        4, request_frame(<<"GET">>, <<"/">>), false, State
+    ),
     ?assertMatch({ok, _}, Result),
     {ok, State1} = Result,
-    Streams = element(21, State1),
-    ?assert(maps:is_key(4, Streams)),
+    ?assertMatch(#h3_stream{state = open}, quic_h3_connection:test_stream(4, State1)),
+    flush_owner_events(),
     exit(Stub, normal).
 
 spawn_quic_stub() ->
@@ -3086,9 +3088,8 @@ push_promise_get_accepted_client_test() ->
 %% next byte (0x00) as a second control stream and closed the
 %% connection.
 unknown_uni_stream_wt_session_id_zero_is_discarded_test() ->
-    State0 = make_test_state(#{role => server}),
+    State1 = make_test_state(#{role => server}),
     StreamId = 3,
-    State1 = mark_uni_stream_open(StreamId, State0),
     Result = quic_h3_connection:handle_stream_data(
         StreamId, <<16#54, 0, "GET /\n">>, false, State1
     ),
@@ -3101,9 +3102,8 @@ unknown_uni_stream_wt_session_id_zero_is_discarded_test() ->
     ).
 
 unknown_uni_stream_subsequent_data_is_ignored_test() ->
-    State0 = make_test_state(#{role => server}),
+    State1 = make_test_state(#{role => server}),
     StreamId = 3,
-    State1 = mark_uni_stream_open(StreamId, State0),
     {ok, State2} = quic_h3_connection:handle_stream_data(
         StreamId, <<16#40, 16#54>>, false, State1
     ),
@@ -3119,9 +3119,8 @@ unknown_uni_stream_subsequent_data_is_ignored_test() ->
     ).
 
 unknown_uni_stream_closure_clears_discard_state_test() ->
-    State0 = make_test_state(#{role => server}),
+    State1 = make_test_state(#{role => server}),
     StreamId = 3,
-    State1 = mark_uni_stream_open(StreamId, State0),
     {ok, State2} = quic_h3_connection:handle_stream_data(
         StreamId, <<16#40, 16#54, 0>>, false, State1
     ),
@@ -3137,21 +3136,14 @@ unknown_uni_stream_closure_clears_discard_state_test() ->
         )
     ).
 
-mark_uni_stream_open(StreamId, State) ->
-    {ok, State1} = quic_h3_connection:handle_new_stream(
-        StreamId, unidirectional, State
-    ),
-    State1.
-
 %%====================================================================
 %% stream_type_handler extension hook
 %%====================================================================
 
 stream_type_handler_claims_uni_stream_test() ->
     Claim = fun(uni, _StreamId, 16#54) -> claim end,
-    State0 = make_test_state(#{role => server, stream_type_handler => Claim}),
+    State1 = make_test_state(#{role => server, stream_type_handler => Claim}),
     StreamId = 3,
-    State1 = mark_uni_stream_open(StreamId, State0),
     flush_mailbox(),
     {ok, _State2} = quic_h3_connection:handle_stream_data(
         StreamId, <<16#40, 16#54, 0, "hello">>, false, State1
@@ -3168,9 +3160,8 @@ stream_type_handler_claims_uni_stream_test() ->
 
 stream_type_handler_follow_up_data_forwarded_test() ->
     Claim = fun(uni, _StreamId, _Type) -> claim end,
-    State0 = make_test_state(#{role => server, stream_type_handler => Claim}),
+    State1 = make_test_state(#{role => server, stream_type_handler => Claim}),
     StreamId = 3,
-    State1 = mark_uni_stream_open(StreamId, State0),
     {ok, State2} = quic_h3_connection:handle_stream_data(
         StreamId, <<16#40, 16#54>>, false, State1
     ),
@@ -3189,9 +3180,8 @@ stream_type_handler_follow_up_data_forwarded_test() ->
 %% {stream_type_data, uni, _, _, true} event to the owner.
 stream_type_handler_claims_uni_stream_with_fin_test() ->
     Claim = fun(uni, _StreamId, 16#54) -> claim end,
-    State0 = make_test_state(#{role => server, stream_type_handler => Claim}),
+    State1 = make_test_state(#{role => server, stream_type_handler => Claim}),
     StreamId = 3,
-    State1 = mark_uni_stream_open(StreamId, State0),
     flush_mailbox(),
     {ok, _State2} = quic_h3_connection:handle_stream_data(
         StreamId, <<16#40, 16#54, 0, "hello">>, true, State1
@@ -3215,9 +3205,8 @@ stream_type_handler_claims_uni_stream_with_fin_test() ->
 %% is done.
 stream_type_handler_claims_uni_stream_type_only_fin_test() ->
     Claim = fun(uni, _StreamId, 16#54) -> claim end,
-    State0 = make_test_state(#{role => server, stream_type_handler => Claim}),
+    State1 = make_test_state(#{role => server, stream_type_handler => Claim}),
     StreamId = 3,
-    State1 = mark_uni_stream_open(StreamId, State0),
     flush_mailbox(),
     {ok, _State2} = quic_h3_connection:handle_stream_data(
         StreamId, <<16#40, 16#54>>, true, State1
@@ -3234,9 +3223,8 @@ stream_type_handler_claims_uni_stream_type_only_fin_test() ->
 
 stream_type_handler_ignore_falls_back_to_discard_test() ->
     Ignore = fun(uni, _StreamId, _Type) -> ignore end,
-    State0 = make_test_state(#{role => server, stream_type_handler => Ignore}),
+    State1 = make_test_state(#{role => server, stream_type_handler => Ignore}),
     StreamId = 3,
-    State1 = mark_uni_stream_open(StreamId, State0),
     {ok, State2} = quic_h3_connection:handle_stream_data(
         StreamId, <<16#40, 16#54, 0, "payload">>, false, State1
     ),
@@ -3248,9 +3236,8 @@ stream_type_handler_ignore_falls_back_to_discard_test() ->
 
 stream_type_handler_closure_notifies_owner_test() ->
     Claim = fun(uni, _StreamId, _Type) -> claim end,
-    State0 = make_test_state(#{role => server, stream_type_handler => Claim}),
+    State1 = make_test_state(#{role => server, stream_type_handler => Claim}),
     StreamId = 3,
-    State1 = mark_uni_stream_open(StreamId, State0),
     {ok, State2} = quic_h3_connection:handle_stream_data(
         StreamId, <<16#40, 16#54, 0>>, false, State1
     ),
@@ -3266,9 +3253,8 @@ stream_type_handler_closure_notifies_owner_test() ->
 %% stream_type_reset with the peer's error code.
 stream_type_handler_non_zero_close_is_reset_test() ->
     Claim = fun(uni, _StreamId, _Type) -> claim end,
-    State0 = make_test_state(#{role => server, stream_type_handler => Claim}),
+    State1 = make_test_state(#{role => server, stream_type_handler => Claim}),
     StreamId = 3,
-    State1 = mark_uni_stream_open(StreamId, State0),
     {ok, State2} = quic_h3_connection:handle_stream_data(
         StreamId, <<16#40, 16#54, 0>>, false, State1
     ),
@@ -3284,9 +3270,8 @@ stream_type_handler_non_zero_close_is_reset_test() ->
 %% halves stay distinguishable from resets for callers.
 stream_type_handler_zero_close_stays_closed_test() ->
     Claim = fun(uni, _StreamId, _Type) -> claim end,
-    State0 = make_test_state(#{role => server, stream_type_handler => Claim}),
+    State1 = make_test_state(#{role => server, stream_type_handler => Claim}),
     StreamId = 3,
-    State1 = mark_uni_stream_open(StreamId, State0),
     {ok, State2} = quic_h3_connection:handle_stream_data(
         StreamId, <<16#40, 16#54, 0>>, false, State1
     ),
@@ -3298,56 +3283,10 @@ stream_type_handler_zero_close_stays_closed_test() ->
     after 100 -> ?assert(false)
     end.
 
-%% R1: WT_BIDI_SIGNAL (varint 0x41) on a fresh peer-initiated bidi
-%% stream is claimed; subsequent bytes surface as bidi stream_type_data
-%% events without hitting the HTTP/3 request parser.
-stream_type_handler_claims_bidi_stream_test() ->
-    Claim = fun(bidi, _StreamId, 16#41) -> claim end,
-    State0 = make_test_state(#{role => server, stream_type_handler => Claim}),
-    StreamId = 0,
-    {ok, State1} = quic_h3_connection:handle_new_stream(
-        StreamId, bidirectional, State0
-    ),
-    flush_mailbox(),
-    {ok, _State2} = quic_h3_connection:handle_stream_data(
-        StreamId, <<16#40, 16#41, "payload">>, false, State1
-    ),
-    Self = self(),
-    receive
-        {quic_h3, Self, {stream_type_open, bidi, StreamId, 16#41}} -> ok
-    after 100 -> ?assert(false)
-    end,
-    receive
-        {quic_h3, Self, {stream_type_data, bidi, StreamId, <<"payload">>, false}} -> ok
-    after 100 -> ?assert(false)
-    end.
-
-%% R1: when the handler returns ignore, the bidi stream falls back to
-%% the HTTP/3 request path and every buffered byte (varint included)
-%% is re-fed so the request parser sees the raw stream.
-stream_type_handler_bidi_ignore_falls_through_test() ->
-    Ignore = fun(bidi, _StreamId, _Type) -> ignore end,
-    State0 = make_test_state(#{role => server, stream_type_handler => Ignore}),
-    StreamId = 0,
-    {ok, State1} = quic_h3_connection:handle_new_stream(
-        StreamId, bidirectional, State0
-    ),
-    %% Feed a bogus first varint that's NOT a valid HEADERS frame. The
-    %% fall-through path forwards bytes to the request stream parser;
-    %% we only assert no crash and that the stream is now a request
-    %% stream (present in #state.streams at tuple position 21).
-    Result = quic_h3_connection:handle_stream_data(
-        StreamId, <<16#40, 16#41>>, false, State1
-    ),
-    ?assertMatch({ok, _}, Result),
-    {ok, State2} = Result,
-    ?assert(maps:is_key(StreamId, element(21, State2))).
-
-%% Real dispatch path: fresh peer-initiated bidi stream arrives via
-%% handle_stream_data/4 without a prior handle_new_stream/3 call
-%% (quic_connection never emits new_stream in production). The
-%% classifier must still consult stream_type_handler and claim the
-%% stream, not drop it into the HTTP/3 request parser.
+%% WT_BIDI_SIGNAL (varint 0x41) on a fresh peer-initiated bidi stream is
+%% claimed: the classifier consults stream_type_handler, and later bytes
+%% surface as bidi stream_type_data events without reaching the HTTP/3
+%% request parser.
 stream_type_handler_claims_bidi_stream_via_dispatch_test() ->
     Claim = fun(bidi, _StreamId, 16#41) -> claim end,
     State0 = make_test_state(#{role => server, stream_type_handler => Claim}),
@@ -3366,9 +3305,8 @@ stream_type_handler_claims_bidi_stream_via_dispatch_test() ->
     after 100 -> ?assert(false)
     end.
 
-%% Same dispatch-path entry for the ignore case: handler declines,
-%% varint + payload replay through the request parser, no
-%% stream_type_open message fires.
+%% When the handler declines, every buffered byte, the varint included,
+%% replays through the request parser and no stream_type_open fires.
 stream_type_handler_bidi_ignore_via_dispatch_test() ->
     Ignore = fun(bidi, _StreamId, _Type) -> ignore end,
     State0 = make_test_state(#{role => server, stream_type_handler => Ignore}),
@@ -3391,11 +3329,8 @@ stream_type_handler_bidi_ignore_via_dispatch_test() ->
 %% once the varint is complete; intermediate delivery returns {more}.
 stream_type_handler_bidi_split_varint_test() ->
     Claim = fun(bidi, _StreamId, 16#41) -> claim end,
-    State0 = make_test_state(#{role => server, stream_type_handler => Claim}),
+    State1 = make_test_state(#{role => server, stream_type_handler => Claim}),
     StreamId = 0,
-    {ok, State1} = quic_h3_connection:handle_new_stream(
-        StreamId, bidirectional, State0
-    ),
     flush_mailbox(),
     %% Send one byte of the 2-byte varint; handler must not fire yet.
     {ok, State2} = quic_h3_connection:handle_stream_data(
@@ -3461,11 +3396,10 @@ open_bidi_stream_undefined_passthrough_test() ->
 %% a non-minimal 4-byte varint.
 manual_uni_claim_credits_the_type_it_read_test() ->
     Claim = fun(uni, _StreamId, 16#54) -> {claim, #{flow_control => manual}} end,
-    State0 = make_test_state(#{
+    State1 = make_test_state(#{
         role => server, stream_type_handler => Claim, quic_conn => self()
     }),
     StreamId = 2,
-    State1 = mark_uni_stream_open(StreamId, State0),
     flush_mailbox(),
     {ok, _} = quic_h3_connection:handle_stream_data(
         StreamId, <<16#80, 0, 0, 16#54, 0, "hello">>, false, State1
@@ -3493,9 +3427,8 @@ auto_bidi_claim_is_released_test() ->
 unknown_claim_flow_ignores_the_stream_test() ->
     Handler = fun(_, _, _) -> {claim, #{flow_control => x}} end,
     State0 = make_test_state(#{role => server, stream_type_handler => Handler}),
-    {ok, State1} = quic_h3_connection:handle_new_stream(0, bidirectional, State0),
     flush_mailbox(),
-    {ok, State2} = quic_h3_connection:handle_stream_data(0, <<16#40, 16#41>>, false, State1),
+    {ok, State2} = quic_h3_connection:handle_stream_data(0, <<16#40, 16#41>>, false, State0),
     ?assertEqual([], drain_mailbox()),
     ?assert(maps:is_key(0, quic_h3_connection:test_streams(State2))).
 
@@ -3503,9 +3436,8 @@ bidi_claim_flow(Result) ->
     State0 = make_test_state(#{
         role => server, stream_type_handler => fun(_, _, _) -> Result end, quic_conn => self()
     }),
-    {ok, State1} = quic_h3_connection:handle_new_stream(0, bidirectional, State0),
     flush_mailbox(),
-    {ok, _} = quic_h3_connection:handle_stream_data(0, <<16#40, 16#41, "x">>, false, State1),
+    {ok, _} = quic_h3_connection:handle_stream_data(0, <<16#40, 16#41, "x">>, false, State0),
     [Flow] = [F || {'$gen_cast', {set_stream_flow_control, 0, F}} <- drain_mailbox()],
     Flow.
 
@@ -3514,8 +3446,7 @@ bidi_claim_flow(Result) ->
 uni_streams_are_released_once_their_type_is_read_test() ->
     lists:foreach(
         fun({StreamId, Bytes}) ->
-            State0 = make_test_state(#{role => server, quic_conn => self()}),
-            State1 = mark_uni_stream_open(StreamId, State0),
+            State1 = make_test_state(#{role => server, quic_conn => self()}),
             flush_mailbox(),
             {ok, _} = quic_h3_connection:handle_stream_data(StreamId, Bytes, false, State1),
             Release = {'$gen_cast', {set_stream_flow_control, StreamId, auto}},
@@ -3968,7 +3899,7 @@ make_test_state(Overrides) ->
         settings_sent => false,
         settings_received => false,
         goaway_id => undefined,
-        last_stream_id => 0,
+        last_stream_id => undefined,
         streams => #{},
         pending_response_headers => #{},
         next_stream_id => 0,
@@ -4236,7 +4167,7 @@ claimed_reset_carries_final_size_test() ->
     %% A uni stream with 600 of its bytes delivered, then reset at 1000.
     S0 = make_test_state(#{role => server, stream_type_handler => Claim, reset_final_size => true}),
     {ok, S1} = quic_h3_connection:handle_stream_data(
-        3, <<16#40, 16#54, (binary:copy(<<1>>, 598))/binary>>, false, mark_uni_stream_open(3, S0)
+        3, <<16#40, 16#54, (binary:copy(<<1>>, 598))/binary>>, false, S0
     ),
     flush_mailbox(),
     {keep_state, _} = quic_h3_connection:handle_peer_reset(3, 7, 1000, S1),
@@ -4251,7 +4182,7 @@ claimed_reset_unchanged_without_the_option_test() ->
     Claim = fun(_Dir, _StreamId, _Type) -> claim end,
     S0 = make_test_state(#{role => server, stream_type_handler => Claim}),
     {ok, S1} = quic_h3_connection:handle_stream_data(
-        3, <<16#40, 16#54, 0>>, false, mark_uni_stream_open(3, S0)
+        3, <<16#40, 16#54, 0>>, false, S0
     ),
     flush_mailbox(),
     {keep_state, _} = quic_h3_connection:handle_peer_reset(3, 7, 1000, S1),
@@ -5351,20 +5282,6 @@ held_request_stream_reports_its_headers_test() ->
     {ok, State1} = quic_h3_connection:handle_stream_data(0, Headers, false, State0),
     ?assertMatch(#h3_stream{flow = held}, quic_h3_connection:test_stream(0, State1)),
     ?assertEqual([{stream_consumed, 0, byte_size(Headers)}], recorded_casts(Quic)),
-    flush_owner_events().
-
-%% A client hands a held stream's body to its owner, who never consumes,
-%% so the stream goes back to automatic credit first.
-held_stream_given_to_the_client_owner_is_released_test() ->
-    Quic = cast_recorder(),
-    State0 = make_test_state(#{role => client, quic_conn => Quic}),
-    Response = <<
-        (quic_h3_frame:encode_headers(quic_qpack:encode([{<<":status">>, <<"200">>}])))/binary,
-        (quic_h3_frame:encode_data(<<"abc">>))/binary
-    >>,
-    {ok, State1} = quic_h3_connection:handle_stream_data(1, Response, false, State0),
-    ?assertMatch(#h3_stream{flow = auto}, quic_h3_connection:test_stream(1, State1)),
-    ?assert(lists:member({set_stream_flow_control, 1, auto}, recorded_casts(Quic))),
     flush_owner_events().
 
 cast_recorder() ->

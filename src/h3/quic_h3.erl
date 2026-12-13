@@ -315,7 +315,10 @@
     notify_streams_available => boolean(),
     %% Deliver a field the peer sent as a never-indexed literal as
     %% {Name, Value, never_indexed}. Default false.
-    qpack_never_indexed => boolean()
+    qpack_never_indexed => boolean(),
+    %% What the connection holds of push streams that come before their
+    %% PUSH_PROMISE, with partial frames. Default 16 MiB.
+    max_buffered_body => non_neg_integer()
 }.
 
 %% Override function invoked once per newly accepted QUIC connection.
@@ -431,6 +434,7 @@ connect(Host, Port) ->
     Port :: inet:port_number(),
     Opts :: connect_opts().
 connect(Host, Port, Opts) ->
+    _ = valid_max_buffered_body(maps:get(max_buffered_body, Opts, ?H3_MAX_BUFFERED_BODY)),
     HostBin = to_binary(Host),
     QuicOpts = build_client_quic_opts(HostBin, Opts),
     case quic:connect(HostBin, Port, QuicOpts, self()) of
@@ -448,7 +452,8 @@ start_h3_connection(QuicConn, HostBin, Port, Opts) ->
             h3_datagram_enabled,
             stream_reset_final_size,
             notify_streams_available,
-            qpack_never_indexed
+            qpack_never_indexed,
+            max_buffered_body
         ],
         Opts
     ),

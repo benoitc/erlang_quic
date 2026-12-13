@@ -20,7 +20,7 @@ Pure Erlang QUIC implementation (RFC 9000/9001).
 - `RESET_STREAM_AT` extension
 - ACK frequency extension (draft-ietf-quic-ack-frequency-14), used by BBR
 - Flow control (connection and stream level) with RTT-based auto-tune
-- Congestion control (NewReno, CUBIC, BBR with ECN support)
+- Congestion control (NewReno, CUBIC, BBR)
 - HyStart++ slow start (RFC 9406)
 - Packet pacing (RFC 9002 Section 7.7)
 - Loss detection and packet retransmission (RFC 9002)

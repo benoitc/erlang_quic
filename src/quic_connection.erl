@@ -1303,8 +1303,14 @@ init_client_state(Host, Opts, Owner, SCID, DCID, RemoteAddr, Sock, LocalAddr) ->
     CCState = quic_cc:new(CCOpts),
     LossState = quic_loss:new(),
 
-    %% Extract session ticket for resumption (if provided)
-    SessionTicket = upgrade_ticket(maps:get(session_ticket, Opts, undefined)),
+    %% A ticket is offered only to the server, ALPN and hash it was
+    %% issued for (RFC 9846 Section 4.7.1).
+    SessionTicket = offered_ticket(
+        upgrade_ticket(maps:get(session_ticket, Opts, undefined)),
+        ServerName,
+        AlpnList,
+        maps:get(ciphers, Opts, default_cipher_preference())
+    ),
 
     %% Extract external PSK (RFC 9846 §4.3.11). Mutually exclusive
     %% with session_ticket; validated when ClientHello is built.
@@ -2421,12 +2427,12 @@ draining(
     quic_qlog:connection_closed(QlogCtx, close_reason_to_code(Reason), ReasonPhrase),
 
     Owner ! {quic, self(), {closed, Reason}},
-    %% Start drain timer (3 * PTO per RFC 9000 Section 10.2)
+    %% Start drain timer (3 * PTO per RFC 9000 Section 10.2), without backoff
     DrainTimeout =
         case LossState of
             % Fallback if loss state not initialized
             undefined -> 3000;
-            _ -> 3 * quic_loss:get_pto(LossState, app)
+            _ -> 3 * quic_loss:base_pto(LossState)
         end,
     TimerRef = erlang:send_after(DrainTimeout, self(), drain_timeout),
     {keep_state, State#state{timer_ref = TimerRef}};
@@ -3050,6 +3056,32 @@ reference_name(Name) ->
         error -> list_to_binary(Name)
     end.
 
+offered_ticket(undefined, _ServerName, _AlpnList, _Ciphers) ->
+    undefined;
+offered_ticket(Ticket, ServerName, AlpnList, Ciphers) ->
+    case resumable(Ticket, ServerName, AlpnList, Ciphers) of
+        true ->
+            Ticket;
+        false ->
+            ?LOG_DEBUG(#{what => session_ticket_not_offered}, ?QUIC_LOG_META),
+            undefined
+    end.
+
+%% RFC 9846 Section 4.7.1: the same server name, an offered ALPN and an
+%% offered suite with the ticket's hash.
+-spec resumable(term(), binary(), [binary()], [atom()]) -> boolean().
+resumable(
+    #session_ticket{server_name = ServerName, alpn = Alpn, cipher = Cipher},
+    ServerName,
+    AlpnList,
+    Ciphers
+) ->
+    Hash = quic_crypto:cipher_to_hash(Cipher),
+    ((Alpn =:= undefined) orelse lists:member(Alpn, AlpnList)) andalso
+        lists:any(fun(C) -> quic_crypto:cipher_to_hash(C) =:= Hash end, Ciphers);
+resumable(_Ticket, _ServerName, _AlpnList, _Ciphers) ->
+    false.
+
 %% A ticket stored before tickets kept transport parameters.
 upgrade_ticket(Ticket) when is_tuple(Ticket), element(1, Ticket) =:= session_ticket ->
     case tuple_size(Ticket) =:= record_info(size, session_ticket) - 1 of
@@ -3251,8 +3283,8 @@ server_handshake_flight(Cipher, TranscriptHash, State) ->
                 #{
                     what => server_handshake_flight_failed,
                     class => Class,
-                    reason => Reason,
-                    stacktrace => Stack
+                    reason => quic_redact:error_tag(Reason),
+                    stacktrace => quic_redact:stack(Stack)
                 },
                 ?QUIC_LOG_META
             ),
@@ -3986,7 +4018,7 @@ send_initial_packet(Payload, Frames, State) ->
         end,
 
     PN = PNSpace#pn_space.next_pn,
-    PNLen = quic_packet:pn_length(PN),
+    PNLen = send_pn_length(initial, PN, State),
 
     %% Encode the retry token (RFC 9000 Section 17.2.2)
     %% Token is a variable-length field preceded by a varint length
@@ -4228,7 +4260,7 @@ send_handshake_packet(Payload, Frames, State) ->
         end,
 
     PN = PNSpace#pn_space.next_pn,
-    PNLen = quic_packet:pn_length(PN),
+    PNLen = send_pn_length(handshake, PN, State),
 
     %% First byte for Handshake: 1110 0000 | (PNLen - 1)
     FirstByte =
@@ -4588,7 +4620,7 @@ send_app_packet_now(Payload0, Frames0, State0, Pend, CCState) ->
         end,
 
     PN = PNSpace#pn_space.next_pn,
-    PNLen = quic_packet:pn_length(PN),
+    PNLen = send_pn_length(app, PN, State),
 
     %% Get current key phase for encoding
     KeyPhase = get_current_key_phase(State),
@@ -4757,7 +4789,7 @@ sent_socket_state({error, Reason}, PN, Size) ->
     undefined.
 
 log_send_failed(Reason, PN, Size) ->
-    ?LOG_WARNING(
+    ?LOG_DEBUG(
         #{what => udp_send_failed, reason => Reason, pn => PN, size => Size}, ?QUIC_LOG_META
     ).
 
@@ -5115,10 +5147,11 @@ server_schedule_0rtt_discard(
 server_schedule_0rtt_discard(_Type, State) ->
     State.
 
-%% Three times the application-space PTO (RFC 9001 Section 4.9.3), the
-%% same measure the drain timer uses (RFC 9000 Section 10.2).
+%% Three times the application-space PTO without backoff (RFC 9001
+%% Section 4.9.3), the same measure the drain timer uses (RFC 9000
+%% Section 10.2).
 early_keys_discard_delay(undefined) -> 3000;
-early_keys_discard_delay(LossState) -> 3 * quic_loss:get_pto(LossState, app).
+early_keys_discard_delay(LossState) -> 3 * quic_loss:base_pto(LossState).
 
 %% Batched variant of handle_packet/2: same anti-amplification
 %% accounting per datagram, one drain per batch. The batched delivery
@@ -5994,7 +6027,7 @@ decode_and_decrypt_packet(Data, State) ->
             decode_short_header_packet(Data, State);
         <<0:1, 0:1, _:6, _/binary>> ->
             %% Short header form but fixed bit = 0 - invalid, skip as padding
-            ?LOG_WARNING(
+            ?LOG_DEBUG(
                 #{
                     what => invalid_short_header_fixed_bit,
                     first_byte => binary:first(Data)
@@ -6674,7 +6707,7 @@ opened_with(
     } = State
 ) when PrevKeys =/= undefined ->
     Now = erlang:monotonic_time(millisecond),
-    Delay = 3 * quic_loss:get_pto(LossState, app),
+    Delay = 3 * quic_loss:base_pto(LossState),
     {ok, State#state{
         key_state = KS#key_update_state{recv_first_pn = PN},
         prev_keys_retire_deadline = Now + Delay,
@@ -7015,7 +7048,7 @@ process_frame(Level, {crypto, Offset, Data}, State) ->
         false ->
             buffer_crypto_data(Level, Offset, Data, State)
     end;
-process_frame(Level, {ack, Ranges, AckDelay, ECN}, State0) ->
+process_frame(Level, {ack, Ranges, AckDelay, _ECN}, State0) ->
     %% Process ACK - update loss detection and congestion control
     State = note_app_limited(State0),
     #state{loss_state = LossState, cc_state = CCState} = State,
@@ -7055,10 +7088,11 @@ process_frame(Level, {ack, Ranges, AckDelay, ECN}, State0) ->
             LostBytes = maps:get(lost_bytes, AckMeta, 0),
             LargestLostSentTime = maps:get(largest_lost_sent_time, AckMeta, undefined),
 
-            %% RFC 9002 Appendix A.7: ECN, then the losses this ACK
-            %% reveals, then the packets it acknowledges. Every loss
-            %% behind the last window cut was only reordered: undo the
-            %% cut before all of them.
+            %% RFC 9002 Appendix A.7: the losses this ACK reveals, then
+            %% the packets it acknowledges. Every loss behind the last
+            %% window cut was only reordered: undo the cut before all of
+            %% them. ECN counts are ignored: we never send ECT, so they
+            %% cannot pass validation (RFC 9000 Section 13.4.2.1).
             CCState2 =
                 case AckMeta of
                     #{spurious_congestion := true} ->
@@ -7066,13 +7100,10 @@ process_frame(Level, {ack, Ranges, AckDelay, ECN}, State0) ->
                     _ ->
                         CCState
                 end,
-            {CCState3, NewLossState1, State0a} = process_ecn(
-                Level, ECN, LargestAcked, AckedPackets, CCState2, NewLossState, State
-            ),
             {CCState4, Persistent} = cc_after_loss(
-                Level, CCState3, LostBytes, LargestLostSentTime, LostPackets, NewLossState
+                Level, CCState2, LostBytes, LargestLostSentTime, LostPackets, NewLossState
             ),
-            NewLossState2 = after_persistent_congestion(Persistent, NewLossState1),
+            NewLossState2 = after_persistent_congestion(Persistent, NewLossState),
             %% Only in-flight packets move the window (RFC 9002 Appendix B.5).
             CCState5 = cc_after_ack(
                 CCState4,
@@ -7096,7 +7127,7 @@ process_frame(Level, {ack, Ranges, AckDelay, ECN}, State0) ->
                         CCState5
                 end,
 
-            State1 = State0a#state{
+            State1 = State#state{
                 loss_state = NewLossState2,
                 cc_state = CCState6,
                 pto_dirty = true
@@ -7828,7 +7859,8 @@ flight_end_immediate_ack(Bytes, More, CC, State) ->
 
 %% The packet with IMMEDIATE_ACK added still fits the current MTU.
 immediate_ack_fits(Payload, #state{dcid = Dcid, pn_app = #pn_space{next_pn = PN}} = State) ->
-    Size = 1 + byte_size(Dcid) + quic_packet:pn_length(PN) + erlang:iolist_size(Payload) + 1 + 16,
+    Size =
+        1 + byte_size(Dcid) + send_pn_length(app, PN, State) + erlang:iolist_size(Payload) + 1 + 16,
     Size =< get_current_mtu(State).
 
 %% Section 7: a PTO probe can carry IMMEDIATE_ACK, so its ACK is not
@@ -7902,8 +7934,9 @@ app_ack_tail(AckedPackets, LostPackets0, LateAcked, State0) ->
             FinSids -> lists:foldl(fun settle_fin_ack/2, State4, FinSids)
         end,
 
+    State4c = prune_retired_peer_cids(AckedPackets, LateAcked, State4a),
     %% Ask the peer for the ACK frequency the controller wants now.
-    State4b = maybe_request_ack_frequency(ack_frequency_acked(AckedPackets, LateAcked, State4a)),
+    State4b = maybe_request_ack_frequency(ack_frequency_acked(AckedPackets, LateAcked, State4c)),
 
     %% cwnd may have reopened: held handshake packets, then held control
     %% frames, then the send queue, retransmit_stream entries included.
@@ -8252,6 +8285,11 @@ process_tls_message(
         StateChIn
 ) ->
     case quic_tls:parse_client_hello(Body) of
+        {ok, #{session_id := SessionId}} when SessionId =/= <<>> ->
+            %% RFC 9001 Section 8.4: no middlebox compatibility mode.
+            close_with_transport_error(
+                ?QUIC_PROTOCOL_VIOLATION, <<"non-empty legacy_session_id">>, StateChIn
+            );
         {ok,
             #{
                 random := _ClientRandom,
@@ -8841,9 +8879,13 @@ process_tls_message(
                 TicketKey, Ticket, (State#state.hs)#hs.ticket_store
             ),
 
-            %% Notify owner about the new ticket
+            %% Notify the owner, unless it is behind: the ticket stays in
+            %% the store either way.
             #state{owner = Owner} = State,
-            Owner ! {quic, self(), {session_ticket, Ticket}},
+            case owner_behind(State) of
+                false -> Owner ! {quic, self(), {session_ticket, Ticket}};
+                true -> ok
+            end,
 
             State#state{
                 hs = (State#state.hs)#hs{
@@ -9376,7 +9418,7 @@ run_alpn_handler(ALPN, #state{cfg = #conn_cfg{alpn_handler = Fn}} = State) ->
             {ok, held_by_handler(reown(State, Owner))};
         Other ->
             ?LOG_DEBUG(
-                #{what => alpn_handler_rejected, alpn => ALPN, result => Other},
+                #{what => alpn_handler_rejected, alpn => ALPN, result => quic_redact:term(Other)},
                 ?QUIC_LOG_META
             ),
             {error, <<"alpn handler rejected the connection">>}
@@ -9387,8 +9429,8 @@ run_alpn_handler(ALPN, #state{cfg = #conn_cfg{alpn_handler = Fn}} = State) ->
                     what => alpn_handler_failed,
                     alpn => ALPN,
                     class => Class,
-                    reason => Reason,
-                    stacktrace => Stack
+                    reason => quic_redact:term(Reason),
+                    stacktrace => quic_redact:stack(Stack)
                 },
                 ?QUIC_LOG_META
             ),
@@ -9439,7 +9481,11 @@ resolve_server_cert(ClientHelloInfo, #state{cfg = #conn_cfg{sni_callback = Fn}} 
             }};
         Other ->
             ?LOG_DEBUG(
-                #{what => sni_callback_rejected, server_name => ServerName, result => Other},
+                #{
+                    what => sni_callback_rejected,
+                    server_name => ServerName,
+                    result => quic_redact:term(Other)
+                },
                 ?QUIC_LOG_META
             ),
             {error, <<"sni callback rejected server name">>}
@@ -9450,8 +9496,8 @@ resolve_server_cert(ClientHelloInfo, #state{cfg = #conn_cfg{sni_callback = Fn}} 
                     what => sni_callback_failed,
                     server_name => ServerName,
                     class => Class,
-                    reason => Reason,
-                    stacktrace => Stack
+                    reason => quic_redact:error_tag(Reason),
+                    stacktrace => quic_redact:stack(Stack)
                 },
                 ?QUIC_LOG_META
             ),
@@ -10769,37 +10815,6 @@ cc_after_ack(CCState, AckedBytes, SentTime, true, AckedPackets, app, LossState) 
 cc_after_ack(CCState, AckedBytes, SentTime, true, _AckedPackets, _Level, _LossState) ->
     quic_cc:on_packets_acked(CCState, AckedBytes, SentTime).
 
-%% RFC 9002 Section 7.1 and Appendix B.7: a CE count above the last one
-%% this space reported is a congestion event for the largest
-%% acknowledged packet. It is real congestion, so the loss episode it
-%% joins can no longer be undone as spurious.
-process_ecn(Level, {_ECT0, _ECT1, CE}, LargestAcked, [_ | _] = Acked, CC, LossState, State) ->
-    case pn_space(Level, State) of
-        #pn_space{ecn_ce_count = Old} = PNSpace when CE > Old ->
-            SentTime = largest_acked_sent_time(LargestAcked, Acked),
-            {
-                quic_cc:on_congestion_event(CC, SentTime),
-                quic_loss:confirm_losses(loss_space(Level), LossState),
-                put_pn_space(Level, PNSpace#pn_space{ecn_ce_count = CE}, State)
-            };
-        _ ->
-            {CC, LossState, State}
-    end;
-process_ecn(_Level, _ECN, _LargestAcked, _Acked, CC, LossState, State) ->
-    {CC, LossState, State}.
-
-%% The largest acknowledged packet when newly acknowledged, otherwise
-%% the newest one this ACK acknowledges.
-largest_acked_sent_time(LargestAcked, Acked) ->
-    case [T || #sent_packet{pn = PN, time_sent = T} <- Acked, PN =:= LargestAcked] of
-        [T | _] -> T;
-        [] -> lists:max([T || #sent_packet{time_sent = T} <- Acked])
-    end.
-
-loss_space(initial) -> initial;
-loss_space(handshake) -> handshake;
-loss_space(_) -> app.
-
 %% A lost PMTU probe leaves the flight without being a congestion signal
 %% (RFC 9000 Section 14.4, RFC 8899 Section 3).
 cc_after_loss(app, CCState, LostBytes, LargestLostSentTime, Lost, LossState) ->
@@ -10933,7 +10948,7 @@ maybe_negotiate_compatible_version(TP, false, State) ->
 %% original DCID for our own sends, keeping the old set so in-flight
 %% packets in the previous version still decrypt.
 switch_version(NewVersion, State) ->
-    ?LOG_INFO(
+    ?LOG_DEBUG(
         #{
             what => compatible_version_negotiation,
             from => State#state.version,
@@ -11195,13 +11210,6 @@ classify_recv_trigger(_PN, _PNSpace) ->
 pn_space(initial, State) -> (State#state.hs)#hs.pn_initial;
 pn_space(handshake, State) -> (State#state.hs)#hs.pn_handshake;
 pn_space(_, State) -> State#state.pn_app.
-
-put_pn_space(initial, PNSpace, #state{hs = HS} = State) ->
-    State#state{hs = HS#hs{pn_initial = PNSpace}};
-put_pn_space(handshake, PNSpace, #state{hs = HS} = State) ->
-    State#state{hs = HS#hs{pn_handshake = PNSpace}};
-put_pn_space(_, PNSpace, State) ->
-    State#state{pn_app = PNSpace}.
 
 %% RFC 9000 Sections 17.2 and 17.3.1: the reserved bits are zero once
 %% both protections are removed.
@@ -12216,7 +12224,7 @@ send_zero_rtt_packet(Payload, Frames, EarlyKeys, State) ->
     } = State,
 
     PN = PNSpace#pn_space.next_pn,
-    PNLen = quic_packet:pn_length(PN),
+    PNLen = send_pn_length(app, PN, State),
 
     %% Pad payload if needed for header protection sampling
     PaddedPayload = pad_for_header_protection(Payload),
@@ -12346,6 +12354,11 @@ spin_bit_enabled(Opts) ->
 %%   bits 4-3 = reserved (0)
 %%   bit 2   = key phase
 %%   bits 1-0 = PN length - 1
+%% RFC 9000 Section 17.1: the PN length covers twice the distance to
+%% the largest packet the peer has acknowledged in the space.
+send_pn_length(Space, PN, #state{loss_state = LossState}) ->
+    quic_packet:pn_length(PN, quic_loss:peer_largest_acked(LossState, Space)).
+
 short_header_first_byte(KeyPhase, PNLen, #state{
     spin_outgoing = Spin, cfg = #conn_cfg{spin_bit_enabled = true}
 }) ->
@@ -12669,17 +12682,17 @@ send_stream_chunk_run(StreamId, Offset, Data, Fin, State0, BytesSentSoFar, Ctx, 
             true -> with_immediate_ack_last(Payloads0);
             false -> Payloads0
         end,
-    FirstByteBase = short_header_first_byte(KeyPhase, 1, State),
+    %% One PN length for the run, the one its last packet needs.
+    FirstByte = short_header_first_byte(
+        KeyPhase, send_pn_length(app, PN0 + length(Payloads) - 1, State), State
+    ),
     Packets =
-        case quic_aead_ctx:protect_run(Cipher, Key, IV, HP, PN0, FirstByteBase, DCID, Payloads) of
+        case quic_aead_ctx:protect_run(Cipher, Key, IV, HP, PN0, FirstByte, DCID, Payloads) of
             {ok, Ps} ->
                 Ps;
             fallback ->
                 {Ps, _} = lists:mapfoldl(
                     fun(Payload, PN) ->
-                        FirstByte = short_header_first_byte(
-                            KeyPhase, quic_packet:pn_length(PN), State
-                        ),
                         {
                             quic_aead:protect_short_packet(
                                 Cipher, Key, IV, HP, PN, FirstByte, DCID, Payload
@@ -14012,12 +14025,16 @@ do_close_stream_deadline(StreamId, ErrorCode, #state{streams = Streams} = State)
     end.
 
 %% Initiate connection close
-initiate_close(Reason, #state{mig = #mig{path_validation_timer = PathTimer}} = State) ->
+initiate_close(
+    Reason, #state{mig = #mig{path_validation_timer = PathTimer, alt_paths = Paths}} = State
+) ->
     %% Cancel path validation timer if active
     cancel_timer(PathTimer),
     State1 = State#state{
         mig = (State#state.mig)#mig{
-            path_validation_timer = undefined, path_validation_token = undefined
+            path_validation_timer = undefined,
+            path_validation_token = undefined,
+            alt_paths = [cancel_probe_timer(P) || P <- Paths]
         }
     },
     CloseFrame = local_close_frame(Reason),
@@ -15124,8 +15141,10 @@ arm_pto_timer(Delay, State) ->
     {Ref, ArmedAt} = start_pto_timer(Delay),
     State#state{pto_timer = Ref, pto_armed_at = ArmedAt}.
 
+%% A doubled PTO can pass the longest timer the runtime arms; the timer
+%% fires then and is re-armed for the rest (pto_due/1).
 start_pto_timer(Delay) ->
-    Ref = erlang:start_timer(Delay, self(), pto_timeout),
+    Ref = erlang:start_timer(min(Delay, ?MAX_TIMER_MS), self(), pto_timeout),
     {Ref, erlang:monotonic_time(millisecond) + Delay}.
 
 %% What a firing PTO timer should do: nothing (flight drained since it
@@ -15882,22 +15901,24 @@ start_path_probe(RemoteAddr, State) ->
     case bind_path_cid(RemoteAddr, State) of
         {ok, State0, DCID, Seq} ->
             ChallengeData = crypto:strong_rand_bytes(8),
-            PathState = #path_state{
-                remote_addr = RemoteAddr,
-                status = validating,
-                challenge_data = ChallengeData,
-                challenge_count = 1,
-                bytes_sent = 0,
-                bytes_received = 0,
-                dcid = DCID,
-                dcid_seq = Seq
-            },
+            PathState = arm_path_probe_timer(
+                #path_state{
+                    remote_addr = RemoteAddr,
+                    status = validating,
+                    challenge_data = ChallengeData,
+                    challenge_count = 1,
+                    bytes_sent = 0,
+                    bytes_received = 0,
+                    dcid = DCID,
+                    dcid_seq = Seq
+                },
+                State0
+            ),
             State1 = State0#state{
                 mig = (State0#state.mig)#mig{
                     alt_paths = [PathState | (State0#state.mig)#mig.alt_paths]
                 }
             },
-            arm_path_probe_timer(PathState, State1),
             {ok, send_path_challenge(RemoteAddr, ChallengeData, DCID, State1), DCID, Seq};
         none ->
             none
@@ -15906,14 +15927,22 @@ start_path_probe(RemoteAddr, State) ->
 %% RFC 9000 Section 8.2.1: a PATH_CHALLENGE that goes unanswered is sent
 %% again. The challenge data identifies the attempt, so a timer for one
 %% that was answered or replaced finds nothing.
-arm_path_probe_timer(#path_state{remote_addr = Addr, challenge_data = Data}, State) ->
-    erlang:send_after(path_validation_timeout(State), self(), {path_probe_timeout, Addr, Data}),
-    ok.
+arm_path_probe_timer(#path_state{remote_addr = Addr, challenge_data = Data} = Path0, State) ->
+    Path = cancel_probe_timer(Path0),
+    Ref = erlang:send_after(
+        path_validation_timeout(State), self(), {path_probe_timeout, Addr, Data}
+    ),
+    Path#path_state{probe_timer = Ref}.
+
+%% A path leaving validation takes no resend timer with it.
+cancel_probe_timer(#path_state{probe_timer = Ref} = Path) ->
+    cancel_timer(Ref),
+    Path#path_state{probe_timer = undefined}.
 
 path_validation_timeout(#state{loss_state = undefined}) ->
     3000;
 path_validation_timeout(#state{loss_state = LossState}) ->
-    3 * quic_loss:get_pto(LossState, app).
+    3 * quic_loss:base_pto(LossState).
 
 handle_path_probe_timeout(Addr, Data, #state{mig = #mig{alt_paths = Paths}} = State) ->
     case lists:keytake(Addr, #path_state.remote_addr, Paths) of
@@ -15929,16 +15958,20 @@ handle_path_probe_timeout(Addr, Data, #state{mig = #mig{alt_paths = Paths}} = St
 retry_path_probe(#path_state{challenge_count = Count, dcid = DCID} = Path0, Others, State0) when
     Count < 3; DCID =:= State0#state.dcid
 ->
-    Path = Path0#path_state{
-        challenge_data = crypto:strong_rand_bytes(8), challenge_count = Count + 1
-    },
+    Path = arm_path_probe_timer(
+        Path0#path_state{
+            challenge_data = crypto:strong_rand_bytes(8), challenge_count = Count + 1
+        },
+        State0
+    ),
     State = State0#state{mig = (State0#state.mig)#mig{alt_paths = [Path | Others]}},
-    arm_path_probe_timer(Path, State),
     send_path_challenge_to_addr(
         Path#path_state.remote_addr, Path#path_state.challenge_data, Path#path_state.dcid, State
     );
 retry_path_probe(Path, Others, State) ->
-    retire_abandoned_path_cid(Path, State#state{mig = (State#state.mig)#mig{alt_paths = Others}}).
+    retire_abandoned_path_cid(
+        cancel_probe_timer(Path), State#state{mig = (State#state.mig)#mig{alt_paths = Others}}
+    ).
 
 %% Take a peer CID for a path, keyed by its address so the same path never
 %% binds twice.
@@ -15982,16 +16015,16 @@ retire_abandoned_path_cid(_PathState, State) ->
 retire_replaced_dcid(Same, Same, State) -> State;
 retire_replaced_dcid(OldDCID, _NewDCID, State) -> retire_path_cid(OldDCID, State).
 
-%% Retire a CID a path has stopped using, announce it and drop the entry.
-%% RFC 9000 Section 5.1.2: a CID we will not use again is retired rather
-%% than left outstanding against the peer's limit.
+%% Retire a CID a path has stopped using and announce it; the entry goes
+%% once the peer acknowledges that. RFC 9000 Section 5.1.2: a CID we will
+%% not use again is retired rather than left outstanding against the
+%% peer's limit.
 retire_path_cid(undefined, State) ->
     State;
 retire_path_cid(CID, #state{cid_pool_state = Pool} = State) ->
     case quic_cid:retire_peer(Pool, CID) of
         {ok, Pool1, SeqNum} ->
-            State1 = send_retire_connection_ids([SeqNum], State#state{cid_pool_state = Pool1}),
-            prune_retired_peer_cids(State1);
+            send_retire_connection_ids([SeqNum], State#state{cid_pool_state = Pool1});
         not_found ->
             State
     end.
@@ -16034,7 +16067,7 @@ send_path_challenge(
 
             %% Get packet number and key phase
             PN = PNSpace#pn_space.next_pn,
-            PNLen = quic_packet:pn_length(PN),
+            PNLen = send_pn_length(app, PN, State),
             Room = path_room({IP, Port}, Via, State),
             PaddedPayload = pad_for_path_validation(Payload, DCID, PNLen, Room),
             KeyPhase = get_current_key_phase(State),
@@ -16199,7 +16232,11 @@ with_alt_path(Path, Others, #state{mig = Mig} = State) ->
 %% The latest probed paths are kept; the least recently probed is dropped.
 keep_probed_path(Path, Others, State) ->
     {Kept, Dropped} = lists:split(min(length(Others), ?MAX_PROBED_PATHS - 1), Others),
-    lists:foldl(fun retire_abandoned_path_cid/2, with_alt_path(Path, Kept, State), Dropped).
+    lists:foldl(
+        fun(P, S) -> retire_abandoned_path_cid(cancel_probe_timer(P), S) end,
+        with_alt_path(Path, Kept, State),
+        Dropped
+    ).
 
 probe_cid_for(Addr, Via, State) ->
     case Via =:= current_via(State) of
@@ -16248,7 +16285,7 @@ send_path_frames(
                 end,
             Payload = iolist_to_binary([quic_frame:encode(F) || F <- Frames]),
             PN = PNSpace#pn_space.next_pn,
-            PNLen = quic_packet:pn_length(PN),
+            PNLen = send_pn_length(app, PN, State),
             Room = path_room({IP, Port}, Via, State),
             PaddedPayload = pad_for_path_validation(Payload, DCID, PNLen, Room),
             KeyPhase = get_current_key_phase(State),
@@ -16818,8 +16855,11 @@ initiate_peer_path_validation(NewAddr, Via, IsNATRebinding, DataSize, State0) ->
         ->
             %% The peer already answered our challenge on this path.
             State1 = State0#state{mig = (State0#state.mig)#mig{alt_paths = Others}},
-            handle_peer_path_validated(Probed#path_state{via = Via}, State1);
-        {[#path_state{dcid = D, dcid_seq = Q} | _], Others} when D =/= undefined ->
+            handle_peer_path_validated(
+                (cancel_probe_timer(Probed))#path_state{via = Via}, State1
+            );
+        {[#path_state{dcid = D, dcid_seq = Q} = Probed | _], Others} when D =/= undefined ->
+            _ = cancel_probe_timer(Probed),
             State1 = State0#state{mig = (State0#state.mig)#mig{alt_paths = Others}},
             start_peer_path_validation(NewAddr, Via, IsNATRebinding, DataSize, D, Q, State1);
         _ ->
@@ -16980,7 +17020,7 @@ path_validation_deadline(#state{loss_state = undefined}) ->
 path_validation_deadline(#state{loss_state = LossState}) ->
     3 *
         max(
-            quic_loss:get_pto(LossState, app),
+            quic_loss:base_pto(LossState),
             quic_loss:initial_path_pto(LossState, ?K_INITIAL_RTT)
         ).
 
@@ -17127,7 +17167,7 @@ handle_alt_path_response(ResponseData, State) ->
             case find_path_by_challenge(ResponseData, (State#state.mig)#mig.alt_paths) of
                 {ok, PathState, OtherPaths} ->
                     %% Mark path as validated
-                    ValidatedPath = PathState#path_state{
+                    ValidatedPath = (cancel_probe_timer(PathState))#path_state{
                         status = validated,
                         challenge_data = undefined
                     },
@@ -17474,6 +17514,13 @@ add_peer_connection_id(SeqNum, RetirePrior, CID, ResetToken, #state{cid_pool_sta
                 <<"active_connection_id_limit exceeded">>,
                 State
             );
+        {error, retire_limit_exceeded} ->
+            %% RFC 9000 Section 5.1.2
+            close_with_transport_error(
+                ?QUIC_CONNECTION_ID_LIMIT_ERROR,
+                <<"too many unacknowledged RETIRE_CONNECTION_ID">>,
+                State
+            );
         {ok, NewPool, ToRetire} ->
             %% RFC 9000 §5.1.2: if the CID we are sending with is among
             %% the retired ones, switch to an active CID BEFORE retiring.
@@ -17482,10 +17529,8 @@ add_peer_connection_id(SeqNum, RetirePrior, CID, ResetToken, #state{cid_pool_sta
             %% whose token we discarded with the pruned pool entry - the
             %% connection goes irrecoverably deaf.
             State0 = replace_retired_dcid(State#state{cid_pool_state = NewPool}),
-            %% Announce the retirements, then drop the entries so the pool
-            %% cannot grow without bound.
-            State1 = send_retire_connection_ids(ToRetire, State0),
-            prune_retired_peer_cids(State1)
+            %% The entries go once the peer acknowledges their retirement.
+            send_retire_connection_ids(ToRetire, State0)
     end.
 
 replace_retired_dcid(#state{cid_pool_state = Pool, dcid = DCID} = State) ->
@@ -17497,8 +17542,16 @@ replace_retired_dcid(#state{cid_pool_state = Pool, dcid = DCID} = State) ->
             State
     end.
 
-prune_retired_peer_cids(#state{cid_pool_state = Pool} = State) ->
-    State#state{cid_pool_state = quic_cid:prune_retired_peer(Pool)}.
+%% Drop the peer CIDs whose RETIRE_CONNECTION_ID was acknowledged, late
+%% acknowledgements included.
+prune_retired_peer_cids(AckedPackets, LateAcked, #state{cid_pool_state = Pool} = State) ->
+    case
+        [S || #sent_packet{frames = Fs} <- AckedPackets, {retire_connection_id, S} <- Fs] ++
+            [S || Fs <- LateAcked, {retire_connection_id, S} <- Fs]
+    of
+        [] -> State;
+        Seqs -> State#state{cid_pool_state = quic_cid:prune_retired_peer(Pool, Seqs)}
+    end.
 
 %% RFC 9000 Section 19.16: one RETIRE_CONNECTION_ID per retired sequence.
 send_retire_connection_ids(SeqNums, State) ->
@@ -17757,16 +17810,17 @@ apply_peer_transport_params(TransportParams, State) ->
                 ?QUIC_LOG_META
             ),
             ReasonBin = tp_reason_to_binary(Reason),
+            Code = tp_error_code(Reason),
             %% Mark the violation. `maybe_emit_pending_close/1' picks this up
             %% after the server flight so the peer has handshake keys to
             %% decrypt the CLOSE. The `{pending_close, ...}' tag is distinct
             %% from `{transport, ...}' so check_state_transition does not
             %% move us to draining before the flight is sent.
-            State#state{
-                close_reason =
-                    {pending_close, transport, ?QUIC_TRANSPORT_PARAMETER_ERROR, ReasonBin}
-            }
+            State#state{close_reason = {pending_close, transport, Code, ReasonBin}}
     end.
+
+tp_error_code({version_negotiation_error, _}) -> ?QUIC_VERSION_NEGOTIATION_ERROR;
+tp_error_code(_) -> ?QUIC_TRANSPORT_PARAMETER_ERROR.
 
 %% The peer's transport parameters from a parsed ClientHello or
 %% EncryptedExtensions, or why there are none.
@@ -17790,7 +17844,7 @@ validate_peer_transport_params(TransportParams, State) ->
             Error
     end.
 
-validate_role_specific_params(TransportParams, #state{cfg = #conn_cfg{role = server}}) ->
+validate_role_specific_params(TransportParams, #state{cfg = #conn_cfg{role = server}} = State) ->
     %% Per RFC 9000 Section 18.2, these parameters MUST NOT be sent by a client.
     ServerOnly = [
         original_dcid,
@@ -17799,11 +17853,38 @@ validate_role_specific_params(TransportParams, #state{cfg = #conn_cfg{role = ser
         stateless_reset_token
     ],
     case [K || K <- ServerOnly, maps:is_key(K, TransportParams)] of
-        [] -> ok;
+        [] -> validate_version_information(TransportParams, State);
         [Forbidden | _] -> {error, {forbidden_client_param, Forbidden}}
     end;
-validate_role_specific_params(_TransportParams, #state{cfg = #conn_cfg{role = client}}) ->
-    ok.
+validate_role_specific_params(TransportParams, #state{cfg = #conn_cfg{role = client}} = State) ->
+    validate_version_information(TransportParams, State).
+
+%% RFC 9368 Section 4: the peer's Chosen Version must be the version in use.
+validate_version_information(TP, #state{cfg = #conn_cfg{role = server}} = State) ->
+    case maps:get(version_information, TP, undefined) of
+        undefined ->
+            ok;
+        {Chosen, Available} ->
+            case {lists:member(Chosen, Available), (Chosen =:= first_flight_version(State))} of
+                {false, _} -> {error, {transport_parameter_error, version_information}};
+                {true, false} -> {error, {version_negotiation_error, Chosen}};
+                {true, true} -> ok
+            end
+    end;
+validate_version_information(TP, #state{cfg = #conn_cfg{supported_versions = Ours}} = State) ->
+    case maps:get(version_information, TP, undefined) of
+        undefined ->
+            ok;
+        {Chosen, _Available} ->
+            case lists:member(Chosen, Ours) andalso (Chosen =:= State#state.version) of
+                true -> ok;
+                false -> {error, {version_negotiation_error, Chosen}}
+            end
+    end.
+
+%% The version of the client's first flight, from before any compatible switch.
+first_flight_version(#state{hs = #hs{initial_keys_alt = {V, _}}}) -> V;
+first_flight_version(#state{version = V}) -> V.
 
 tp_reason_to_binary(Reason) ->
     list_to_binary(io_lib:format("~p", [Reason])).
@@ -18020,7 +18101,7 @@ pmtu_probe_payload(ProbeSize, Frames, PN, #state{dcid = DCID} = State) ->
     EncodedFrames = <<Immediate/binary, (encode_pmtu_frames(Frames))/binary>>,
     %% Account for: header (1 + DCID), PN (1-4), auth tag (16)
     HeaderLen = 1 + byte_size(DCID),
-    CurrentSize = HeaderLen + quic_packet:pn_length(PN) + byte_size(EncodedFrames) + 16,
+    CurrentSize = HeaderLen + send_pn_length(app, PN, State) + byte_size(EncodedFrames) + 16,
     ExtraPadding = max(0, ProbeSize - CurrentSize),
     Tracked =
         case Immediate of

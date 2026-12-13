@@ -263,11 +263,12 @@ store_issued(Tab, #session_ticket{ticket = Identity} = Ticket) ->
         1 -> cleanup_expired(Tab, Now);
         _ -> ok
     end,
-    case ets:info(Tab, size) >= ?MAX_TICKETS of
-        true -> evict_one(Tab);
-        false -> ok
-    end,
-    ets:insert(Tab, {Identity, Ticket, Now}).
+    true = ets:insert(Tab, {Identity, Ticket, Now}),
+    %% Insert first: of concurrent stores, each sees the others' entries.
+    case ets:info(Tab, size) > ?MAX_TICKETS of
+        true -> trim(Tab, Now);
+        false -> true
+    end.
 
 %% @doc Look an issued ticket up, dropping it if expired.
 -spec lookup_issued(ets:table(), binary()) -> {ok, session_ticket()} | error.
@@ -299,8 +300,15 @@ cleanup_expired(Tab, Now) ->
         {{'_', '_', '$1'}, [{'<', '$1', {const, Now - ?TICKET_TTL_MS}}], [true]}
     ]).
 
-evict_one(Tab) ->
-    case ets:first(Tab) of
-        '$end_of_table' -> ok;
-        Key -> ets:delete(Tab, Key)
+%% Over the limit: drop the expired tickets, then the oldest down to 90%.
+trim(Tab, Now) ->
+    _ = cleanup_expired(Tab, Now),
+    case ets:info(Tab, size) of
+        Size when Size > ?MAX_TICKETS ->
+            Excess = Size - ?MAX_TICKETS * 9 div 10,
+            ByAge = lists:sort(ets:foldl(fun({K, _, At}, Acc) -> [{At, K} | Acc] end, [], Tab)),
+            lists:foreach(fun({_, K}) -> ets:delete(Tab, K) end, lists:sublist(ByAge, Excess)),
+            true;
+        _ ->
+            true
     end.

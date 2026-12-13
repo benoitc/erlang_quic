@@ -86,8 +86,10 @@ lookup(NodeName, Host) ->
     end.
 
 %% @doc List all nodes via DNS SRV query.
+%% Names come from DNS, so they are returned as "name@host" strings, not
+%% atoms.
 -spec list_nodes(Host :: string()) ->
-    {ok, [{atom(), inet:port_number()}]}
+    {ok, [{string(), inet:port_number()}]}
     | {error, term()}.
 list_nodes(_Host) ->
     Domain = get_domain(),
@@ -255,7 +257,7 @@ target_to_node(Target) ->
     %% Extract first part as node name, rest as host
     case string:tokens(Host, ".") of
         [Name | HostParts] ->
-            list_to_atom(Name ++ "@" ++ string:join(HostParts, "."));
+            Name ++ "@" ++ string:join(HostParts, ".");
         _ ->
-            list_to_atom(Host)
+            Host
     end.

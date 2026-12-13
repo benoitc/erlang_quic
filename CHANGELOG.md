@@ -11,6 +11,18 @@ All notable changes to this project will be documented in this file.
   without taking over `sni_callback` to see the name.
 
 ### Changed
+- `quic_h3:get_peer_settings/1` keeps the settings this library knows
+  and at most 32 others, leaving out the reserved identifiers that
+  RFC 9114 Section 7.2.4.1 has peers send to be ignored. It used to keep
+  every identifier the peer sent.
+- Breaking: `quic_discovery_dns:list_nodes/1` returns node names as
+  `"name@host"` strings instead of atoms. It made an atom of every name
+  in the DNS answers, and atoms are never freed. A custom discovery
+  module's `list_nodes/1` may now return either form.
+- A distribution listener accepts at most 1024 connections at once,
+  set with the new `max_connections` distribution option (a positive
+  integer or `infinity`). It used to accept any number, also from
+  peers that never completed the distribution handshake.
 - Datagrams from concurrent `quic:send_datagram/2` calls share packets.
   Each used to leave in a packet of its own, so a burst of small
   datagrams met as many chances of loss as it had datagrams, and each
@@ -46,8 +58,123 @@ All notable changes to this project will be documented in this file.
   a process it handed the stream to, registered for the stream with
   `set_stream_handler/3,4`; that process is told of a reset or
   STOP_SENDING, as before (RFC 9114 Section 4.1.1).
+- The probe timeout no longer stops growing at 5 seconds. It doubles on
+  each expiration as RFC 9002 Section 6.2.1 requires, so a long loss
+  streak backs off further and the idle timeout bounds how long
+  recovery can last. The timers that wait three probe timeouts
+  (draining after a close, discarding old keys, validating a path) use
+  the probe timeout without its backoff, so they no longer grow after
+  a loss streak.
 
 ### Fixed
+- An HTTP/3 server connection that crashed left the handlers of its
+  requests running, with no connection left to answer on. They are now
+  stopped with exit reason `{shutdown, connection_closed}`, as when the
+  client closes the connection; a handler registered for its stream
+  with `set_stream_handler/3,4` keeps running.
+- An HTTP/3 client closed the connection with H3_ID_ERROR when a push
+  stream arrived before its PUSH_PROMISE, which the network can reorder
+  (RFC 9114 Section 4.6). The stream is now held until the promise
+  comes, then read. What it holds counts against the client's
+  `max_buffered_body`, which `quic_h3:connect/3` now takes; past it the
+  connection is closed with H3_EXCESSIVE_LOAD.
+- HTTP/3 datagrams that arrived for a stream whose peer had already
+  ended its side were still delivered to the application. They are now
+  dropped, as RFC 9297 Section 2.1 requires.
+- An HTTP/3 client checked its own SETTINGS_ENABLE_CONNECT_PROTOCOL
+  before sending an extended CONNECT (one with `:protocol`, as for
+  WebSocket), not the server's: it sent the request to servers that had
+  not enabled it, which then refused it, and refused to send it to those
+  that had when it had not set the option itself. The client now
+  follows the server's setting (RFC 8441 Section 3, RFC 9220 Section 3).
+- An HTTP/3 server refused a plain CONNECT request with H3_MESSAGE_ERROR
+  unless the client had sent SETTINGS_ENABLE_CONNECT_PROTOCOL, and a
+  client would not send one to a server that had not. CONNECT needs no
+  setting (RFC 9114 Section 4.4); the setting only allows the
+  `:protocol` of extended CONNECT (RFC 8441 Section 3), and plain
+  CONNECT now goes through on both sides.
+- An HTTP/3 client read a bidirectional stream the server opened as if
+  it were a request stream of its own. HTTP/3 has no such streams, and
+  the client now closes the connection with H3_STREAM_CREATION_ERROR,
+  unless its `stream_type_handler` claims the stream (RFC 9114 Section
+  6.1).
+- An HTTP/3 server that sent GOAWAY still served requests the client
+  opened at or above the identifier it named, and the identifier was
+  always 4, whatever requests it had taken. The GOAWAY now names the
+  stream after the last request accepted, or 0 when there was none, and
+  a later request at or above it is reset with H3_REQUEST_REJECTED
+  without reaching the application, so the client knows it can retry it
+  elsewhere (RFC 9114 Section 5.2). WebTransport streams are not
+  refused.
+- An HTTP/3 connection held the start of each incomplete frame,
+  other than DATA, until the rest arrived, up to 1 MiB per stream with no
+  limit across streams. These bytes now count against
+  `max_buffered_body` with the rest of what the connection holds: a
+  request or push stream that would pass it is reset with
+  H3_EXCESSIVE_LOAD, and on the control stream the connection is closed
+  with that code.
+- A SETTINGS, GOAWAY, CANCEL_PUSH or MAX_PUSH_ID frame on a request or
+  push stream was read in full before being refused, and a malformed one
+  was refused with the wrong error code: a peer could make the
+  connection hold up to 1 MiB per stream for a frame it would never
+  accept. Such a frame, and a PUSH_PROMISE sent to a server or on a push
+  stream, is now refused with H3_FRAME_UNEXPECTED as soon as its type is
+  read (RFC 9114 Sections 4.1, 7.2.3 to 7.2.7).
+- HTTP/3 ignored a QPACK Section Acknowledgment for a stream with no
+  field section waiting for one. RFC 9204 Section 4.4.1 makes it a
+  connection error, and the connection is now closed with
+  QPACK_DECODER_STREAM_ERROR.
+- HTTP/3 accepted QPACK field sections that no conforming encoder
+  produces: a Required Insert Count encoded out of range or standing for
+  zero, a Base below zero, or a reference to a dynamic table entry at or
+  past the section's Required Insert Count. Such a section could decode
+  to fields other than the ones the peer meant. The connection is now
+  closed with QPACK_DECOMPRESSION_FAILED (RFC 9204 Sections 2.2.3,
+  4.5.1.1 and 4.5.1.2).
+- A client sent its owner a `{session_ticket, Ticket}` message for every
+  NewSessionTicket the server sent, also while the owner was behind
+  with its mailbox, and a server may send any number of them (RFC 9846
+  Section 4.7.1). While the owner has more than `max_owner_queue`
+  messages waiting, a ticket is now only kept by the connection.
+- Every distribution handshake, including one a peer never completed,
+  logged several messages at info level, and a controller logged one
+  more when it passed on early data. They are now debug reports.
+- When an `sni_callback`, `psk_callback` or `alpn_handler` crashed, or
+  a server failed to build its handshake flight, the log event carried
+  the stack trace with the arguments of every call, which could include
+  private keys and PSKs, and the error in full. It now shows each
+  call's arity instead of its arguments, and for the certificate and
+  PSK paths only the kind of error. The result of an `sni_callback` or
+  `alpn_handler` that refused a connection is logged with its secrets
+  redacted.
+- A distribution user stream granted the sending node credit however
+  far behind the process reading it was, so everything sent on it
+  could pile up in that process's mailbox. Credit now waits while the
+  reader has more than 1000 messages queued, and the sender is held
+  back one stream window later.
+- With `socket_backend => socket`, the number of messages a connection
+  could have waiting before incoming datagrams were dropped grew with
+  its flow-control window, so a distribution connection, with its
+  256 MiB window, could hold over 200 000 of them. It is now at most
+  16384.
+- A distribution connection kept every byte a peer sent before the
+  distribution handshake had checked its cookie, with no limit. It is
+  now closed once more than 64 KiB waits there; handshake messages are
+  far smaller.
+- A distribution listener without an `auth_callback` that names the
+  node made an atom of the node name a connecting peer announced,
+  before the cookie had been checked. Atoms are never freed, so
+  connections from peers that did not know the cookie kept growing
+  the atom table. The announced name is no longer kept; the peer is
+  named once the distribution handshake has completed.
+- A client offered the ticket passed in `session_ticket` to whatever
+  server it connected to, also one with another name, and with an ALPN
+  or cipher suites the ticket was not issued for. RFC 9846 Section
+  4.7.1 allows resuming only with the server name of the original
+  connection and a cipher suite of the same hash. The ticket is now
+  offered only when the server name matches, its ALPN is among those
+  offered and one of the offered suites has its hash; otherwise the
+  connection makes a full handshake.
 - `quic:set_stream_flow_control(Conn, StreamId, manual)` on a stream
   that had already received data counted every byte delivered so far
   as not yet consumed. The connection then held back credit for all its
@@ -155,6 +282,57 @@ All notable changes to this project will be documented in this file.
   small pieces could make one connection hold many times the limit.
   Each held piece is now counted with the cost of keeping it, as the
   request body buffer already was.
+- A connection logged a warning for every short-header packet with the
+  fixed bit cleared, which anyone who knows a connection ID can send at
+  line rate (RFC 9000 Section 17.3.1). It is now logged at debug, as are
+  a failed UDP send, a PMTU black hole, a compatible version switch and
+  each connection a listener accepts.
+- A server went on with a handshake whose ClientHello asked for TLS
+  middlebox compatibility mode (a non-empty legacy_session_id), which
+  has no use in QUIC. It now closes the connection with
+  PROTOCOL_VIOLATION (RFC 9001 Section 8.4).
+- The version_information transport parameter was not checked. A
+  malformed one (a length that is not a multiple of four, or a version
+  of zero) was accepted, and neither side checked the peer's Chosen
+  Version, so a forged long header Version field could steer the
+  connection to another version unnoticed. A malformed parameter, or a
+  client's Chosen Version missing from its Available Versions, now
+  closes with TRANSPORT_PARAMETER_ERROR. A server closes with
+  VERSION_NEGOTIATION_ERROR when the client's Chosen Version is not the
+  version of its first packets, and a client when the server's is not
+  one it offered or not the version in use (RFC 9368 Section 4).
+- The packet number length was chosen from the packet number alone,
+  not from its distance to the largest packet the peer had
+  acknowledged. Packets 128 to 255 of a space with nothing yet
+  acknowledged went out with one byte, too few for the peer to recover
+  the number reliably, and later packets carried more bytes than
+  needed. The length now covers more than twice that distance (RFC 9000
+  Section 17.1 and Appendix A.2, with erratum 9281). A stale build of
+  the optional crypto NIF no longer loads; rebuild it with
+  `QUIC_BUILD_NIF=1`, or quic uses the Erlang path.
+- A rise in the ECN-CE count of a peer's ACK_ECN frame was taken as
+  congestion and cut the congestion window, although quic never marks
+  its packets as ECN-capable and so cannot validate those counts. A
+  peer could shrink the window at will by reporting them. ECN counts
+  are now ignored (RFC 9000 Section 13.4.2.1, RFC 9002 Section 7.1).
+- Retired peer connection IDs were forgotten as soon as their
+  RETIRE_CONNECTION_ID was sent, so nothing bounded how many such
+  frames could wait for acknowledgement, and a peer that kept asking
+  for retirements could fill the control queue and see the connection
+  close with INTERNAL_ERROR. A retired connection ID is now kept until
+  the peer acknowledges its retirement, a repeated NEW_CONNECTION_ID
+  for it is ignored, and more than twice `active_connection_id_limit`
+  retirements awaiting acknowledgement close the connection with
+  CONNECTION_ID_LIMIT_ERROR (RFC 9000 Section 5.1.2).
+- Each PATH_CHALLENGE a client sent to probe a new path left a timer
+  running after the path was validated, given up, dropped or the
+  connection closed. The timer is now cancelled when the path leaves
+  validation (RFC 9000 Section 8.2.1).
+- A server whose table of issued session tickets was full dropped an
+  arbitrary ticket for each new one, often one just issued, and with
+  several listeners in a pool storing at once the table could grow past
+  its limit and stay there. A full table now drops expired tickets and
+  then the oldest ones, down to 90% of the limit.
 
 ## [3.3.2] - 2026-11-23
 

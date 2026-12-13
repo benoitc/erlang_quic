@@ -107,8 +107,12 @@ names(Host) ->
         {ok, Nodes} ->
             %% Convert to expected format
             Names = lists:map(
-                fun({NodeAtom, Port}) ->
-                    NodeStr = atom_to_list(NodeAtom),
+                fun({Node, Port}) ->
+                    NodeStr =
+                        case is_atom(Node) of
+                            true -> atom_to_list(Node);
+                            false -> Node
+                        end,
                     Name =
                         case string:tokens(NodeStr, "@") of
                             [N, _] -> N;

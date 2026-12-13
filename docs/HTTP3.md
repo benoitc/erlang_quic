@@ -47,6 +47,7 @@ Establish an HTTP/3 connection to a server.
 | `quic_opts` | map | - | Additional QUIC options |
 | `notify_streams_available` | boolean | `false` | After a request refused with `{error, stream_limit}`, send `{streams_available, bidi}` once one would open again |
 | `qpack_never_indexed` | boolean | `false` | Deliver a field the server sent as a never-indexed literal as `{Name, Value, never_indexed}`; see [Never-indexed fields](#never-indexed-fields) |
+| `max_buffered_body` | integer | 16 MiB | Bytes held across the connection's streams: partial frames, and push streams that arrive before their PUSH_PROMISE. A stream whose partial frame would pass it is reset with `H3_EXCESSIVE_LOAD`; push streams waiting for their promise past it close the connection with that code |
 
 **Example:**
 

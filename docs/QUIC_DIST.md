@@ -543,6 +543,7 @@ falling back to a default.
 | `max_stream_data_bidi_local` | integer | 524288 | Stream flow control limit, streams we open (bytes) |
 | `max_stream_data_bidi_remote` | integer | 524288 | Stream flow control limit, peer-opened streams (bytes) |
 | `max_stream_data_uni` | integer | 524288 | Stream flow control limit, unidirectional (bytes) |
+| `max_connections` | integer \| `infinity` | 1024 | Connections the distribution listener accepts at once; a positive integer or `infinity`, anything else fails `listen` with `{bad_config, {max_connections, Value}}` |
 
 ### Extension Hooks
 
@@ -662,6 +663,10 @@ register(NodeName, Port, State) ->
 list_nodes(Host) ->
     {ok, [{'node1@host1', 4433}]}.
 ```
+
+`list_nodes/1` can name a node with an atom or a `"name@host"` string.
+Return strings for names read from outside the node, such as DNS
+answers, since atoms are never freed.
 
 ## 0-RTT Session Resumption
 

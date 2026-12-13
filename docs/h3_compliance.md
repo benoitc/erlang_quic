@@ -152,6 +152,7 @@ depends on these primitives.
 
 | Section | Requirement | Test |
 |---|---|---|
+| §3 | A server processes no request that arrived as early data until the handshake completes (technique 2); it does not answer 425 | `quic_h3_request_handler_tests:request_in_early_data_waits_for_the_handshake_test_` ✓ |
 | §4 | A client does not send an unsafe method, or one it does not know, as early data: the request waits for the handshake | `quic_h3_early_data_tests:unsafe_request_waits_for_the_handshake_test_` ✓ |
 | §4 | Safe methods (GET, HEAD, OPTIONS) are sent as early data | `quic_h3_early_data_tests:safe_requests_are_sent_early_test_` ✓ |
 | §4 | The caller can send any request as early data with `early_data => true` | `quic_h3_early_data_tests:unsafe_request_with_early_data_option_is_sent_test_` ✓ |

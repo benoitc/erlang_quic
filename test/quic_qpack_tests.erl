@@ -172,6 +172,66 @@ decode_ric_wraparound_test() ->
     %% back to RIC=9 ((9 rem 4)+1 = 2).
     ?assertEqual(9, quic_qpack_prefix:decode_ric(2, 2, 10)).
 
+%% Invalid prefixes are QPACK_DECOMPRESSION_FAILED (RFC 9204 Sections
+%% 4.5.1.1, 4.5.1.2 and 2.2.3). The decoder below advertised 128 bytes,
+%% so MaxEntries is 4 and FullRange 8.
+-define(BAD_PREFIX(Reason), {error, {qpack_decompression_failed, Reason}}).
+
+encoded_insert_count_above_full_range_is_refused_test() ->
+    D = quic_qpack:new(#{max_allowed_capacity => 128}),
+    ?assertEqual(
+        ?BAD_PREFIX(invalid_required_insert_count), element(1, quic_qpack:decode(<<9, 0>>, D))
+    ),
+    ?assertEqual(7, quic_qpack_prefix:decode_ric(8, 4, 7)).
+
+wrapped_insert_count_below_full_range_is_refused_test() ->
+    %% 0 inserts: MaxValue 4, so 6 decodes to 5, above it, and cannot
+    %% have wrapped.
+    D = quic_qpack:new(#{max_allowed_capacity => 128}),
+    ?assertEqual(
+        ?BAD_PREFIX(invalid_required_insert_count), element(1, quic_qpack:decode(<<6, 0>>, D))
+    ),
+    ?assertEqual({blocked, 4}, element(1, quic_qpack:decode(<<5, 0>>, D))).
+
+encoded_insert_count_for_zero_is_refused_test() ->
+    D = quic_qpack:new(#{max_allowed_capacity => 128}),
+    ?assertEqual(
+        ?BAD_PREFIX(invalid_required_insert_count), element(1, quic_qpack:decode(<<1, 0>>, D))
+    ),
+    ?assertEqual({ok, []}, element(1, quic_qpack:decode(<<0, 0>>, D))).
+
+sign_bit_base_below_zero_is_refused_test() ->
+    D = decoder_with([{<<"x-a">>, <<"1">>}]),
+    %% Required Insert Count 1 is encoded as 2; Sign 1 with Delta Base 1
+    %% puts the Base at -1, with Delta Base 0 at 0.
+    ?assertEqual(?BAD_PREFIX(negative_base), element(1, quic_qpack:decode(<<2, 16#81>>, D))),
+    ?assertEqual({ok, []}, element(1, quic_qpack:decode(<<2, 16#80>>, D))).
+
+reference_at_or_above_required_insert_count_is_refused_test() ->
+    A = {<<"x-a">>, <<"1">>},
+    D = decoder_with([A, {<<"x-b">>, <<"2">>}]),
+    %% Required Insert Count 1, Base 2: relative index 0 is entry 1, which
+    %% the count does not cover; relative index 1 is entry 0.
+    ?assertEqual(
+        {error, {invalid_dynamic_index, 1}}, element(1, quic_qpack:decode(<<2, 1, 16#80>>, D))
+    ),
+    ?assertEqual({ok, [A]}, element(1, quic_qpack:decode(<<2, 1, 16#81>>, D))),
+    %% the same through a post-Base index: Base 0, post-Base index 1
+    ?assertEqual(
+        {error, {invalid_dynamic_index, 1}},
+        element(1, quic_qpack:decode(<<2, 16#80, 16#11>>, D))
+    ),
+    ?assertEqual({ok, [A]}, element(1, quic_qpack:decode(<<2, 16#80, 16#10>>, D))).
+
+%% A decoder whose table holds Fields, inserted by the peer's encoder.
+decoder_with(Fields) ->
+    E0 = quic_qpack:new(#{max_dynamic_size => 4096}),
+    {_, E1} = quic_qpack:encode(Fields, E0),
+    D0 = quic_qpack:new(#{max_dynamic_size => 4096}),
+    {ok, D1} = quic_qpack:process_encoder_instructions(quic_qpack:get_encoder_instructions(E1), D0),
+    ?assertEqual(length(Fields), quic_qpack:get_insert_count(D1)),
+    D1.
+
 %%====================================================================
 %% Literal Header Tests
 %%====================================================================
@@ -530,6 +590,18 @@ insert_count_increment_zero_rejected_test() ->
     State = quic_qpack:new(),
     ?assertMatch({error, _}, quic_qpack:process_decoder_instructions(Instruction, State)).
 
+%% RFC 9204 §4.4.3: an increment past the inserts the encoder made is a
+%% decoder-stream error.
+insert_count_increment_beyond_inserts_rejected_test() ->
+    Increment = quic_qpack:encode_insert_count_increment(1),
+    ?assertMatch(
+        {error, {invalid_increment, 1, 0}},
+        quic_qpack:process_decoder_instructions(Increment, quic_qpack:new())
+    ),
+    E0 = quic_qpack:new(#{max_dynamic_size => 4096}),
+    {_, E1} = quic_qpack:encode([{<<"x-custom">>, <<"value">>}], E0),
+    ?assertMatch({ok, _}, quic_qpack:process_decoder_instructions(Increment, E1)).
+
 %% RFC 7541 §5.2: EOS symbol or over-long padding must be rejected on decode.
 huffman_invalid_eos_rejected_test() ->
     %% Build a literal with huffman flag=1 but with an EOS-only encoded byte
@@ -779,6 +851,21 @@ section_ack_skips_static_sections_test() ->
     ?assertEqual(
         {ok, Untracked},
         quic_qpack:process_decoder_instructions(quic_qpack:encode_section_ack(4), Tracked)
+    ).
+
+%% RFC 9204 §4.4.1: an acknowledgment with no section outstanding on the
+%% stream is a decoder stream error.
+section_ack_with_nothing_outstanding_is_refused_test() ->
+    H = [{<<"x-custom">>, <<"value">>}],
+    {_, E1} = quic_qpack:encode(H, 4, encoder_with_acked_entry(H)),
+    Ack = quic_qpack:encode_section_ack(4),
+    {ok, E2} = quic_qpack:process_decoder_instructions(Ack, E1),
+    ?assertEqual(
+        {error, {unexpected_section_ack, 4}}, quic_qpack:process_decoder_instructions(Ack, E2)
+    ),
+    ?assertEqual(
+        {error, {unexpected_section_ack, 8}},
+        quic_qpack:process_decoder_instructions(quic_qpack:encode_section_ack(8), E1)
     ).
 
 %% A stream that is over is forgotten without an acknowledgment.

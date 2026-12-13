@@ -33,6 +33,7 @@
 -module(quic_dist_controller).
 -behaviour(gen_statem).
 
+-include("quic.hrl").
 -include("quic_dist.hrl").
 -include_lib("kernel/include/net_address.hrl").
 -include_lib("kernel/include/logger.hrl").
@@ -608,15 +609,10 @@ init_state(EventType, Event, State) ->
     handle_common_event(EventType, Event, init_state, State).
 
 %% @private
-%% Without an authenticated node the claim only names the peer, as
-%% before; malformed names are left to dist_util to refuse.
-handle_claim_node(From, Claim, #state{auth_node = undefined} = State) ->
-    State1 =
-        case Claim of
-            {_, Name} -> State#state{node = claimed_atom(Name, State#state.node)};
-            malformed -> State
-        end,
-    {keep_state, State1, [{reply, From, ok}]};
+%% Without an authenticated node there is nothing to check, and no atom
+%% is made from an unauthenticated name; dist_util names the peer.
+handle_claim_node(From, _Claim, #state{auth_node = undefined} = State) ->
+    {keep_state, State, [{reply, From, ok}]};
 handle_claim_node(From, {static, Name}, #state{auth_node = AuthNode} = State) when
     is_list(Name)
 ->
@@ -643,13 +639,6 @@ refuse_claim(From, Claimed, #state{conn = Conn, auth_node = AuthNode} = State) -
     %% down on the error before the peer is marked pending or up.
     Reply = {error, {auth_identity_mismatch, AuthNode, Claimed}},
     {stop_and_reply, normal, [{reply, From, Reply}], State}.
-
-claimed_atom(Name, Default) ->
-    try
-        list_to_atom(Name)
-    catch
-        error:_ -> Default
-    end.
 
 %% @private
 %% Set up control and data streams once connection is ready.
@@ -983,7 +972,8 @@ handle_common_event(
                     family = inet
                 }
         end,
-    {keep_state, State, [{reply, From, {ok, Address}}]};
+    %% dist_util asks once both cookies have been checked.
+    {keep_state, State#state{node = Node}, [{reply, From, {ok, Address}}]};
 handle_common_event(cast, {set_supervisor, Pid}, _StateName, State) ->
     {keep_state, State#state{supervisor = Pid, kernel = Pid}};
 handle_common_event(
@@ -1006,6 +996,8 @@ handle_common_event(
     #state{handshake_owner_mon = MonRef} = State
 ) when MonRef =/= undefined ->
     stop_and_fail_reads({shutdown, handshake_owner_down}, State);
+handle_common_event({timeout, user_credit_retry}, retry, _StateName, State) ->
+    retry_user_credit(State);
 handle_common_event(cast, {set_node, Node}, _StateName, State) ->
     {keep_state, State#state{node = Node}};
 handle_common_event({call, From}, {claim_node, Claim}, _StateName, State) ->
@@ -1235,7 +1227,7 @@ open_server_data_streams(State) ->
 forward_pending_data(
     #state{pending_data_buffers = Buffers, input_handler = InputHandler} = State
 ) when is_pid(InputHandler), map_size(Buffers) > 0 ->
-    ?LOG_INFO(
+    ?LOG_DEBUG(
         #{
             what => forwarding_pending_data,
             slots => map_size(Buffers),
@@ -1827,6 +1819,8 @@ handle_control_data(
                 ?QUIC_LOG_META
             ),
             {keep_state, State};
+        _ when byte_size(Buffer) + byte_size(Data) > ?QUIC_DIST_HANDSHAKE_BUFFER_MAX ->
+            handshake_buffer_exceeded(State);
         _ ->
             %% During handshake, buffer data for f_recv
             NewBuffer = <<Buffer/binary, Data/binary>>,
@@ -1839,6 +1833,11 @@ handle_control_data(
             {State2, Actions} = satisfy_waiters(Waiters, State1, []),
             {keep_state, State2, Actions}
     end.
+
+%% terminate/3 closes the connection.
+handshake_buffer_exceeded(#state{conn = Conn} = State) ->
+    ?LOG_DEBUG(#{what => handshake_buffer_exceeded, conn => Conn}, ?QUIC_LOG_META),
+    {stop, normal, State}.
 
 %% @private
 %% Handle data received on data streams.
@@ -1869,10 +1868,27 @@ handle_stream_data(
                 recv_oct = RecvOct + byte_size(Data)
             }}
     end;
+%% Until dist_util has checked both cookies (get_address/2 names the
+%% peer) only a bounded amount is buffered.
 handle_stream_data(
     StreamId,
     Data,
     _StateName,
+    #state{node = undefined, pending_data_buffers = Buffers} = State
+) ->
+    case buffered_bytes(Buffers) + byte_size(Data) > ?QUIC_DIST_HANDSHAKE_BUFFER_MAX of
+        true -> handshake_buffer_exceeded(State);
+        false -> buffer_stream_data(StreamId, Data, State)
+    end;
+handle_stream_data(StreamId, Data, _StateName, State) ->
+    buffer_stream_data(StreamId, Data, State).
+
+buffered_bytes(Buffers) ->
+    maps:fold(fun(_Sid, B, Acc) -> Acc + byte_size(B) end, 0, Buffers).
+
+buffer_stream_data(
+    StreamId,
+    Data,
     #state{
         pending_data_buffers = Buffers,
         recv_cnt = RecvCnt,
@@ -1949,6 +1965,7 @@ handle_open_user_stream(From, Owner, Opts, #state{conn = Conn, user_streams = St
                     ),
                     %% Set stream priority (user streams always lower than distribution)
                     _ = quic:set_stream_priority(Conn, StreamId, Priority, false),
+                    _ = quic:set_stream_flow_control(Conn, StreamId, manual),
                     %% Monitor the owner
                     MonRef = erlang:monitor(process, Owner),
                     UserStream = #user_stream{
@@ -2239,9 +2256,11 @@ handle_user_stream_data(
 ) ->
     StreamRef = {quic_dist_stream, Node, StreamId},
     case maps:find(StreamId, Streams) of
-        {ok, #user_stream{owner = Owner, monitor = MonRef, send_fin = SendFin} = US} ->
+        {ok, #user_stream{owner = Owner, monitor = MonRef, send_fin = SendFin} = US0} ->
             %% Known stream - forward data to owner
             Owner ! {quic_dist_stream, StreamRef, {data, Data, Fin}},
+            US = owe_credit(Conn, US0, byte_size(Data)),
+            Actions = credit_retry_actions(US0, US, Streams, State),
             %% Update recv_fin if FIN received
             case Fin of
                 true ->
@@ -2252,31 +2271,41 @@ handle_user_stream_data(
                             Owner ! {quic_dist_stream, StreamRef, closed},
                             erlang:demonitor(MonRef, [flush]),
                             NewStreams = maps:remove(StreamId, Streams),
-                            {keep_state, State#state{
-                                user_streams = NewStreams,
-                                recv_cnt = RecvCnt + 1,
-                                recv_oct = RecvOct + byte_size(Data)
-                            }};
+                            {keep_state,
+                                State#state{
+                                    user_streams = NewStreams,
+                                    recv_cnt = RecvCnt + 1,
+                                    recv_oct = RecvOct + byte_size(Data)
+                                },
+                                Actions};
                         false ->
                             %% Only recv side closed
                             NewUS = US#user_stream{recv_fin = true},
                             NewStreams = maps:put(StreamId, NewUS, Streams),
-                            {keep_state, State#state{
-                                user_streams = NewStreams,
-                                recv_cnt = RecvCnt + 1,
-                                recv_oct = RecvOct + byte_size(Data)
-                            }}
+                            {keep_state,
+                                State#state{
+                                    user_streams = NewStreams,
+                                    recv_cnt = RecvCnt + 1,
+                                    recv_oct = RecvOct + byte_size(Data)
+                                },
+                                Actions}
                     end;
                 false ->
-                    {keep_state, State#state{
-                        recv_cnt = RecvCnt + 1,
-                        recv_oct = RecvOct + byte_size(Data)
-                    }}
+                    {keep_state,
+                        State#state{
+                            user_streams = maps:put(StreamId, US, Streams),
+                            recv_cnt = RecvCnt + 1,
+                            recv_oct = RecvOct + byte_size(Data)
+                        },
+                        Actions}
             end;
         error ->
             %% New incoming stream - select acceptor from pool (round-robin)
             case select_acceptor(Pool, Idx) of
                 {ok, AcceptorPid, NewIdx} ->
+                    %% The owner returns credit; what was delivered so
+                    %% far counts as consumed.
+                    _ = quic:set_stream_flow_control(Conn, StreamId, manual),
                     %% Auto-assign ownership to selected acceptor
                     OwnerMonRef = erlang:monitor(process, AcceptorPid),
                     UserStream = #user_stream{
@@ -2306,6 +2335,62 @@ handle_user_stream_data(
                         recv_oct = RecvOct + byte_size(Data)
                     }}
             end
+    end.
+
+%% @private
+%% A user stream's credit goes back to the peer only while its owner
+%% keeps up, so an owner that stops reading stops the peer.
+owe_credit(Conn, #user_stream{id = StreamId, owner = Owner, unconsumed = Owed0} = US, Bytes) ->
+    Owed = Owed0 + Bytes,
+    case owner_keeps_up(Owner) of
+        true ->
+            _ = quic:consume(Conn, StreamId, Owed),
+            US#user_stream{unconsumed = 0};
+        false ->
+            US#user_stream{unconsumed = Owed}
+    end.
+
+owner_keeps_up(Owner) when node(Owner) =:= node() ->
+    case process_info(Owner, message_queue_len) of
+        {message_queue_len, Len} -> Len =< ?DEFAULT_MAX_OWNER_QUEUE;
+        undefined -> true
+    end;
+owner_keeps_up(_Owner) ->
+    true.
+
+%% The retry timer is armed iff some stream has unconsumed bytes.
+credit_retry_actions(
+    #user_stream{unconsumed = 0}, #user_stream{unconsumed = N}, Streams, State
+) when
+    N > 0
+->
+    case any_unconsumed(Streams) of
+        true -> [];
+        false -> [credit_retry_timeout(State)]
+    end;
+credit_retry_actions(_Before, _After, _Streams, _State) ->
+    [].
+
+any_unconsumed(Streams) ->
+    lists:any(fun(#user_stream{unconsumed = N}) -> N > 0 end, maps:values(Streams)).
+
+credit_retry_timeout(#state{backpressure_retry = Ms}) ->
+    {{timeout, user_credit_retry}, Ms, retry}.
+
+%% Return the credit of streams whose owners caught up; re-arm while any
+%% stream still owes some.
+retry_user_credit(#state{conn = Conn, user_streams = Streams} = State) ->
+    NewStreams = maps:map(
+        fun
+            (_Sid, #user_stream{unconsumed = 0} = US) -> US;
+            (_Sid, US) -> owe_credit(Conn, US, 0)
+        end,
+        Streams
+    ),
+    State1 = State#state{user_streams = NewStreams},
+    case any_unconsumed(NewStreams) of
+        true -> {keep_state, State1, [credit_retry_timeout(State1)]};
+        false -> {keep_state, State1}
     end.
 
 %% @private

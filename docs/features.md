@@ -16,7 +16,7 @@
 - [x] Latency spin bit (RFC 9000 §17.4) with `spin_bit => true | false`
 - [x] NEW_TOKEN frame dispatch (server rejects peer-received tokens per §8.1.3); client caches received tokens keyed by `{Host, Port}` and reuses them in the Initial of the next connect to the same endpoint
 - [x] Stateless reset (RFC 9000 §10.3): listener emits resets for orphan packets; per-connection `NEW_CONNECTION_ID` tokens share the listener's HMAC secret so they match orphan-path tokens
-- [x] Server-side address validation (RFC 9000 §8.1): opt in with `address_validation => always` on `quic:start_server/3`. Listener emits a Retry packet with an HMAC-signed retry token when a client Initial arrives without one; subsequent Initials carrying a valid token skip retry and spawn a connection that echoes `retry_source_connection_id`. Server issues a NEW_TOKEN after handshake so the next reconnect skips retry entirely
+- [x] Server-side address validation (RFC 9000 §8.1) with the `address_validation` option of `quic:start_server/3`. With `always`, the listener answers a client Initial without a token with a Retry packet carrying an HMAC-signed retry token; an Initial carrying a valid token skips the Retry and spawns a connection that echoes `retry_source_connection_id`. With `never`, the default, a busy server still sends a Retry to a client without a token: past `max_unvalidated_connections` (default 1024), or at `max_connections` while a client with a validated address would still fit. The server issues a NEW_TOKEN after the handshake so the next reconnect skips the Retry
 
 ### Streams
 - [x] Bidirectional streams (client and server initiated)
@@ -93,10 +93,11 @@ path's congestion controller.
   data to resend and the controller's configuration
 - [x] RTT measurement (smoothed RTT, RTT variance)
 
-The probe interval is capped at 5 seconds, which RFC 9002's unbounded
-exponential backoff does not require; this is a deliberate bound on how late a
-probe may arrive. Time-threshold loss detection runs on acknowledgement rather
-than from its own timer.
+The probe interval doubles on each expiration with no ceiling (RFC 9002
+Section 6.2.1); the idle timeout bounds how long recovery can last. The timers
+that wait three PTOs (draining, discarding old keys, path validation) use the
+PTO without its backoff. Time-threshold loss detection runs on acknowledgement
+rather than from its own timer.
 
 ### Congestion Control
 - [x] Pluggable congestion control behavior
@@ -113,7 +114,8 @@ than from its own timer.
   no packet sent between them acknowledged. Another packet number space is
   known only by the newest packet it acknowledged, so its acknowledgments end
   the period conservatively
-- [x] ECN support (ECN-CE triggers congestion response)
+- [ ] ECN: packets are sent without ECT, so the ECN counts in a peer's
+  ACK_ECN frames are ignored (RFC 9000 Section 13.4.2.1)
 - [x] Packet pacing (RFC 9002 Section 7.7) to prevent bursts
 - [x] RTT-based flow control auto-tuning
 
@@ -388,7 +390,7 @@ ok = quic:set_stream_reliable_size(Conn, StreamId, byte_size(Header)).
 - `recbuf` - UDP receive buffer size in bytes (default: 7MB)
 - `sndbuf` - UDP send buffer size in bytes (default: 7MB)
 - `server_send_batching` - Per-connection send batching on the server (default: true). On Linux + `socket_backend => socket` with UDP_SEGMENT, outgoing packets are coalesced into GSO super-datagrams via `sendmsg` cmsg; neutral on macOS / gen_udp. Set to `false` to fall back to direct `gen_udp:send/4`. When the kernel accepts the option but refuses the segmented sends (EIO on a device without transmit checksum offload, on Linux before 6.11), the batch goes out packet by packet, the socket stops using GSO and one `gso_disabled` warning is logged
-- `hibernate_after` - Hibernate an idle connection process after this many milliseconds, running a fullsweep so handshake garbage is not pinned to a heap that never collects (default: 5000; `infinity` opts out)
+- `hibernate_after` - Hibernate an idle connection process after this many milliseconds, running a fullsweep so handshake garbage is not pinned to a heap that never collects (default: 5000). With `infinity` an idle connection does not hibernate, but it still runs one fullsweep five seconds after the handshake
 - `fullsweep_after` - `fullsweep_after` spawn option of the connection process (default: the VM default). `0` keeps a mostly idle connection's heap close to its live data between hibernations, at the cost of more collector work during bulk transfers
 - `min_bin_vheap_size` - `min_bin_vheap_size` of the connection process, in words, which the VM rounds up (default: the VM default, 46422). A connection that keeps more off-heap binary data alive than this, in a deep send queue for instance, does a major collection every other garbage collection and frees nothing by it (erlang/otp#11841). `2097152` (16 MiB on a 64-bit VM) covers a full send queue; the connection can then hold up to that much dead binary data between collections
 - `versions` - QUIC versions this connection also accepts, for RFC 9368 compatible version negotiation (default: the negotiated `version` alone)

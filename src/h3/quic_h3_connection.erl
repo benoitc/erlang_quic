@@ -115,7 +115,6 @@
     handle_stream_closed/3,
     handle_control_frame/2,
     handle_request_frame/5,
-    handle_new_stream/3,
     is_critical_stream/2,
     partition_blocked_streams/2,
     validate_trailer_headers/2,
@@ -201,7 +200,8 @@
 
     %% GOAWAY identifier we sent; the peer's is peer_goaway_id below.
     goaway_id :: stream_id() | undefined,
-    last_stream_id = 0 :: stream_id(),
+    %% Highest request stream a server accepted, if any.
+    last_stream_id :: stream_id() | undefined,
 
     %% Request streams: StreamId -> #h3_stream{}
     streams = #{} :: #{stream_id() => #h3_stream{}},
@@ -650,6 +650,7 @@ init({client, QuicConn, _Host, _Port, Opts, Owner}) ->
     LocalConnectEnabled = maps:get(enable_connect_protocol, LocalSettings, 0) =:= 1,
     StreamTypeHandler = maps:get(stream_type_handler, Opts, undefined),
     H3DatagramEnabled = maps:get(h3_datagram_enabled, Opts, false),
+    MaxBufferedBody = maps:get(max_buffered_body, Opts, ?H3_MAX_BUFFERED_BODY),
 
     State = #state{
         quic_conn = QuicConn,
@@ -678,7 +679,8 @@ init({client, QuicConn, _Host, _Port, Opts, Owner}) ->
         stream_type_handler = StreamTypeHandler,
         reset_final_size = maps:get(stream_reset_final_size, Opts, false),
         notify_streams = maps:get(notify_streams_available, Opts, false),
-        h3_datagram_enabled = H3DatagramEnabled
+        h3_datagram_enabled = H3DatagramEnabled,
+        max_buffered_body = MaxBufferedBody
     },
 
     %% Client starts in `bootstrapping' and waits for the
@@ -746,9 +748,21 @@ init({server, QuicConn, Opts, Owner}) ->
     %% H3 streams should not be opened until QUIC connection is established
     {ok, awaiting_quic, State}.
 
-terminate(_Reason, _StateName, #state{quic_conn = QuicConn}) ->
+%% A connection that crashes stops the handlers of its requests, unless
+%% registered for their stream; a clean stop leaves them to finish.
+terminate(Reason, _StateName, #state{quic_conn = QuicConn} = State) ->
+    _ =
+        case clean_stop(Reason) of
+            true -> State;
+            false -> stop_request_handlers(State)
+        end,
     quic:safe_close(QuicConn),
     ok.
+
+clean_stop(normal) -> true;
+clean_stop(shutdown) -> true;
+clean_stop({shutdown, _}) -> true;
+clean_stop(_) -> false.
 
 code_change(_OldVsn, StateName, State, _Extra) ->
     {ok, StateName, State}.
@@ -817,8 +831,6 @@ bootstrapping(
 bootstrapping(info, {quic, QC, {connected, _}}, #state{quic_conn = QC}) ->
     {keep_state_and_data, [postpone]};
 bootstrapping(info, {quic, QC, {stream_data, _, _, _}}, #state{quic_conn = QC}) ->
-    {keep_state_and_data, [postpone]};
-bootstrapping(info, {quic, QC, {new_stream, _, _}}, #state{quic_conn = QC}) ->
     {keep_state_and_data, [postpone]};
 bootstrapping(info, {quic, QC, {error, Reason}}, #state{quic_conn = QC} = State) ->
     handle_quic_failed(Reason, State);
@@ -893,17 +905,6 @@ early_data(
             {next_state, goaway_received, State1};
         {error, Reason, State1} ->
             handle_connection_error(Reason, State1)
-    end;
-early_data(
-    info,
-    {quic, QuicConn, {new_stream, StreamId, Type}},
-    #state{quic_conn = QuicConn} = State
-) ->
-    case handle_new_stream(StreamId, Type, State) of
-        {ok, State1} ->
-            {keep_state, State1};
-        {error, Reason} ->
-            handle_connection_error(Reason, State)
     end;
 early_data(
     info,
@@ -1000,8 +1001,6 @@ awaiting_quic(info, {quic, QuicConn, {connected, _Info}}, #state{quic_conn = Qui
 %% Postpone stream data received before we're ready
 awaiting_quic(info, {quic, QuicConn, {stream_data, _, _, _}}, #state{quic_conn = QuicConn}) ->
     {keep_state_and_data, [postpone]};
-awaiting_quic(info, {quic, QuicConn, {new_stream, _, _}}, #state{quic_conn = QuicConn}) ->
-    {keep_state_and_data, [postpone]};
 awaiting_quic({call, From}, {request, _Headers, _Opts}, _State) ->
     {keep_state_and_data, [{reply, From, {error, not_connected}}]};
 awaiting_quic({call, From}, get_settings, #state{local_settings = Settings}) ->
@@ -1084,17 +1083,6 @@ h3_connecting(
             {next_state, goaway_received, State1};
         {error, Reason, State1} ->
             handle_connection_error(Reason, State1)
-    end;
-h3_connecting(
-    info,
-    {quic, QuicConn, {new_stream, StreamId, Type}},
-    #state{quic_conn = QuicConn} = State
-) ->
-    case handle_new_stream(StreamId, Type, State) of
-        {ok, State1} ->
-            {keep_state, State1};
-        {error, Reason} ->
-            handle_connection_error(Reason, State)
     end;
 h3_connecting(
     info,
@@ -1278,18 +1266,6 @@ goaway_received(EventType, Event, State) ->
 %% RFC 9114 Section 5.2: streams below the GOAWAY identifier keep running
 %% after a GOAWAY, so everything that acts on an existing stream is handled
 %% the same way in all three states. Only new requests differ.
-live_event(
-    info,
-    {quic, QuicConn, {new_stream, StreamId, Type}},
-    #state{quic_conn = QuicConn} = State
-) ->
-    %% handle_new_stream/3 rejects streams at or beyond the GOAWAY ID.
-    case handle_new_stream(StreamId, Type, State) of
-        {ok, State1} ->
-            {keep_state, State1};
-        {error, Reason} ->
-            handle_connection_error(Reason, State)
-    end;
 live_event(
     info,
     {quic, QuicConn, {stream_reset, StreamId, ErrorCode}},
@@ -1631,52 +1607,6 @@ send_settings(
 %% Internal: Stream Handling
 %%====================================================================
 
-handle_new_stream(StreamId, unidirectional, State) ->
-    %% Unidirectional stream - need to read type first
-    {ok, State#state{uni_stream_buffers = maps:put(StreamId, <<>>, State#state.uni_stream_buffers)}};
-handle_new_stream(StreamId, bidirectional, #state{role = Role} = State) ->
-    %% Note: quic_connection does not emit {new_stream, _, _} in
-    %% production, so this clause is currently only exercised by
-    %% eunit. Real dispatch for fresh peer-initiated bidi streams
-    %% flows through classify_stream_type/2 → handle_bidi_stream_type/4.
-    %% RFC 9114 Section 4.1: Validate stream ID parity
-    %% Client-initiated streams are even (0, 4, 8...)
-    %% Server-initiated streams are odd (1, 5, 9...)
-    ExpectedParity =
-        case Role of
-            %% We're server, peer (client) uses even IDs
-            server -> 0;
-            %% We're client, peer (server) uses odd IDs
-            client -> 1
-        end,
-    case (StreamId rem 4) =:= ExpectedParity of
-        false ->
-            {error, {connection_error, ?H3_STREAM_CREATION_ERROR, <<"invalid stream ID parity">>}};
-        true ->
-            case stream_blocked_by_goaway(StreamId, Role, State) of
-                true ->
-                    %% RFC 9114 §5.2: streams at or beyond the GOAWAY ID
-                    %% MUST NOT be processed - reset the new stream and keep
-                    %% the connection.
-                    quic:reset_stream(
-                        State#state.quic_conn, StreamId, ?H3_REQUEST_REJECTED
-                    ),
-                    {ok, abandon_sections(StreamId, State)};
-                false ->
-                    case State#state.stream_type_handler of
-                        undefined ->
-                            open_bidi_request_stream(StreamId, State);
-                        _Fun ->
-                            %% Defer request-stream creation until we can
-                            %% peek the first varint and ask the handler.
-                            Buffers = State#state.bidi_type_buffers,
-                            {ok, State#state{
-                                bidi_type_buffers = Buffers#{StreamId => <<>>}
-                            }}
-                    end
-            end
-    end.
-
 %% QUIC holds a peer's stream until its reader is known (hold_peer_streams/1).
 new_request_stream(StreamId, State) ->
     Flow =
@@ -1686,45 +1616,14 @@ new_request_stream(StreamId, State) ->
         end,
     #h3_stream{id = StreamId, type = request, state = open, flow = Flow}.
 
-open_bidi_request_stream(
-    StreamId, #state{streams = Streams, role = Role} = State
-) ->
-    %% A stream already known keeps its record: replacing it would lose
-    %% its headers and frame state.
-    NewState =
-        case Streams of
-            #{StreamId := _} ->
-                State;
-            _ ->
-                State#state{streams = Streams#{StreamId => new_request_stream(StreamId, State)}}
-        end,
-    case Role of
-        server ->
-            {ok, NewState#state{
-                last_stream_id = max(StreamId, State#state.last_stream_id)
-            }};
-        client ->
-            {ok, NewState}
-    end.
-
-%% RFC 9114 §5.2: a sender MUST NOT initiate, and a receiver MUST treat as
-%% rejected, request streams whose ID is at or beyond the locally-sent
-%% GOAWAY identifier (server) or the received GOAWAY identifier (client).
-stream_blocked_by_goaway(_StreamId, _Role, #state{goaway_id = undefined}) ->
-    false;
-stream_blocked_by_goaway(StreamId, server, #state{goaway_id = GoawayId}) ->
-    StreamId >= GoawayId;
-stream_blocked_by_goaway(_StreamId, client, _State) ->
-    %% Client receives GOAWAY carrying a push ID; bidi stream IDs are
-    %% client-initiated and not constrained by the goaway_id value.
-    false.
-
 handle_stream_data(StreamId, Data, Fin, #state{held_streams = Held} = State) when
     is_map_key(StreamId, Held)
 ->
     hold_stream_data(StreamId, Data, Fin, State);
 handle_stream_data(StreamId, Data, true, State) when (StreamId band 2) =/= 0 ->
     case dispatch_stream_data(StreamId, Data, true, State) of
+        %% A held stream ends when what is held is replayed.
+        {ok, #state{held_streams = Held} = State1} when is_map_key(StreamId, Held) -> {ok, State1};
         {ok, State1} -> end_uni_stream(StreamId, State1);
         {transition, _Next, State1} -> end_uni_stream(StreamId, State1);
         Other -> Other
@@ -2121,10 +2020,9 @@ forward_claimed_bidi_data(StreamId, Data, Fin, #state{owner = Owner}) ->
 %% original stream.
 fall_back_to_request_stream(StreamId, Combined, Fin, State) ->
     Buffers = State#state.bidi_type_buffers,
-    {ok, State1} = open_bidi_request_stream(StreamId, State#state{
+    handle_request_stream_data(StreamId, Combined, Fin, State#state{
         bidi_type_buffers = maps:remove(StreamId, Buffers)
-    }),
-    handle_request_stream_data(StreamId, Combined, Fin, State1).
+    }).
 
 %% Returns the direction a claimed stream was classified under, if any.
 claimed_stream_direction(StreamId, #state{
@@ -2175,12 +2073,28 @@ handle_control_stream_data(StreamId, Data, #state{stream_buffers = Buffers} = St
     Combined = <<Buffer/binary, Data/binary>>,
     case process_control_frames(Combined, State) of
         {ok, Rest, State1} ->
-            {ok, State1#state{stream_buffers = Buffers#{StreamId => Rest}}};
+            keep_control_rest(StreamId, Rest, ok, State1, State);
         {transition, NextState, Rest, State1} ->
             %% State transition requested (e.g., GOAWAY received)
-            {transition, NextState, State1#state{stream_buffers = Buffers#{StreamId => Rest}}};
+            keep_control_rest(StreamId, Rest, {transition, NextState}, State1, State);
         {error, Reason} ->
             {error, Reason, State}
+    end.
+
+%% A partial frame on the control stream counts against max_buffered_body.
+keep_control_rest(StreamId, Rest, Result, State1, State) ->
+    case partial_frame_fits(StreamId, Rest, State1) of
+        true ->
+            State2 = State1#state{
+                stream_buffers = (State1#state.stream_buffers)#{StreamId => Rest}
+            },
+            case Result of
+                ok -> {ok, State2};
+                {transition, NextState} -> {transition, NextState, State2}
+            end;
+        false ->
+            {error, {connection_error, ?H3_EXCESSIVE_LOAD, <<"partial control frame too large">>},
+                State}
     end.
 
 process_control_frames(Data, State) ->
@@ -2228,7 +2142,7 @@ handle_control_frame({settings, Settings}, #state{settings_received = false} = S
         State1 ->
             replay_held_streams(
                 dispatch_deferred_requests(State1#state{
-                    peer_settings = Settings,
+                    peer_settings = kept_peer_settings(Settings),
                     settings_received = true
                 })
             )
@@ -2545,8 +2459,19 @@ correlate_push_stream(
             %% Process remaining data as frames
             maybe_process_push_rest(StreamId, PushId, Rest, Fin, State1);
         error ->
-            %% Push stream without corresponding PUSH_PROMISE
-            {error, {connection_error, ?H3_ID_ERROR, <<"push stream without PUSH_PROMISE">>}, State}
+            %% RFC 9114 Section 4.6: the stream can come before its
+            %% PUSH_PROMISE. It is held, within max_buffered_body, and
+            %% read again from its push ID once the promise arrives. A
+            %% second stream with the same push ID is an H3_ID_ERROR.
+            Marker = {push_pending, quic_varint:encode(PushId)},
+            case lists:member(Marker, maps:values(maps:remove(StreamId, Buffers))) of
+                true ->
+                    {error, {connection_error, ?H3_ID_ERROR, <<"duplicate push stream">>}, State};
+                false ->
+                    hold_stream_data(StreamId, Rest, Fin, State#state{
+                        uni_stream_buffers = Buffers#{StreamId => Marker}
+                    })
+            end
     end.
 
 %% Process remaining data on push stream if any
@@ -2603,15 +2528,24 @@ read_push_stream(StreamId, PushId, Combined, Fin, #state{stream_buffers = Buffer
                     {error, {connection_error, ?H3_FRAME_ERROR, <<"push stream ended mid-frame">>},
                         State};
                 false ->
-                    Buffers1 =
-                        case Rest of
-                            <<>> -> maps:remove(StreamId, Buffers);
-                            _ -> Buffers#{StreamId => Rest}
-                        end,
-                    finish_push(StreamId, PushId, Fin, State1#state{stream_buffers = Buffers1})
+                    keep_push_rest(StreamId, PushId, Rest, Fin, Buffers, State1)
             end;
         {error, Reason} ->
             {error, Reason, State}
+    end.
+
+%% A partial frame left on a push stream counts against max_buffered_body.
+keep_push_rest(StreamId, PushId, Rest, Fin, Buffers, State) ->
+    case partial_frame_fits(StreamId, Rest, State) of
+        true ->
+            Buffers1 =
+                case Rest of
+                    <<>> -> maps:remove(StreamId, Buffers);
+                    _ -> Buffers#{StreamId => Rest}
+                end,
+            finish_push(StreamId, PushId, Fin, State#state{stream_buffers = Buffers1});
+        false ->
+            fail_push(StreamId, PushId, ?H3_EXCESSIVE_LOAD, State)
     end.
 
 %% RFC 9204 Section 2.1.2: what follows a blocked field section on a push
@@ -2619,11 +2553,10 @@ read_push_stream(StreamId, PushId, Combined, Fin, #state{stream_buffers = Buffer
 %% counts against max_buffered_body. Over it, the push is given up.
 hold_push_behind_blocked(StreamId, PushId, Held, Fin, State) ->
     #state{blocked_streams = Blocked, stream_buffers = Buffers} = State,
-    Total = State#state.buffered_bytes + held_behind_blocked(StreamId, State) + byte_size(Held),
-    case Total > State#state.max_buffered_body of
-        true ->
-            fail_push(StreamId, PushId, ?H3_EXCESSIVE_LOAD, State);
+    case partial_frame_fits(StreamId, Held, State) of
         false ->
+            fail_push(StreamId, PushId, ?H3_EXCESSIVE_LOAD, State);
+        true ->
             #{StreamId := {RIC, HeaderBlock, _Fin}} = Blocked,
             Buffers1 =
                 case Held of
@@ -2677,6 +2610,11 @@ process_push_frames(StreamId, PushId, Data, Fin, State) ->
             {error,
                 {connection_error, ?H3_FRAME_UNEXPECTED,
                     iolist_to_binary(io_lib:format("reserved HTTP/2 frame type: 0x~.16B", [Type]))}};
+        {error, {unexpected_frame, Type}} ->
+            {error, unexpected_frame(Type)};
+        %% RFC 9114 Section 4.1: no PUSH_PROMISE on a push stream.
+        {error, {frame_error, push_promise, _}} ->
+            {error, unexpected_frame(?H3_FRAME_PUSH_PROMISE)};
         {error, {frame_error, FrameType, Reason}} ->
             {error,
                 {connection_error, ?H3_FRAME_ERROR,
@@ -3084,21 +3022,49 @@ handle_cancel_push_client(
             {ok, State1}
     end.
 
-handle_request_stream_data(
-    StreamId,
-    Data,
-    Fin,
-    #state{streams = Streams, stream_buffers = Buffers} = State
-) ->
-    Stream0 =
-        case Streams of
-            #{StreamId := Known} -> Known;
-            _ -> new_request_stream(StreamId, State)
-        end,
+handle_request_stream_data(StreamId, Data, Fin, #state{streams = Streams} = State) ->
+    case Streams of
+        #{StreamId := Known} ->
+            read_request_stream(StreamId, Data, Fin, Known, State);
+        _ when ?IS_PEER_STREAM(StreamId, State) ->
+            new_peer_request(StreamId, Data, Fin, State);
+        _ ->
+            read_request_stream(StreamId, Data, Fin, new_request_stream(StreamId, State), State)
+    end.
+
+accepted_request(StreamId, #state{last_stream_id = Last} = State) when
+    Last =:= undefined; StreamId > Last
+->
+    State#state{last_stream_id = StreamId};
+accepted_request(_StreamId, State) ->
+    State.
+
+read_request_stream(StreamId, Data, Fin, Stream0, #state{stream_buffers = Buffers} = State) ->
     Stream = Stream0#h3_stream{received = Stream0#h3_stream.received + byte_size(Data)},
     Buffer = maps:get(StreamId, Buffers, <<>>),
     Combined = <<Buffer/binary, Data/binary>>,
     handle_request_stream_data(StreamId, Combined, Fin, Stream, State).
+
+%% Every bidirectional stream the peer opens and no stream type handler
+%% claimed starts here. RFC 9114 Section 5.2: a server that sent GOAWAY
+%% rejects the requests at or above its identifier, before anyone sees them.
+new_peer_request(StreamId, _Data, Fin, #state{role = server, goaway_id = GoawayId} = State) when
+    is_integer(GoawayId), StreamId >= GoawayId
+->
+    #state{quic_conn = QuicConn} = State,
+    _ = quic:reset_stream(QuicConn, StreamId, ?H3_REQUEST_REJECTED),
+    Fin orelse quic:stop_sending(QuicConn, StreamId, ?H3_REQUEST_REJECTED),
+    Rejected = (new_request_stream(StreamId, State))#h3_stream{state = closed, reset = not Fin},
+    {ok, store_stream(StreamId, Rejected, abandon_sections(StreamId, State))};
+new_peer_request(StreamId, Data, Fin, #state{role = server} = State) ->
+    State1 = accepted_request(StreamId, State),
+    read_request_stream(StreamId, Data, Fin, new_request_stream(StreamId, State1), State1);
+%% RFC 9114 Section 6.1: HTTP/3 has no server-initiated bidirectional
+%% stream; only one a stream type handler claimed is allowed.
+new_peer_request(_StreamId, _Data, _Fin, #state{role = client} = State) ->
+    {error,
+        {connection_error, ?H3_STREAM_CREATION_ERROR, <<"server-initiated bidirectional stream">>},
+        State}.
 
 handle_request_stream_data(StreamId, _Data, true, #h3_stream{state = closed}, State) ->
     %% The peer has finished a stream this side gave up on.
@@ -3130,14 +3096,25 @@ handle_request_stream_data(
                     true -> finish_request_stream(StreamId, Stream1, State1);
                     false -> {Stream1, State1}
                 end,
-            Buffers1 =
-                case Rest of
-                    <<>> -> maps:remove(StreamId, Buffers);
-                    _ -> Buffers#{StreamId => Rest}
-                end,
-            State3 = State2#state{stream_buffers = Buffers1},
-            Stream3 = report_overhead(StreamId, Stream2, State3),
-            {ok, store_stream(StreamId, Stream3, State3)};
+            case partial_frame_fits(StreamId, Rest, State2) of
+                true ->
+                    Buffers1 =
+                        case Rest of
+                            <<>> -> maps:remove(StreamId, Buffers);
+                            _ -> Buffers#{StreamId => Rest}
+                        end,
+                    State3 = State2#state{stream_buffers = Buffers1},
+                    Stream3 = report_overhead(StreamId, Stream2, State3),
+                    {ok, store_stream(StreamId, Stream3, State3)};
+                false ->
+                    {Closed, State3} = fail_request_stream(
+                        StreamId, ?H3_EXCESSIVE_LOAD, Fin, Stream2, State2
+                    ),
+                    {ok,
+                        store_stream(StreamId, Closed, State3#state{
+                            stream_buffers = maps:remove(StreamId, Buffers)
+                        })}
+            end;
         {error, Reason} ->
             {error, Reason, State}
     end.
@@ -3148,16 +3125,15 @@ handle_request_stream_data(
 %% count against max_buffered_body.
 hold_behind_blocked(StreamId, Held, Fin, Stream, State) ->
     #state{blocked_streams = Blocked, stream_buffers = Buffers} = State,
-    Total = State#state.buffered_bytes + held_behind_blocked(StreamId, State) + byte_size(Held),
-    case Total > State#state.max_buffered_body of
-        true ->
+    case partial_frame_fits(StreamId, Held, State) of
+        false ->
             {Closed, State1} = fail_request_stream(
                 StreamId, ?H3_EXCESSIVE_LOAD, Fin, Stream, State
             ),
             store_stream(StreamId, Closed, State1#state{
                 stream_buffers = maps:remove(StreamId, Buffers)
             });
-        false ->
+        true ->
             #{StreamId := {RIC, HeaderBlock, _Fin}} = Blocked,
             Buffers1 =
                 case Held of
@@ -3172,16 +3148,39 @@ hold_behind_blocked(StreamId, Held, Fin, Stream, State) ->
             State1#state{streams = (State1#state.streams)#{StreamId => Stream1}}
     end.
 
-%% Bytes kept behind blocked HEADERS on streams other than StreamId.
-held_behind_blocked(StreamId, #state{blocked_streams = Blocked, stream_buffers = Buffers}) ->
+%% Keeping Held on StreamId leaves what the connection holds within
+%% max_buffered_body: the other streams' partial frames and bytes behind
+%% blocked HEADERS, and the bodies waiting for a handler.
+partial_frame_fits(_StreamId, <<>>, _State) ->
+    true;
+partial_frame_fits(StreamId, Held, State) ->
+    Total = State#state.buffered_bytes + buffered_elsewhere(StreamId, State) + byte_size(Held),
+    Total =< State#state.max_buffered_body.
+
+%% Bytes streams other than StreamId keep of a partial frame or behind
+%% blocked HEADERS.
+buffered_elsewhere(StreamId, #state{stream_buffers = Buffers}) ->
     maps:fold(
         fun
-            (Id, _Entry, Sum) when Id =:= StreamId -> Sum;
-            (Id, _Entry, Sum) -> Sum + byte_size(maps:get(Id, Buffers, <<>>))
+            (Id, _Buffer, Sum) when Id =:= StreamId -> Sum;
+            (_Id, Buffer, Sum) -> Sum + byte_size(Buffer)
         end,
         0,
-        Blocked
+        Buffers
     ).
+
+%% RFC 9114 Section 7.2.4.1: unknown settings are ignored. The known ones
+%% are kept, and up to 32 others, reserved ones aside, for an extension to
+%% read with get_peer_settings/1.
+kept_peer_settings(Settings) ->
+    Unknown = lists:sort([
+        {Id, Value}
+     || {Id, Value} <- maps:to_list(Settings),
+        is_integer(Id),
+        not (Id >= 16#21 andalso quic_h3_frame:is_reserved_setting(Id))
+    ]),
+    Known = maps:filter(fun(Key, _) -> is_atom(Key) end, Settings),
+    maps:merge(Known, maps:from_list(lists:sublist(Unknown, 32))).
 
 %% The stream's FIN arrived after the last complete frame. If the body
 %% was already closed by a fin-marked frame delivery this is a no-op;
@@ -3291,19 +3290,16 @@ process_request_frames(StreamId, Data, Fin, Stream, State) ->
             process_request_frame(
                 StreamId, Frame, Fin andalso Rest =:= <<>>, Rest, Fin, Stream, State
             );
-        %% RFC 9114 Section 7.2.4: duplicate settings use H3_SETTINGS_ERROR
-        {error, {frame_error, settings, {duplicate_setting, _Key}}} ->
-            {error, {connection_error, ?H3_SETTINGS_ERROR, <<"duplicate setting identifier">>}};
-        %% RFC 9114 Section 7.2.4.1: HTTP/2 settings forbidden in HTTP/3
-        {error, {frame_error, settings, {forbidden_setting, Id}}} ->
-            {error,
-                {connection_error, ?H3_SETTINGS_ERROR,
-                    iolist_to_binary(io_lib:format("forbidden HTTP/2 setting: 0x~.16B", [Id]))}};
         %% RFC 9114 §7.2.8: HTTP/2 reserved frame types
         {error, {h2_reserved_frame, Type}} ->
             {error,
                 {connection_error, ?H3_FRAME_UNEXPECTED,
                     iolist_to_binary(io_lib:format("reserved HTTP/2 frame type: 0x~.16B", [Type]))}};
+        {error, {unexpected_frame, Type}} ->
+            {error, unexpected_frame(Type)};
+        %% RFC 9114 Section 7.2.5: a server receives no PUSH_PROMISE at all.
+        {error, {frame_error, push_promise, _}} when State#state.role =:= server ->
+            {error, unexpected_frame(?H3_FRAME_PUSH_PROMISE)};
         {error, {frame_error, FrameType, Reason}} ->
             %% Other frame errors use H3_FRAME_ERROR
             {error,
@@ -3312,6 +3308,12 @@ process_request_frames(StreamId, Data, Fin, Stream, State) ->
         {more, _} ->
             {ok, Data, Stream, State}
     end.
+
+%% A frame of the control stream on a request or push stream (RFC 9114
+%% Sections 7.2.3 to 7.2.7).
+unexpected_frame(Type) ->
+    {connection_error, ?H3_FRAME_UNEXPECTED,
+        iolist_to_binary(io_lib:format("frame type 0x~.16B not allowed on this stream", [Type]))}.
 
 process_request_frame(StreamId, Frame, FrameFin, Rest, Fin, Stream, State) ->
     case handle_request_frame(StreamId, Frame, FrameFin, Stream, State) of
@@ -3592,7 +3594,7 @@ validate_and_apply_push_promise(
 %% well-formed request field section.
 -spec validate_promised_request_headers([{binary(), binary()}], #state{}) ->
     ok | {error, binary()}.
-validate_promised_request_headers(Headers, State) ->
+validate_promised_request_headers(Headers, _State) ->
     try
         validate_field_names_and_values(Headers),
         check_duplicate_headers(Headers),
@@ -3602,7 +3604,8 @@ validate_promised_request_headers(Headers, State) ->
         end,
         Template = #h3_stream{id = 0, type = request, state = open, headers = Headers},
         Stream = do_update_stream_with_headers(Headers, Template, false),
-        validate_request_headers(Stream, State),
+        %% No extended CONNECT is promised (RFC 9220 Section 3).
+        validate_request_headers(Stream, false),
         ok
     catch
         throw:{header_error, _} ->
@@ -3624,14 +3627,33 @@ apply_push_promise(StreamId, PushId, Stream, Headers, Cancelled, Owner, Promised
 
 store_push_promise(StreamId, PushId, Stream, Headers, Cancelled, Owner, Promised, State) ->
     State1 = bump_last_accepted_push_id(PushId, State),
-    case sets:is_element(PushId, Cancelled) of
-        true ->
-            {ok, Stream, State1};
-        false ->
-            Promised1 = maps:put(PushId, {StreamId, Headers}, Promised),
-            Owner ! {quic_h3, self(), {push_promise, PushId, StreamId, Headers}},
-            {ok, Stream, State1#state{promised_pushes = Promised1}}
+    State2 =
+        case sets:is_element(PushId, Cancelled) of
+            true ->
+                State1;
+            false ->
+                Promised1 = maps:put(PushId, {StreamId, Headers}, Promised),
+                Owner ! {quic_h3, self(), {push_promise, PushId, StreamId, Headers}},
+                State1#state{promised_pushes = Promised1}
+        end,
+    case replay_held_pushes(PushId, State2) of
+        {ok, State3} -> {ok, Stream, State3};
+        {error, _} = Error -> Error
     end.
+
+%% The push streams that came before this promise, read in arrival order.
+replay_held_pushes(PushId, #state{held_streams = Held} = State) when map_size(Held) > 0 ->
+    Pending = {push_pending, quic_varint:encode(PushId)},
+    Ids = [
+        Id
+     || {Id, Buffer} <- maps:to_list(State#state.uni_stream_buffers),
+        Buffer =:= Pending,
+        is_map_key(Id, Held)
+    ],
+    Data = lists:reverse([E || {Id, _, _} = E <- State#state.held_data, lists:member(Id, Ids)]),
+    replay_held(Data, lists:foldl(fun drop_held_stream/2, State, Ids));
+replay_held_pushes(_PushId, State) ->
+    {ok, State}.
 
 %% Maintain a monotonic watermark of the highest validated push ID so
 %% client-sent GOAWAY does not under-report after promises drain.
@@ -3857,11 +3879,12 @@ live_requests(Q, #state{streams = Streams}) ->
     [Req || {StreamId, _, _, _} = Req <- Q, live_stream(StreamId, Streams) =/= error].
 
 %% WebTransport draft-17 §7.1: stream headers depend on the draft the
-%% client's SETTINGS select, so the streams wait for them.
+%% client's SETTINGS select, so the streams wait for them. A push stream
+%% waits the same way for its PUSH_PROMISE.
 hold_stream_data(StreamId, Data, Fin, #state{held_bytes = Bytes} = State) ->
     case Bytes + charge(Data) > State#state.max_buffered_body of
         true ->
-            {error, {connection_error, ?H3_EXCESSIVE_LOAD, <<"streams held before SETTINGS">>},
+            {error, {connection_error, ?H3_EXCESSIVE_LOAD, <<"held stream data over the limit">>},
                 State};
         false ->
             {ok, State#state{
@@ -3926,7 +3949,7 @@ update_stream_with_headers(Headers, Stream, Role, State) ->
         %% Validate pseudo-headers based on role
         case Role of
             server ->
-                validate_request_headers(Stream1, State),
+                validate_request_headers(Stream1, State#state.local_connect_enabled),
                 {ok, Stream1};
             client ->
                 validate_response_headers(Stream1, Headers),
@@ -4109,18 +4132,20 @@ do_update_stream_with_headers([{<<$:, _/binary>> = Name, _} | _], _Stream, _Seen
 do_update_stream_with_headers([_ | Rest], Stream, _SeenRegular) ->
     do_update_stream_with_headers(Rest, Stream, true).
 
-%% Validate request pseudo-headers (server receiving requests - RFC 9114 Section 4.3.1)
+%% Validate request pseudo-headers (RFC 9114 Section 4.3.1). ConnectEnabled
+%% says whether the receiver of the request sent SETTINGS_ENABLE_CONNECT_PROTOCOL
+%% (RFC 8441 Section 3): ours for a request received, the peer's for one sent.
 %% RFC 9114 §4.3.1: request MUST NOT contain response pseudo-headers (e.g. :status).
-validate_request_headers(#h3_stream{status = Status}, _State) when Status =/= undefined ->
+validate_request_headers(#h3_stream{status = Status}, _ConnectEnabled) when Status =/= undefined ->
     throw({header_error, {prohibited_pseudo_header, <<":status">>}});
-validate_request_headers(#h3_stream{method = undefined}, _State) ->
+validate_request_headers(#h3_stream{method = undefined}, _ConnectEnabled) ->
     throw({header_error, {missing_pseudo_header, <<":method">>}});
 %% RFC 9220 extended CONNECT: :method=CONNECT + :protocol requires
-%% local SETTINGS_ENABLE_CONNECT_PROTOCOL=1 (we are the receiver) and
-%% includes :scheme/:path/:authority (the opposite of plain CONNECT).
+%% SETTINGS_ENABLE_CONNECT_PROTOCOL=1 from the receiver and includes
+%% :scheme/:path/:authority (the opposite of plain CONNECT).
 validate_request_headers(
     #h3_stream{method = <<"CONNECT">>, protocol = Protocol},
-    #state{local_connect_enabled = false}
+    false
 ) when Protocol =/= undefined ->
     throw({header_error, extended_connect_not_enabled});
 validate_request_headers(
@@ -4148,47 +4173,46 @@ validate_request_headers(
             validate_authority_and_host(Stream),
             ok
     end;
-%% Plain CONNECT (RFC 9114 Section 4.4): no scheme/path/protocol; authority required;
-%% peer must have advertised CONNECT support if we are the originator.
-validate_request_headers(#h3_stream{method = <<"CONNECT">>, scheme = Scheme}, _State) when
+%% Plain CONNECT (RFC 9114 Section 4.4): no scheme/path/protocol; authority
+%% required. It needs no setting: RFC 8441 Section 3 gates only :protocol.
+validate_request_headers(#h3_stream{method = <<"CONNECT">>, scheme = Scheme}, _ConnectEnabled) when
     Scheme =/= undefined
 ->
     throw({header_error, {invalid_connect, scheme_present}});
-validate_request_headers(#h3_stream{method = <<"CONNECT">>, path = Path}, _State) when
+validate_request_headers(#h3_stream{method = <<"CONNECT">>, path = Path}, _ConnectEnabled) when
     Path =/= undefined
 ->
     throw({header_error, {invalid_connect, path_present}});
 validate_request_headers(
-    #h3_stream{method = <<"CONNECT">>},
-    #state{peer_connect_enabled = false}
+    #h3_stream{method = <<"CONNECT">>, authority = undefined}, _ConnectEnabled
 ) ->
-    throw({header_error, connect_not_enabled});
-validate_request_headers(#h3_stream{method = <<"CONNECT">>, authority = undefined}, _State) ->
     throw({header_error, {missing_pseudo_header, <<":authority">>}});
-validate_request_headers(#h3_stream{method = <<"CONNECT">>}, _State) ->
+validate_request_headers(#h3_stream{method = <<"CONNECT">>}, _ConnectEnabled) ->
     %% CONNECT request is valid
     ok;
 %% Non-CONNECT must not carry :protocol (RFC 9220).
-validate_request_headers(#h3_stream{protocol = Protocol}, _State) when Protocol =/= undefined ->
+validate_request_headers(#h3_stream{protocol = Protocol}, _ConnectEnabled) when
+    Protocol =/= undefined
+->
     throw({header_error, {invalid_field, <<":protocol">>, Protocol}});
 %% Non-CONNECT requests
-validate_request_headers(#h3_stream{scheme = undefined}, _State) ->
+validate_request_headers(#h3_stream{scheme = undefined}, _ConnectEnabled) ->
     throw({header_error, {missing_pseudo_header, <<":scheme">>}});
-validate_request_headers(#h3_stream{path = undefined}, _State) ->
+validate_request_headers(#h3_stream{path = undefined}, _ConnectEnabled) ->
     throw({header_error, {missing_pseudo_header, <<":path">>}});
-validate_request_headers(#h3_stream{path = <<>>}, _State) ->
+validate_request_headers(#h3_stream{path = <<>>}, _ConnectEnabled) ->
     throw({header_error, {invalid_pseudo_header, <<":path">>, empty}});
 %% RFC 9114 §4.3.1 / RFC 9110 §7.2: non-CONNECT requests need an authority,
 %% provided by either :authority or Host. When both are present, they must
 %% match.
-validate_request_headers(#h3_stream{method = Method} = Stream, _State) when
+validate_request_headers(#h3_stream{method = Method} = Stream, _ConnectEnabled) when
     Method =/= <<"CONNECT">>
 ->
     validate_scheme_value(Stream#h3_stream.scheme),
     validate_path_form(Method, Stream#h3_stream.path),
     validate_authority_and_host(Stream),
     ok;
-validate_request_headers(_, _State) ->
+validate_request_headers(_, _ConnectEnabled) ->
     ok.
 
 %% RFC 9110 §4.2 / RFC 3986 §3.1: scheme must be ALPHA *(ALPHA / DIGIT / "+" /
@@ -4563,7 +4587,7 @@ validate_outbound_request_headers(Headers, State) ->
         check_duplicate_headers(Headers),
         Template = #h3_stream{id = 0, type = request, state = open, headers = Headers},
         Stream = do_update_stream_with_headers(Headers, Template, false),
-        validate_request_headers(Stream, State),
+        validate_request_headers(Stream, State#state.peer_connect_enabled),
         ok
     catch
         throw:{header_error, Reason} -> {error, Reason}
@@ -5315,21 +5339,11 @@ deliver_body(StreamId, Payload, false, #h3_stream{flow = abandoned}, _State) whe
 deliver_body(StreamId, Payload, Fin, Stream, State) ->
     case body_fits(StreamId, Payload, State) of
         true ->
-            Stream1 = release_for_owner(StreamId, Stream, State),
             State1 = notify_stream_data(StreamId, Payload, Fin, State),
-            {ok, finish_on_fin(owe(Stream1, Payload), Fin), State1};
+            {ok, finish_on_fin(owe(Stream, Payload), Fin), State1};
         false ->
             {error, {stream_reset, StreamId, ?H3_EXCESSIVE_LOAD}}
     end.
-
-%% A client hands a held stream's body to its owner, who does not consume.
-release_for_owner(StreamId, #h3_stream{flow = held} = Stream, #state{role = client} = State) ->
-    case maps:is_key(StreamId, State#state.stream_handlers) of
-        true -> Stream;
-        false -> make_auto(StreamId, Stream, State)
-    end;
-release_for_owner(_StreamId, Stream, _State) ->
-    Stream.
 
 finish_on_fin(Stream, true) ->
     close_half(remote, Stream#h3_stream{frame_state = complete});
@@ -5390,7 +5404,7 @@ body_fits(StreamId, Payload, #state{role = server} = State) ->
         true ->
             true;
         false ->
-            Held = State#state.buffered_bytes + held_behind_blocked(StreamId, State),
+            Held = State#state.buffered_bytes + buffered_elsewhere(StreamId, State),
             Held + charge(Payload) =< State#state.max_buffered_body
     end;
 body_fits(_StreamId, _Payload, _State) ->
@@ -5809,8 +5823,11 @@ send_goaway(
     end.
 
 %% RFC 9114 §5.2 / §7.2.6: GOAWAY identifier marks the first stream/push that
-%% will NOT be processed. Server sends LastId + 4 (next client-initiated bidi).
-%% Client sends the next push ID it will refuse.
+%% will NOT be processed. Server sends LastId + 4 (next client-initiated bidi),
+%% or 0 when it processed no request. Client sends the next push ID it will
+%% refuse.
+goaway_id_to_send(#state{role = server, last_stream_id = undefined}) ->
+    0;
 goaway_id_to_send(#state{role = server, last_stream_id = LastId}) ->
     LastId + 4;
 goaway_id_to_send(#state{role = client, last_accepted_push_id = undefined}) ->
@@ -5962,7 +5979,8 @@ peer_supports_datagrams(_) -> false.
 
 %% RFC 9297 §2.1 inbound datagram. Peel the quarter-stream-id varint
 %% and deliver the payload tagged with the full stream id to the owner.
-%% Datagrams for unknown streams are dropped silently per §5.
+%% Datagrams for unknown streams, or streams whose receive side is closed,
+%% are dropped silently.
 %%
 %% A datagram that does not decode, or whose quarter stream id is above
 %% 2^60-1 — a client-initiated bidirectional stream id divided by four
@@ -5971,11 +5989,12 @@ peer_supports_datagrams(_) -> false.
 deliver_h3_datagram(Data, #state{owner = Owner} = State) ->
     case decode_h3_datagram(Data) of
         {ok, StreamId, Payload} ->
-            case live_stream(StreamId, State#state.streams) of
-                {ok, _} ->
+            %% Dropped once the stream's receive side is closed.
+            case still_reading(StreamId, State) of
+                true ->
                     Owner ! {quic_h3, self(), {datagram, StreamId, Payload}},
                     {ok, State};
-                error ->
+                false ->
                     {ok, State}
             end;
         error ->

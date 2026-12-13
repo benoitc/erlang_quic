@@ -35,6 +35,53 @@ fast_path_is_not_abandoned_early_test() ->
     ),
     ?assertEqual(validating_peer, (S2#state.mig)#mig.migration_state).
 
+%% A probe the peer answers leaves no resend timer behind.
+validated_probe_leaves_no_timer_test() ->
+    S0 = probing_client(),
+    [#path_state{challenge_data = Data, probe_timer = Ref}] =
+        quic_connection_test_support:alt_paths(S0),
+    ?assert(is_reference(Ref)),
+    S1 = quic_connection:handle_path_response(Data, S0),
+    ?assertEqual([], timers(S1)),
+    ?assertEqual(none, probe_timeout(3 * quic_loss:base_pto(S1#state.loss_state) + 300)).
+
+%% Closing the connection takes the probe timers with it.
+close_cancels_probe_timers_test() ->
+    S0 = probing_client(),
+    S1 = quic_connection:initiate_close(normal, S0),
+    ?assertMatch([_], quic_connection_test_support:alt_paths(S1)),
+    ?assertEqual([], timers(S1)),
+    ?assertEqual(none, probe_timeout(3 * quic_loss:base_pto(S1#state.loss_state) + 300)).
+
+%% A client probing the server's preferred address on a fast path.
+probing_client() ->
+    flush_probe_timeouts(),
+    S0 = quic_connection_test_support:client_with_preferred_address(true),
+    LS = lists:foldl(
+        fun(_, L) -> quic_loss:update_rtt(L, 2, 0) end, S0#state.loss_state, lists:seq(1, 20)
+    ),
+    quic_connection:maybe_probe_preferred_address(S0#state{
+        owner = owner(), loss_state = LS, pmtu_state = quic_pmtu:new()
+    }).
+
+timers(S) ->
+    [
+        T
+     || #path_state{probe_timer = T} <- quic_connection_test_support:alt_paths(S), T =/= undefined
+    ].
+
+probe_timeout(Wait) ->
+    receive
+        {path_probe_timeout, _, _} = M -> M
+    after Wait -> none
+    end.
+
+flush_probe_timeouts() ->
+    case probe_timeout(0) of
+        none -> ok;
+        _ -> flush_probe_timeouts()
+    end.
+
 timeouts(0, S) ->
     S;
 timeouts(N, S0) ->

@@ -43,7 +43,6 @@
     on_packet_sent/8,
     on_packets_sent_run/4,
     on_ack_received/4,
-    confirm_losses/2,
 
     %% Retransmission
     retransmittable_frames/1,
@@ -54,6 +53,7 @@
     detect_lost_packets/3,
     get_loss_time_and_space/1,
     largest_acked/2,
+    peer_largest_acked/2,
 
     %% RTT
     update_rtt/3,
@@ -105,7 +105,6 @@
 %% this many the oldest are forgotten.
 -define(MAX_ACK_ONLY, 128).
 % 1 millisecond
--define(MAX_PTO_MS, 5000).
 -define(GRANULARITY, 1).
 -define(PERSISTENT_CONGESTION_THRESHOLD, 3).
 % RFC 9002 default is 333ms, but 100ms is more aggressive for faster ramp-up
@@ -802,16 +801,6 @@ loss_kind(PN, LargestAcked, #pn_loss{reorder_threshold = PT}) when PN =< Largest
 loss_kind(_PN, _LargestAcked, _P) ->
     time.
 
-%% @doc A congestion signal that is not a loss, an ECN-CE mark, makes the
-%% space's current loss episode real: no late acknowledgement undoes
-%% its window cut.
--spec confirm_losses(space(), loss_state()) -> loss_state().
-confirm_losses(Space, State) ->
-    case pn(Space, State) of
-        #pn_loss{recent_lost = []} -> State;
-        P -> set_pn(Space, P#pn_loss{loss_confirmed = true}, State)
-    end.
-
 %% Split the remembered losses into those this ACK covers (spurious) and
 %% the rest, raise the thresholds for the spurious ones, and age out
 %% losses older than two RTTs as real. Returns the updated space, the
@@ -925,6 +914,12 @@ largest_acked(#loss_state{} = State, Space) ->
         undefined -> 0;
         LargestAcked -> LargestAcked
     end.
+
+%% @doc The highest packet number acknowledged in a space, or
+%% `undefined' before anything has been.
+-spec peer_largest_acked(loss_state() | undefined, space()) -> non_neg_integer() | undefined.
+peer_largest_acked(undefined, _Space) -> undefined;
+peer_largest_acked(#loss_state{} = State, Space) -> (pn(Space, State))#pn_loss.largest_acked.
 
 %% @doc The path's RTT estimate, read through quic_rtt.
 -spec rtt(loss_state()) -> quic_rtt:state().
@@ -1248,13 +1243,8 @@ spans(_Start, _End, _Duration) -> false.
 
 pto(#loss_state{rtt = RTT, pto_count = PTOCount}, MaxAckDelay) ->
     PTO = quic_rtt:smoothed(RTT) + max(4 * quic_rtt:var(RTT), ?GRANULARITY) + MaxAckDelay,
-    %% Exponential backoff
-    %% Exponential backoff, capped: uncapped doubling reaches tens of
-    %% seconds after a loss streak, and a probe that arrives after the
-    %% peer's patience is a probe that never happened. Probes are tiny,
-    %% so a bounded worst-case interval costs nothing while keeping
-    %% recovery inside real-world request timeouts.
-    min(PTO bsl PTOCount, ?MAX_PTO_MS).
+    %% RFC 9002 Section 6.2.1: each expiration doubles it; the idle timeout bounds the total.
+    PTO bsl PTOCount.
 
 %% @doc The application-space PTO without backoff: how long an ACK for a
 %% packet sent now should take on this path.

@@ -42,7 +42,7 @@
     add_preferred_address_cid/3,
     issue_cid/3,
     record_initial_reset_token/2,
-    prune_retired_peer/1,
+    prune_retired_peer/2,
     retire_peer/2,
     peer_entries/1,
     peer_active_count/1,
@@ -170,12 +170,17 @@ local_active_count(#cid_pool_state{local = Local}) -> active_count(Local).
 %% Returns the sequence numbers this frame retires, for the caller to
 %% announce. They are captured before the entries are marked, so the
 %% announcement does not depend on a status the marking clears. The entries
-%% stay in the pool as retired until prune_retired_peer/1, so a retired
-%% current DCID can still be replaced first.
+%% stay in the pool as retired until prune_retired_peer/2 sees their
+%% RETIRE_CONNECTION_ID acknowledged, so a retired current DCID can still
+%% be replaced first and a repeated frame is a duplicate.
+%%
+%% RFC 9000 Section 5.1.2: more than twice our active_connection_id_limit
+%% retirements awaiting acknowledgement is `retire_limit_exceeded'.
 -spec add_peer_cid(pool(), non_neg_integer(), non_neg_integer(), binary(), binary() | undefined) ->
     {ok, pool(), [non_neg_integer()]}
     | {duplicate, pool()}
     | {error, limit_exceeded}
+    | {error, retire_limit_exceeded}
     | {error, {reuse, non_neg_integer()}}.
 add_peer_cid(
     #cid_pool_state{peer = Peer, local_active_limit = Limit, peer_retire_prior_to = Floor} =
@@ -193,21 +198,36 @@ add_peer_cid(
             {error, {reuse, SeqNum}};
         false when SeqNum < RetirePrior ->
             %% RFC 9000 Section 19.15: retired on arrival.
-            {ok, Pool, [SeqNum]};
+            Entry = #cid_entry{
+                seq_num = SeqNum, cid = CID, stateless_reset_token = Token, status = retired
+            },
+            within_retire_limit(Pool#cid_pool_state{peer = [Entry | Peer]}, [SeqNum]);
         false ->
-            ToRetire = [S || #cid_entry{seq_num = S, status = active} <- Peer, S < RetirePrior],
-            Marked = [retire_if_below(RetirePrior, E) || E <- Peer],
             Entry = #cid_entry{
                 seq_num = SeqNum, cid = CID, stateless_reset_token = Token, status = active
             },
-            NewPeer = [Entry | Marked],
-            case active_count(NewPeer) > Limit of
-                true ->
-                    {error, limit_exceeded};
-                false ->
-                    {ok, Pool#cid_pool_state{peer = NewPeer, peer_retire_prior_to = RetirePrior},
-                        ToRetire}
-            end
+            add_active_peer_cid(Pool, Entry, RetirePrior, Limit)
+    end.
+
+%% Retire what RetirePrior covers, then add Entry within the limit.
+add_active_peer_cid(#cid_pool_state{peer = Peer} = Pool, Entry, RetirePrior, Limit) ->
+    ToRetire = [S || #cid_entry{seq_num = S, status = active} <- Peer, S < RetirePrior],
+    NewPeer = [Entry | [retire_if_below(RetirePrior, E) || E <- Peer]],
+    case active_count(NewPeer) > Limit of
+        true ->
+            {error, limit_exceeded};
+        false ->
+            within_retire_limit(
+                Pool#cid_pool_state{peer = NewPeer, peer_retire_prior_to = RetirePrior}, ToRetire
+            )
+    end.
+
+within_retire_limit(Pool, []) ->
+    {ok, Pool, []};
+within_retire_limit(#cid_pool_state{peer = Peer, local_active_limit = Limit} = Pool, ToRetire) ->
+    case length([E || #cid_entry{status = retired} = E <- Peer]) > 2 * Limit of
+        true -> {error, retire_limit_exceeded};
+        false -> {ok, Pool, ToRetire}
     end.
 
 %% @doc Take the CID carried in the server's preferred_address transport
@@ -251,11 +271,19 @@ record_initial_reset_token(#cid_pool_state{peer = Peer} = Pool, Token) when
 record_initial_reset_token(Pool, _Token) ->
     Pool.
 
-%% @doc Drop retired peer CIDs. RETIRE_CONNECTION_ID has been sent for them
-%% and we will not use them again (RFC 9000 Section 5.1.2).
--spec prune_retired_peer(pool()) -> pool().
-prune_retired_peer(#cid_pool_state{peer = Peer} = Pool) ->
-    Pool#cid_pool_state{peer = [E || #cid_entry{status = St} = E <- Peer, St =/= retired]}.
+%% @doc Drop the retired peer CIDs whose RETIRE_CONNECTION_ID the peer
+%% acknowledged (RFC 9000 Section 5.1.2).
+-spec prune_retired_peer(pool(), [non_neg_integer()]) -> pool().
+prune_retired_peer(Pool, []) ->
+    Pool;
+prune_retired_peer(#cid_pool_state{peer = Peer} = Pool, AckedSeqs) ->
+    Pool#cid_pool_state{
+        peer = [
+            E
+         || #cid_entry{seq_num = S, status = St} = E <- Peer,
+            St =/= retired orelse not lists:member(S, AckedSeqs)
+        ]
+    }.
 
 %% @doc Retire one peer CID by value, reporting its sequence number so the
 %% caller can announce it. Used when a path stops using a CID, which
