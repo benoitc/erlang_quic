@@ -63,7 +63,7 @@ stream_error_stops_the_handler_test_() ->
             {quic, Fake,
                 {stream_data, 0, headers_frame(<<"/slow">>, [{<<"content-length">>, <<"5">>}]),
                     false}},
-        Handler = handler(),
+        Handler = handler(Conn),
         Mon = erlang:monitor(process, Handler),
         Conn ! {quic, Fake, {stream_data, 0, <<>>, true}},
         ?assertMatch({shutdown, {stream_reset, 0, _}}, down(Mon)),
@@ -139,7 +139,7 @@ finished_request_keeps_its_handler_test_() ->
     {setup, fun setup/0, fun teardown/1, fun() ->
         {Fake, Conn} = start_server(),
         Conn ! {quic, Fake, {stream_data, 0, headers_frame(<<"/answer">>, []), true}},
-        Handler = handler(),
+        Handler = handler(Conn),
         receive
             {answered, Handler} -> ok
         after 500 -> error(not_answered)
@@ -212,13 +212,13 @@ request_in_early_data_waits_for_the_handshake_test_() ->
         ?assertEqual(
             none,
             receive
-                {handler, P} -> P
+                {handler, Conn, P} -> P
             after 100 -> none
             end
         ),
         ?assertEqual([], flush_requests()),
         Conn ! {quic, Fake, {connected, #{}}},
-        _ = handler(),
+        _ = handler(Conn),
         ?assertEqual([0], flush_requests()),
         stop(Conn, Fake)
     end}.
@@ -268,7 +268,7 @@ request_at_or_above_goaway_is_rejected_test_() ->
         ?assertEqual(
             none,
             receive
-                {handler, P} -> P
+                {handler, Conn, P} -> P
             after 100 -> none
             end
         ),
@@ -342,7 +342,7 @@ datagram_after_the_request_fin_is_dropped_test_() ->
         Conn ! {quic, Fake, {datagram, <<0, "open">>}},
         ?assertEqual({datagram, 0, <<"open">>}, datagram(Conn)),
         Conn ! {quic, Fake, {stream_data, 4, headers_frame(<<"/slow">>, []), true}},
-        _ = handler(),
+        _ = handler(Conn),
         Conn ! {quic, Fake, {datagram, <<1, "ended">>}},
         ?assertEqual(none, datagram(Conn)),
         stop(Conn, Fake)
@@ -411,13 +411,13 @@ start_server(Opts, PeerSettings) ->
 handle(_Test, _Conn, _StreamId, undefined) ->
     %% a CONNECT
     ok;
-handle(Test, _Conn, _StreamId, <<"/slow">>) ->
-    Test ! {handler, self()},
+handle(Test, Conn, _StreamId, <<"/slow">>) ->
+    Test ! {handler, Conn, self()},
     receive
     after infinity -> ok
     end;
 handle(Test, Conn, StreamId, <<"/register">>) ->
-    Test ! {handler, self()},
+    Test ! {handler, Conn, self()},
     ok = quic_h3:set_stream_handler(Conn, StreamId, self()),
     Test ! {registered, self()},
     receive
@@ -427,7 +427,7 @@ handle(Test, Conn, StreamId, <<"/register">>) ->
     after infinity -> ok
     end;
 handle(Test, Conn, StreamId, <<"/hand_over">>) ->
-    Test ! {handler, self()},
+    Test ! {handler, Conn, self()},
     Session = spawn(fun() ->
         receive
             {quic_h3, Conn, {stream_reset, _, _} = Reset} -> Test ! {told, self(), Reset}
@@ -439,7 +439,7 @@ handle(Test, Conn, StreamId, <<"/hand_over">>) ->
     after infinity -> ok
     end;
 handle(Test, Conn, StreamId, <<"/answer">>) ->
-    Test ! {handler, self()},
+    Test ! {handler, Conn, self()},
     ok = quic_h3:send_response(Conn, StreamId, 200, []),
     ok = quic_h3:send_data(Conn, StreamId, <<"ok">>, true),
     Test ! {answered, self()},
@@ -447,7 +447,7 @@ handle(Test, Conn, StreamId, <<"/answer">>) ->
     after infinity -> ok
     end;
 handle(Test, Conn, StreamId, <<"/cancel">>) ->
-    Test ! {handler, self()},
+    Test ! {handler, Conn, self()},
     ok = quic_h3:cancel(Conn, StreamId),
     _ = sys:get_state(Conn),
     Test ! {cancelled, self()},
@@ -457,11 +457,13 @@ handle(Test, Conn, StreamId, <<"/cancel">>) ->
 
 request(Conn, Fake, StreamId, Path) ->
     Conn ! {quic, Fake, {stream_data, StreamId, headers_frame(Path, []), false}},
-    handler().
+    handler(Conn).
 
-handler() ->
+%% The handler of a request on Conn; one left over from another test's
+%% connection does not match.
+handler(Conn) ->
     receive
-        {handler, Pid} -> Pid
+        {handler, Conn, Pid} -> Pid
     after 500 -> error(handler_not_run)
     end.
 
