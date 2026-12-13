@@ -162,7 +162,8 @@ All notable changes to this project will be documented in this file.
   64 KiB, an accepting node now closes the connection; handshake
   messages are far smaller. A dialing node instead holds the peer back
   with flow control until the handshake completes, since a legitimate
-  peer may start sending as soon as its own side is done.
+  peer may start sending as soon as its own side is done, and closes
+  the connection if the peer ends or resets a stream it holds back.
 - A distribution listener without an `auth_callback` that names the
   node made an atom of the node name a connecting peer announced,
   before the cookie had been checked. Atoms are never freed, so
