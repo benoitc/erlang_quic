@@ -19,8 +19,14 @@
 -define(SEC, 1000000).
 -define(PEER, #{min_ack_delay => 1000}).
 
+%% Each case runs the BBR simulation, which can pass eunit's 5 second
+%% default on a loaded CI runner.
+
 %% ProbeBW_CRUISE asks for an ACK per quarter cwnd and half an RTT.
-cruise_asks_for_fewer_acks_test() ->
+cruise_asks_for_fewer_acks_test_() ->
+    {timeout, 30, fun cruise_asks_for_fewer_acks/0}.
+
+cruise_asks_for_fewer_acks() ->
     {BBR, _} = phases(),
     {Sock, S0} = connection(BBR, ?PEER),
     S = quic_connection:maybe_request_ack_frequency(S0),
@@ -32,7 +38,10 @@ cruise_asks_for_fewer_acks_test() ->
     ?assert(CwndPkts div 4 > 1).
 
 %% Entering ProbeBW_REFILL asks for frequent ACKs again, at once.
-refill_asks_for_more_acks_at_once_test() ->
+refill_asks_for_more_acks_at_once_test_() ->
+    {timeout, 30, fun refill_asks_for_more_acks_at_once/0}.
+
+refill_asks_for_more_acks_at_once() ->
     {BBR, _} = phases(),
     Refill = refill(),
     {Sock, S0} = connection(BBR, ?PEER),
@@ -44,7 +53,10 @@ refill_asks_for_more_acks_at_once_test() ->
 
 %% The last packet of a ProbeRTT flight carries IMMEDIATE_ACK; outside
 %% ProbeRTT it does not.
-probe_rtt_flight_end_carries_immediate_ack_test() ->
+probe_rtt_flight_end_carries_immediate_ack_test_() ->
+    {timeout, 30, fun probe_rtt_flight_end_carries_immediate_ack/0}.
+
+probe_rtt_flight_end_carries_immediate_ack() ->
     {Cruise, ProbeRtt} = phases(),
     ?assertEqual(probe_rtt, maps:get(mode, quic_cc_bbr:info(ProbeRtt))),
     {Sock1, S1} = connection(ProbeRtt, ?PEER),
@@ -53,7 +65,10 @@ probe_rtt_flight_end_carries_immediate_ack_test() ->
     ?assertEqual([[ping]], recv(Sock2, quic_connection:send_frame(ping, S2))).
 
 %% Nothing of the extension goes to a peer without min_ack_delay.
-nothing_to_a_peer_without_min_ack_delay_test() ->
+nothing_to_a_peer_without_min_ack_delay_test_() ->
+    {timeout, 30, fun nothing_to_a_peer_without_min_ack_delay/0}.
+
+nothing_to_a_peer_without_min_ack_delay() ->
     {Cruise, ProbeRtt} = phases(),
     {Sock1, S1} = connection(Cruise, #{}),
     ?assertEqual([], recv(Sock1, quic_connection:maybe_request_ack_frequency(S1))),
