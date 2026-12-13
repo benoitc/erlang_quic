@@ -725,11 +725,13 @@ handshaking(info, {handshake_complete, Node, DHandle}, State) ->
         dhandle = DHandle,
         input_handler = InputHandler
     },
+    release_handshake_credit(State1),
     {next_state, connected, State1};
 %% Legacy handshake complete notification (for backward compatibility)
 handshaking(info, {handshake_complete, Node}, State) ->
     ?LOG_WARNING(#{what => handshake_complete_no_dhandle, node => Node}, ?QUIC_LOG_META),
     State1 = State#state{node = Node},
+    release_handshake_credit(State1),
     {next_state, connected, State1};
 handshaking(EventType, Event, State) ->
     handle_common_event(EventType, Event, handshaking, State).
@@ -1055,7 +1057,7 @@ handle_common_event(
                             handle_stream_data(StreamId, Data, StateName, State)
                     end;
                 _ ->
-                    handle_stream_data(StreamId, Data, StateName, State)
+                    early_stream_data(StreamId, Data, Fin, State)
             end
     end;
 %% Handle stream reset for user streams
@@ -1868,22 +1870,39 @@ handle_stream_data(
                 recv_oct = RecvOct + byte_size(Data)
             }}
     end;
-%% Until dist_util has checked both cookies only a bounded amount is
-%% buffered: on the accepting side until get_address/2 names the peer, on
-%% the dialing side, whose node is set from the start, until the
-%% handshake completes.
-handle_stream_data(StreamId, Data, StateName, #state{pending_data_buffers = Buffers} = State) ->
-    case
-        before_cookie_check(StateName, State) andalso
-            buffered_bytes(Buffers) + byte_size(Data) > ?QUIC_DIST_HANDSHAKE_BUFFER_MAX
-    of
-        true -> handshake_buffer_exceeded(State);
-        false -> buffer_stream_data(StreamId, Data, State)
+handle_stream_data(StreamId, Data, _StateName, State) ->
+    buffer_stream_data(StreamId, Data, State).
+
+%% Until dist_util has checked both cookies at most 64 KiB is buffered.
+%% Past it the accepting side, whose peer is not named yet, closes. The
+%% dialing side, whose legitimate peer may send as soon as it is up,
+%% holds it back with stream credit until the handshake completes, and
+%% closes if a held stream ends, since that would release its credit.
+early_stream_data(StreamId, Data, Fin, #state{pending_data_buffers = Buffers} = State) ->
+    Over =
+        before_cookie_check(State) andalso
+            buffered_bytes(Buffers) + byte_size(Data) > ?QUIC_DIST_HANDSHAKE_BUFFER_MAX,
+    case {Over, State#state.role, Fin} of
+        {false, _, _} ->
+            buffer_stream_data(StreamId, Data, State);
+        {true, client, false} ->
+            _ = quic:set_stream_flow_control(State#state.conn, StreamId, manual),
+            buffer_stream_data(StreamId, Data, State);
+        {true, _, _} ->
+            handshake_buffer_exceeded(State)
     end.
 
-before_cookie_check(_StateName, #state{node = undefined}) -> true;
-before_cookie_check(StateName, #state{role = client}) -> StateName =/= connected;
-before_cookie_check(_StateName, _State) -> false.
+%% Streams held back during the handshake get their credit back once it
+%% has completed; for the others this changes nothing.
+release_handshake_credit(#state{conn = Conn, pending_data_buffers = Buffers}) ->
+    _ = [quic:set_stream_flow_control(Conn, Sid, auto) || Sid <- maps:keys(Buffers)],
+    ok.
+
+%% Before the connected state: the accepting side until it names the
+%% peer, the dialing side until the handshake completes.
+before_cookie_check(#state{node = undefined}) -> true;
+before_cookie_check(#state{role = client}) -> true;
+before_cookie_check(_State) -> false.
 
 buffered_bytes(Buffers) ->
     maps:fold(fun(_Sid, B, Acc) -> Acc + byte_size(B) end, 0, Buffers).
