@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [3.4.0] - 2026-12-13
 
 ### Added
 - `quic:server_name/1` returns the server name (SNI) the client sent
