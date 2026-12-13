@@ -312,6 +312,28 @@ dialing_held_stream_is_released_on_handshake_complete_test() ->
     gen_statem:stop(Ctrl),
     Conn ! stop.
 
+%% A held stream that is reset would hand its credit back while its
+%% bytes stay buffered.
+dialing_held_stream_that_is_reset_stops_test() ->
+    {Conn, Ctrl} = dialing_controller(),
+    Sid = ?QUIC_DIST_DATA_STREAM_BASE + 1,
+    MRef = erlang:monitor(process, Ctrl),
+    Ctrl ! {quic, Conn, {stream_data, Sid, filler(70000), false}},
+    ?assertEqual({flow, Sid, manual}, next_flow()),
+    Ctrl ! {quic, Conn, {stream_reset, Sid, 0}},
+    ?assertEqual(normal, down_reason(MRef)),
+    Conn ! stop.
+
+%% Under the bound nothing is held, and a reset changes nothing.
+dialing_reset_under_bound_is_ignored_test() ->
+    {Conn, Ctrl} = dialing_controller(),
+    Sid = ?QUIC_DIST_DATA_STREAM_BASE + 1,
+    Ctrl ! {quic, Conn, {stream_data, Sid, filler(1000), false}},
+    Ctrl ! {quic, Conn, {stream_reset, Sid, 0}},
+    ?assertEqual(handshaking, current_state(Ctrl)),
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
 %% A held stream that ends would release its credit.
 dialing_held_stream_that_ends_stops_test() ->
     {Conn, Ctrl} = dialing_controller(),

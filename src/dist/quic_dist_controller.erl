@@ -1064,7 +1064,7 @@ handle_common_event(
 handle_common_event(
     info,
     {quic, Conn, {stream_reset, StreamId, ErrorCode}},
-    _StateName,
+    StateName,
     #state{conn = Conn, node = Node, user_streams = Streams} = State
 ) ->
     case maps:find(StreamId, Streams) of
@@ -1077,8 +1077,12 @@ handle_common_event(
             NewStreams = maps:remove(StreamId, Streams),
             {keep_state, State#state{user_streams = NewStreams}};
         error ->
-            %% Not a user stream or not known - ignore
-            {keep_state, State}
+            %% A held stream that is reset would hand its credit back to
+            %% the peer while its bytes stay buffered, as one that ends.
+            case held_stream(StreamId, StateName, State) of
+                true -> handshake_buffer_exceeded(State);
+                false -> {keep_state, State}
+            end
     end;
 handle_common_event(
     info,
@@ -1891,6 +1895,16 @@ early_stream_data(StreamId, Data, Fin, #state{pending_data_buffers = Buffers} = 
         {true, _, _} ->
             handshake_buffer_exceeded(State)
     end.
+
+%% A stream the dialing side holds back: it buffered data before the
+%% handshake completed, past the bound.
+held_stream(StreamId, StateName, #state{role = client, pending_data_buffers = Buffers}) when
+    StateName =/= connected
+->
+    is_map_key(StreamId, Buffers) andalso
+        buffered_bytes(Buffers) > ?QUIC_DIST_HANDSHAKE_BUFFER_MAX;
+held_stream(_StreamId, _StateName, _State) ->
+    false.
 
 %% Streams held back during the handshake get their credit back once it
 %% has completed; for the others this changes nothing.
