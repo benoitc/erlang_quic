@@ -1868,20 +1868,22 @@ handle_stream_data(
                 recv_oct = RecvOct + byte_size(Data)
             }}
     end;
-%% Until dist_util has checked both cookies (get_address/2 names the
-%% peer) only a bounded amount is buffered.
-handle_stream_data(
-    StreamId,
-    Data,
-    _StateName,
-    #state{node = undefined, pending_data_buffers = Buffers} = State
-) ->
-    case buffered_bytes(Buffers) + byte_size(Data) > ?QUIC_DIST_HANDSHAKE_BUFFER_MAX of
+%% Until dist_util has checked both cookies only a bounded amount is
+%% buffered: on the accepting side until get_address/2 names the peer, on
+%% the dialing side, whose node is set from the start, until the
+%% handshake completes.
+handle_stream_data(StreamId, Data, StateName, #state{pending_data_buffers = Buffers} = State) ->
+    case
+        before_cookie_check(StateName, State) andalso
+            buffered_bytes(Buffers) + byte_size(Data) > ?QUIC_DIST_HANDSHAKE_BUFFER_MAX
+    of
         true -> handshake_buffer_exceeded(State);
         false -> buffer_stream_data(StreamId, Data, State)
-    end;
-handle_stream_data(StreamId, Data, _StateName, State) ->
-    buffer_stream_data(StreamId, Data, State).
+    end.
+
+before_cookie_check(_StateName, #state{node = undefined}) -> true;
+before_cookie_check(StateName, #state{role = client}) -> StateName =/= connected;
+before_cookie_check(_StateName, _State) -> false.
 
 buffered_bytes(Buffers) ->
     maps:fold(fun(_Sid, B, Acc) -> Acc + byte_size(B) end, 0, Buffers).
