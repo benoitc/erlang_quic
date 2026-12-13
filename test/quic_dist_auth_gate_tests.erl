@@ -277,6 +277,30 @@ data_stream_buffered_once_named_test() ->
     gen_statem:stop(Ctrl),
     Conn ! stop.
 
+%% A dialing controller knows its peer's name from the start; the bound
+%% holds until the handshake completes.
+dialing_controller() ->
+    Conn = fake_conn(self()),
+    {ok, Ctrl} = quic_dist_controller:start_link(Conn, client),
+    quic_dist_controller:set_node(Ctrl, 'b@host'),
+    handshaking = wait_for_state(Ctrl, handshaking, 40),
+    {Conn, Ctrl}.
+
+dialing_data_stream_over_bound_stops_test() ->
+    {Conn, Ctrl} = dialing_controller(),
+    MRef = erlang:monitor(process, Ctrl),
+    Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_DATA_STREAM_BASE + 1, filler(70000), false}},
+    ?assertEqual(normal, down_reason(MRef)),
+    Conn ! stop.
+
+dialing_data_stream_under_bound_is_buffered_test() ->
+    {Conn, Ctrl} = dialing_controller(),
+    Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_DATA_STREAM_BASE + 1, filler(1000), false}},
+    ?assertEqual(handshaking, current_state(Ctrl)),
+    ?assert(is_process_alive(Ctrl)),
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
 down_reason(MRef) ->
     receive
         {'DOWN', MRef, process, _, Reason} -> Reason
