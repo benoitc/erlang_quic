@@ -40,7 +40,7 @@ peer_reset_stops_the_handler_test_() ->
     {setup, fun setup/0, fun teardown/1, fun() ->
         {Fake, Conn} = start_server(),
         Handler = request(Conn, Fake, 0, <<"/slow">>),
-        Mon = erlang:monitor(process, Handler),
+        Mon = watch(Handler),
         Conn ! {quic, Fake, {stream_reset, 0, ?REQUEST_CANCELLED}},
         ?assertEqual({shutdown, {stream_reset, 0, ?REQUEST_CANCELLED}}, down(Mon)),
         stop(Conn, Fake)
@@ -50,7 +50,7 @@ stop_sending_stops_the_handler_test_() ->
     {setup, fun setup/0, fun teardown/1, fun() ->
         {Fake, Conn} = start_server(),
         Handler = request(Conn, Fake, 0, <<"/slow">>),
-        Mon = erlang:monitor(process, Handler),
+        Mon = watch(Handler),
         Conn ! {quic, Fake, {stop_sending, 0, ?REQUEST_CANCELLED}},
         ?assertEqual({shutdown, {stop_sending, 0, ?REQUEST_CANCELLED}}, down(Mon)),
         stop(Conn, Fake)
@@ -63,8 +63,8 @@ stream_error_stops_the_handler_test_() ->
             {quic, Fake,
                 {stream_data, 0, headers_frame(<<"/slow">>, [{<<"content-length">>, <<"5">>}]),
                     false}},
-        Handler = handler(Conn),
-        Mon = erlang:monitor(process, Handler),
+        Handler = handler(),
+        Mon = watch(Handler),
         Conn ! {quic, Fake, {stream_data, 0, <<>>, true}},
         ?assertMatch({shutdown, {stream_reset, 0, _}}, down(Mon)),
         stop(Conn, Fake)
@@ -74,7 +74,7 @@ peer_close_stops_the_handler_test_() ->
     {setup, fun setup/0, fun teardown/1, fun() ->
         {Fake, Conn} = start_server(),
         Handler = request(Conn, Fake, 0, <<"/slow">>),
-        Mon = erlang:monitor(process, Handler),
+        Mon = watch(Handler),
         Conn ! {quic, Fake, {closed, {peer_closed, application, 0, <<>>}}},
         ?assertEqual({shutdown, connection_closed}, down(Mon)),
         stop(Conn, Fake)
@@ -139,7 +139,7 @@ finished_request_keeps_its_handler_test_() ->
     {setup, fun setup/0, fun teardown/1, fun() ->
         {Fake, Conn} = start_server(),
         Conn ! {quic, Fake, {stream_data, 0, headers_frame(<<"/answer">>, []), true}},
-        Handler = handler(Conn),
+        Handler = handler(),
         receive
             {answered, Handler} -> ok
         after 500 -> error(not_answered)
@@ -158,7 +158,7 @@ h3_crash_stops_the_handler_test_() ->
     {setup, fun setup/0, fun teardown/1, fun() ->
         {Fake, Conn} = start_server(),
         Handler = request(Conn, Fake, 0, <<"/slow">>),
-        Ref = erlang:monitor(process, Handler),
+        Ref = watch(Handler),
         crash(Conn),
         receive
             {'DOWN', Ref, process, Handler, Reason} ->
@@ -212,13 +212,13 @@ request_in_early_data_waits_for_the_handshake_test_() ->
         ?assertEqual(
             none,
             receive
-                {handler, Conn, P} -> P
+                {handler, P} -> P
             after 100 -> none
             end
         ),
         ?assertEqual([], flush_requests()),
         Conn ! {quic, Fake, {connected, #{}}},
-        _ = handler(Conn),
+        _ = handler(),
         ?assertEqual([0], flush_requests()),
         stop(Conn, Fake)
     end}.
@@ -268,7 +268,7 @@ request_at_or_above_goaway_is_rejected_test_() ->
         ?assertEqual(
             none,
             receive
-                {handler, Conn, P} -> P
+                {handler, P} -> P
             after 100 -> none
             end
         ),
@@ -342,7 +342,7 @@ datagram_after_the_request_fin_is_dropped_test_() ->
         Conn ! {quic, Fake, {datagram, <<0, "open">>}},
         ?assertEqual({datagram, 0, <<"open">>}, datagram(Conn)),
         Conn ! {quic, Fake, {stream_data, 4, headers_frame(<<"/slow">>, []), true}},
-        _ = handler(Conn),
+        _ = handler(),
         Conn ! {quic, Fake, {datagram, <<1, "ended">>}},
         ?assertEqual(none, datagram(Conn)),
         stop(Conn, Fake)
@@ -411,13 +411,13 @@ start_server(Opts, PeerSettings) ->
 handle(_Test, _Conn, _StreamId, undefined) ->
     %% a CONNECT
     ok;
-handle(Test, Conn, _StreamId, <<"/slow">>) ->
-    Test ! {handler, Conn, self()},
+handle(Test, _Conn, _StreamId, <<"/slow">>) ->
+    Test ! {handler, self()},
     receive
     after infinity -> ok
     end;
 handle(Test, Conn, StreamId, <<"/register">>) ->
-    Test ! {handler, Conn, self()},
+    Test ! {handler, self()},
     ok = quic_h3:set_stream_handler(Conn, StreamId, self()),
     Test ! {registered, self()},
     receive
@@ -427,7 +427,7 @@ handle(Test, Conn, StreamId, <<"/register">>) ->
     after infinity -> ok
     end;
 handle(Test, Conn, StreamId, <<"/hand_over">>) ->
-    Test ! {handler, Conn, self()},
+    Test ! {handler, self()},
     Session = spawn(fun() ->
         receive
             {quic_h3, Conn, {stream_reset, _, _} = Reset} -> Test ! {told, self(), Reset}
@@ -439,7 +439,7 @@ handle(Test, Conn, StreamId, <<"/hand_over">>) ->
     after infinity -> ok
     end;
 handle(Test, Conn, StreamId, <<"/answer">>) ->
-    Test ! {handler, Conn, self()},
+    Test ! {handler, self()},
     ok = quic_h3:send_response(Conn, StreamId, 200, []),
     ok = quic_h3:send_data(Conn, StreamId, <<"ok">>, true),
     Test ! {answered, self()},
@@ -447,7 +447,7 @@ handle(Test, Conn, StreamId, <<"/answer">>) ->
     after infinity -> ok
     end;
 handle(Test, Conn, StreamId, <<"/cancel">>) ->
-    Test ! {handler, Conn, self()},
+    Test ! {handler, self()},
     ok = quic_h3:cancel(Conn, StreamId),
     _ = sys:get_state(Conn),
     Test ! {cancelled, self()},
@@ -457,13 +457,11 @@ handle(Test, Conn, StreamId, <<"/cancel">>) ->
 
 request(Conn, Fake, StreamId, Path) ->
     Conn ! {quic, Fake, {stream_data, StreamId, headers_frame(Path, []), false}},
-    handler(Conn).
+    handler().
 
-%% The handler of a request on Conn; one left over from another test's
-%% connection does not match.
-handler(Conn) ->
+handler() ->
     receive
-        {handler, Conn, Pid} -> Pid
+        {handler, Pid} -> Pid
     after 500 -> error(handler_not_run)
     end.
 
@@ -477,7 +475,16 @@ headers_frame(Path, Extra) ->
     ]),
     quic_h3_frame:encode({headers, Block}).
 
-%% The monitor is set before the event that stops the handler.
+%% A monitor only sends a request to the handler; the connection's exit
+%% signal can reach it first and turn the result into noproc. Until
+%% is_process_alive/1 answers, every signal this process sent the
+%% handler has been delivered, so the monitor is in place before the
+%% event that stops it.
+watch(Handler) ->
+    Mon = erlang:monitor(process, Handler),
+    true = is_process_alive(Handler),
+    Mon.
+
 down(Mon) ->
     receive
         {'DOWN', Mon, process, _Pid, Reason} -> Reason
