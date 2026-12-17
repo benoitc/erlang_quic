@@ -151,6 +151,93 @@ waiting_for_data() ->
     ack(with_fin_sent(100, in_flight(#{0 => [Fin], 1 => [data(0, 0, 100)]})), [{0, 0}]).
 
 %%====================================================================
+%% Telling the owner (quic:notify_stream_acked/2)
+%%====================================================================
+
+%% The one packet that carries the stream's data and FIN is acknowledged.
+notify_when_the_fin_is_acknowledged_test() ->
+    S0 = opt_in(with_fin_sent(100, in_flight(#{0 => [data_and_fin()]}))),
+    ?assertEqual([], acked_messages()),
+    S1 = ack(S0, [{0, 0}]),
+    ?assert(send_done(S1)),
+    ?assertEqual([{quic, self(), {stream_acked, 0}}], acked_messages()).
+
+%% The FIN is acknowledged ahead of the data: the owner hears nothing until
+%% the data is acknowledged too, and then once, whatever else is acknowledged.
+notify_waits_for_the_data_and_comes_once_test() ->
+    S1 = opt_in(waiting_for_data()),
+    ?assertEqual([], acked_messages()),
+    S2 = ack(S1, [{1, 0}]),
+    ?assert(send_done(S2)),
+    ?assertEqual([{quic, self(), {stream_acked, 0}}], acked_messages()),
+    _ = ack_all(S2),
+    ?assertEqual([], acked_messages()).
+
+%% The sweep a probe timeout runs finishes a waiting stream too.
+notify_from_the_sweep_test() ->
+    S0 = opt_in(with_fin_sent(100, in_flight(#{}))),
+    S1 = quic_connection:complete_fin_reclaims(S0#state{pending_fin_reclaim = #{0 => 100}}),
+    ?assert(send_done(S1)),
+    ?assertEqual([{quic, self(), {stream_acked, 0}}], acked_messages()).
+
+%% A FIN acknowledged late, after its packet was declared lost, counts.
+notify_when_the_fin_is_acknowledged_late_test() ->
+    Fin = {stream, 0, 100, <<>>, true},
+    S0 = opt_in(
+        with_fin_sent(
+            100, in_flight(#{0 => [data(0, 0, 100)], 1 => [Fin], 2 => [{retire_connection_id, 0}]})
+        )
+    ),
+    S1 = ack(S0, [{5, 0}, {3, 0}]),
+    ?assertEqual([], acked_messages()),
+    S2 = ack(S1, [{5, 0}, {2, 1}]),
+    ?assert(send_done(S2)),
+    ?assertEqual([{quic, self(), {stream_acked, 0}}], acked_messages()).
+
+%% A stream that did not ask is finished all the same, in silence.
+no_notification_without_the_request_test() ->
+    S0 = with_fin_sent(100, in_flight(#{0 => [data_and_fin()]})),
+    ?assert(send_done(ack(S0, [{0, 0}]))),
+    ?assertEqual([], acked_messages()).
+
+%% Reset before the FIN is acknowledged: the owner reset it, and told.
+no_notification_for_a_stream_reset_before_the_ack_test() ->
+    S0 = opt_in(with_fin_sent(100, in_flight(#{0 => [data_and_fin()]}))),
+    {ok, S1} = quic_connection:do_close_stream(0, 7, S0),
+    ?assert(send_done(ack(S1, [{0, 0}]))),
+    ?assertEqual([], acked_messages()).
+
+%% Reset while the stream waits for the rest of its data.
+no_notification_for_a_waiting_stream_that_is_reset_test() ->
+    {ok, S1} = quic_connection:do_close_stream(0, 7, opt_in(waiting_for_data())),
+    S2 = ack(S1, [{1, 0}]),
+    ?assert(send_done(S2)),
+    ?assertEqual([], acked_messages()).
+
+%% RESET_STREAM_AT after the FIN: the data below the reliable size is
+%% acknowledged and the stream is done, but it was reset.
+no_notification_for_a_stream_reset_at_after_its_fin_test() ->
+    S0 = opt_in(waiting_for_data()),
+    {ok, S1} = quic_connection:do_reset_stream_at(
+        0, 7, 100, S0#state{transport_params = #{reset_stream_at => true}}
+    ),
+    S2 = ack(S1, [{1, 0}]),
+    ?assert(send_done(S2)),
+    ?assertEqual([], acked_messages()).
+
+%% A stream whose send side is done, or that cannot be sent on, or that is
+%% unknown, cannot ask.
+the_request_is_refused_where_there_is_nothing_to_wait_for_test() ->
+    Open = in_flight(#{}),
+    ?assertMatch({ok, _}, request(0, Open)),
+    ?assertEqual({error, unknown_stream}, request(8, Open)),
+    {ok, Reset} = quic_connection:do_close_stream(0, 7, Open),
+    ?assertEqual({error, stream_closed}, request(0, Reset)),
+    #state{streams = #{0 := Stream} = Streams} = Open,
+    PeerUni = Open#state{streams = Streams#{3 => Stream#stream_state{id = 3}}},
+    ?assertEqual({error, stream_state_error}, request(3, PeerUni)).
+
+%%====================================================================
 %% Held control frames
 %%====================================================================
 
@@ -435,6 +522,32 @@ with_fin_sent(Size, #state{streams = #{0 := Stream} = Streams} = S) ->
     }.
 
 send_done(#state{streams = #{0 := #stream_state{send_done = Done}}}) -> Done.
+
+%% Stream 0's last 100 bytes and its FIN in one packet.
+data_and_fin() ->
+    {stream, 0, 0, binary:copy(<<0>>, 100), true}.
+
+%% The reply of the connection to quic:notify_stream_acked/2 for the stream.
+request(StreamId, State) ->
+    case
+        quic_connection:connected(
+            {call, {self(), make_ref()}}, {notify_stream_acked, StreamId}, State
+        )
+    of
+        {keep_state, NewState, [{reply, _, ok}]} -> {ok, NewState};
+        {keep_state, _, [{reply, _, {error, _} = Error}]} -> Error
+    end.
+
+opt_in(State) ->
+    {ok, NewState} = request(0, State),
+    NewState.
+
+%% The stream_acked messages the owner (this process) has had, in order.
+acked_messages() ->
+    receive
+        {quic, _, {stream_acked, _}} = Message -> [Message | acked_messages()]
+    after 0 -> []
+    end.
 
 %% Request sent, a 5 ms max_ack_delay pending its acknowledgement.
 with_ack_frequency_request({ack_frequency, Seq, Threshold, Delay, Reordering}, S) ->

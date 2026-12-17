@@ -123,6 +123,7 @@
     reset_stream/3,
     reset_stream_at/4,
     set_stream_reliable_size/3,
+    notify_stream_acked/2,
     stop_sending/3,
     handle_timeout/1,
     handle_timeout/2,
@@ -481,6 +482,11 @@ reset_stream_at(_Conn, _StreamId, _ErrorCode, _ReliableSize) ->
     ok | {error, term()}.
 set_stream_reliable_size(Conn, StreamId, Size) ->
     call(Conn, {set_stream_reliable_size, StreamId, Size}).
+
+%% @doc See quic:notify_stream_acked/2.
+-spec notify_stream_acked(pid(), non_neg_integer()) -> ok | {error, term()}.
+notify_stream_acked(Conn, StreamId) ->
+    call(Conn, {notify_stream_acked, StreamId}).
 
 %% @doc Request peer to stop sending on a stream.
 %% Sends a STOP_SENDING frame (RFC 9000 Section 19.5).
@@ -2021,6 +2027,13 @@ connected(
             {keep_state, State#state{streams = NewStreams}, [{reply, From, ok}]};
         _ ->
             {keep_state, State, [{reply, From, {error, unknown_stream}}]}
+    end;
+connected({call, From}, {notify_stream_acked, StreamId}, State) ->
+    case do_notify_stream_acked(StreamId, State) of
+        {ok, NewState} ->
+            {keep_state, NewState, [{reply, From, ok}]};
+        {error, Reason} ->
+            {keep_state, State, [{reply, From, {error, Reason}}]}
     end;
 connected({call, From}, {reset_stream_at, StreamId, ErrorCode, ReliableSize}, State) ->
     case do_reset_stream_at(StreamId, ErrorCode, ReliableSize, State) of
@@ -13518,6 +13531,28 @@ do_close_stream(StreamId, ErrorCode, #state{streams = Streams} = State) ->
             {error, unknown_stream}
     end.
 
+%% Ask for `{quic, Conn, {stream_acked, StreamId}}' once the peer has
+%% acknowledged every byte of the stream up to its FIN. The errors are
+%% send_data's: nothing to wait for once the send side is done.
+do_notify_stream_acked(StreamId, #state{streams = Streams} = State) ->
+    case maps:find(StreamId, Streams) of
+        {ok, #stream_state{send_done = true}} ->
+            {error, stream_closed};
+        {ok, #stream_state{send_reset_at = RS}} when RS =/= undefined ->
+            {error, stream_closed};
+        {ok, Stream} ->
+            case can_send_on_stream(StreamId, State) of
+                true ->
+                    {ok, State#state{
+                        streams = Streams#{StreamId := Stream#stream_state{notify_acked = true}}
+                    }};
+                false ->
+                    {error, stream_state_error}
+            end;
+        error ->
+            {error, unknown_stream}
+    end.
+
 %% Repeats our RESET_STREAM_AT's code and final size (draft-ietf-quic-reliable-stream-reset-11 Section 5.2).
 reset_frame(StreamId, ErrorCode, #stream_state{send_reset_at = undefined} = Stream, State) ->
     {reset_stream, StreamId, ErrorCode, reset_final_size(StreamId, Stream, State)};
@@ -13690,10 +13725,27 @@ mark_send_done_and_reclaim(StreamId, State0) ->
                     StreamId, S#stream_state{send_done = true}, State#state.streams
                 )
             },
+            tell_owner_stream_acked(StreamId, S, State1),
             maybe_reclaim_stream(StreamId, State1);
         error ->
             State
     end.
+
+%% Everything up to the FIN is acknowledged ("Data Recvd", RFC 9000
+%% Section 3.1). Only for a stream that asked (quic:notify_stream_acked/2),
+%% sent its FIN and was never reset: a reset ends it in "Reset Sent" or
+%% "Reset Recvd" instead, and it is done once at most (send_done was false).
+tell_owner_stream_acked(
+    StreamId,
+    #stream_state{
+        send_done = false, send_fin = true, send_reset_at = undefined, notify_acked = true
+    },
+    #state{owner = Owner}
+) ->
+    Owner ! {quic, self(), {stream_acked, StreamId}},
+    ok;
+tell_owner_stream_acked(_StreamId, _Stream, _State) ->
+    ok.
 
 %% Drop queued STREAM/retransmit entries for StreamId at/after ReliableSize;
 %% truncate a straddling entry to ReliableSize - Offset (clearing Fin); keep

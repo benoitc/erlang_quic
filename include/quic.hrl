@@ -731,7 +731,10 @@
     recv_reset_error = undefined :: non_neg_integer() | undefined,
     %% quic:set_stream_reliable_size/3: the bytes a reset quic sends on its
     %% own keeps reliable, as RESET_STREAM_AT, when the peer supports it.
-    reliable_size = undefined :: non_neg_integer() | undefined
+    reliable_size = undefined :: non_neg_integer() | undefined,
+    %% quic:notify_stream_acked/2: tell the owner once the peer has
+    %% acknowledged every byte of the stream up to its FIN.
+    notify_acked = false :: boolean()
 }).
 
 %% Sent packet info for loss detection

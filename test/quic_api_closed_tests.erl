@@ -21,6 +21,7 @@ calls() ->
         {reset_stream, fun(C) -> quic:reset_stream(C, 0, 0) end},
         {reset_stream_at, fun(C) -> quic:reset_stream_at(C, 0, 0, 0) end},
         {set_stream_reliable_size, fun(C) -> quic:set_stream_reliable_size(C, 0, 0) end},
+        {notify_stream_acked, fun(C) -> quic:notify_stream_acked(C, 0) end},
         {stop_sending, fun(C) -> quic:stop_sending(C, 0, 0) end},
         {peername, fun quic:peername/1},
         {sockname, fun quic:sockname/1},

@@ -14,6 +14,14 @@ All notable changes to this project will be documented in this file.
   retransmissions, and the packets sent again after a loss, which is
   not the number of losses. A packet acknowledged after it was
   declared lost stays counted.
+- `quic:notify_stream_acked/2` asks to be told when the peer has
+  acknowledged all of a stream's data, up to and including its FIN
+  (the "Data Recvd" state of RFC 9000 Section 3.1). The owner then gets
+  `{quic, Conn, {stream_acked, StreamId}}`, once. Until then the stream
+  can still be reset, so a sender that wants to drop stale data can hold
+  back new streams while earlier ones are not acknowledged. A stream that
+  does not ask, or is reset, gets no message, and nothing changes for
+  existing owners.
 
 ### Fixed
 - A probe timeout in the application data space sent one packet, so a
