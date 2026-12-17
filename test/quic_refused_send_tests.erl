@@ -20,8 +20,9 @@ refused_packet_is_tracked_and_resent_test() ->
     ?assertEqual([[?FRAME]], sent_frames(S1)),
     ?assert(quic_loss:bytes_in_flight(?S:loss_state(S1)) > 0),
     S2 = quic_connection:handle_pto_timeout(?S:state_set(S1, pto_space, app)),
-    ?assertMatch([_, _], sent_frames(S2)),
-    ?assertMatch([{ack, _, _, _}, ?FRAME], lists:last(sent_frames(S2))).
+    %% The data again, then the second probe of the pair, a PING.
+    ?assertMatch([_, _, _], sent_frames(S2)),
+    ?assertMatch([{ack, _, _, _}, ?FRAME], lists:nth(2, sent_frames(S2))).
 
 refused_run_packet_is_tracked_test() ->
     S = refusing(?S:state_owing_ack(0, false)),

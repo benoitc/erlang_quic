@@ -14853,7 +14853,11 @@ handle_pto_timeout(#state{loss_state = LossState, pto_space = Space} = State) ->
     %% blocked connection deadlocking on its own.
     {ProbeSpace, State1a} = probe_space(Space, State1),
     Probing = coalescing_pass(
-        fun(S) -> lists:foldl(fun send_probe_packet/2, S, probe_spaces(ProbeSpace, S)) end,
+        fun(S) ->
+            second_probe(
+                ProbeSpace, lists:foldl(fun send_probe_packet/2, S, probe_spaces(ProbeSpace, S))
+            )
+        end,
         State1a#state{hs = (State1a#state.hs)#hs{hs_probe = true}}
     ),
     State2 = Probing#state{hs = (Probing#state.hs)#hs{hs_probe = false}},
@@ -14866,6 +14870,26 @@ handle_pto_timeout(#state{loss_state = LossState, pto_space = Space} = State) ->
 
     %% Set new PTO timer
     set_pto_timer(State3).
+
+%% RFC 9002 Section 6.2.4: an endpoint MAY send up to two datagrams with
+%% ack-eliciting packets on a PTO, "to avoid an expensive consecutive PTO
+%% expiration due to a single lost datagram". In the application space
+%% the second is a PING: it is a second chance at an acknowledgement, and
+%% resending the oldest frames again would send the same bytes twice. It
+%% is a probe like the first, exempt from the congestion window (Section
+%% 7.5), and the two together are one expiry for the backoff. A server
+%% that has used up its three-times budget to an unvalidated address
+%% sends no more (RFC 9000 Section 8.1). The handshake spaces keep one
+%% probe each, coalesced as below.
+second_probe(app, #state{app_keys = undefined} = State) ->
+    State;
+second_probe(app, State) ->
+    case amplification_blocked(State) of
+        true -> State;
+        false -> send_app_probe([], [], State)
+    end;
+second_probe(_Space, State) ->
+    State.
 
 %% RFC 9002 Section 6.2.4: Initial and Handshake probes are coalesced.
 %% Both spaces share one backoff, so probing only the space whose
