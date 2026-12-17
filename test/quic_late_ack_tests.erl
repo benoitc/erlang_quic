@@ -228,7 +228,8 @@ late_ack_of_a_fin_in_flight_completes_the_send_side_test() ->
     ?assertNot(send_done(S1)),
     ?assert(send_done(ack(S1, late(0)))).
 
-%% With the stripped copy the oldest packet in flight, a probe is a PING.
+%% With the stripped copy the oldest packet in flight, a probe is a PING,
+%% and so is the second probe of the pair.
 probe_after_a_late_ack_is_a_ping_test() ->
     S0 = in_flight(#{1 => [data(0, 100, 100)]}),
     S1 = ack(S0, [{4, 0}]),
@@ -239,7 +240,7 @@ probe_after_a_late_ack_is_a_ping_test() ->
         {ok, #sent_packet{pn = ?FLIGHT}}, quic_loss:oldest_unacked(app, S2#state.loss_state)
     ),
     S3 = quic_connection:handle_pto_timeout(S2#state{pto_space = app}),
-    ?assertEqual([[ping]], control_frames_sent(next_pn(S2), S3)).
+    ?assertEqual([[ping], [ping]], control_frames_sent(next_pn(S2), S3)).
 
 %% The same for CRYPTO in the Handshake space.
 late_ack_strips_the_handshake_copy_in_flight_test() ->

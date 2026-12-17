@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- A probe timeout in the application data space sent one packet, so a
+  burst of loss that took the probe or its acknowledgement cost another
+  probe timeout, each longer than the last, and a connection with data
+  in flight could go many seconds without a round trip. It now sends two
+  ack-eliciting packets, the second a PING, as RFC 9002 Section 6.2.4
+  allows. Both are exempt from the congestion window (Section 7.5) and
+  count as one expiration for the backoff.
+
 ## [3.4.0] - 2026-12-13
 
 ### Added
