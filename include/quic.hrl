@@ -472,7 +472,12 @@
     key :: binary(),
     iv :: binary(),
     hp :: binary(),
-    cipher :: aes_128_gcm | aes_256_gcm | chacha20_poly1305
+    cipher :: aes_128_gcm | aes_256_gcm | chacha20_poly1305,
+    %% What the cipher-context cache is keyed by in place of key and hp
+    %% (quic_aead_ctx:key_id/1), worked out once by quic_aead_ctx:with_ids/1
+    %% instead of for every packet. `undefined' until then.
+    key_id :: {non_neg_integer(), non_neg_integer()} | undefined,
+    hp_id :: {non_neg_integer(), non_neg_integer()} | undefined
 }).
 
 %% Key Update State (RFC 9001 Section 6)
