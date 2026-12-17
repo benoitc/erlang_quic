@@ -194,6 +194,26 @@ receive
 end.
 ```
 
+### Knowing when the peer has all of a stream
+
+`send_data/4` returning `ok` means the data is queued, not delivered. While
+the peer has not acknowledged everything up to the FIN, the stream can still
+be reset. Ask to be told when it has (RFC 9000 Section 3.1, "Data Recvd"):
+
+```erlang
+{ok, StreamId} = quic:open_unidirectional_stream(Conn),
+ok = quic:notify_stream_acked(Conn, StreamId),
+ok = quic:send_data(Conn, StreamId, Frame, true),
+
+receive
+    {quic, Conn, {stream_acked, StreamId}} ->
+        send_next_frame()
+end.
+```
+
+The message comes once per stream, and only for a stream that asked. A
+stream you reset gets none.
+
 ### Unreliable Datagrams (RFC 9221)
 
 ```erlang
@@ -489,6 +509,7 @@ Messages sent to the owner process:
 | `{quic, Conn, {session_ticket, Ticket}}` | Session ticket for 0-RTT |
 | `{quic, Conn, {stream_deadline, StreamId}}` | Stream deadline expired |
 | `{quic, Conn, {send_ready, StreamId}}` | Stream ready to write |
+| `{quic, Conn, {stream_acked, StreamId}}` | After `quic:notify_stream_acked/2`: the peer acknowledged all of the stream's data up to its FIN. Sent once, never for a reset stream |
 | `{quic, Conn, {closed, Reason}}` | Connection closed |
 | `{quic, Conn, {error, Reason}}` | Handshake failed, e.g. `{certificate_invalid, _}` |
 | `{quic, Conn, {transport_error, Code, Reason}}` | Transport error |
