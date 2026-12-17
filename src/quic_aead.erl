@@ -142,7 +142,7 @@ protect_header(HP, Header, EncryptedPayload, PNOffset) ->
 
 %% @doc Apply header protection with an explicit cipher (avoids the
 %% 32-byte key ambiguity between AES-256-GCM and ChaCha20-Poly1305).
--spec protect_header(cipher(), binary(), binary(), binary(), non_neg_integer()) ->
+-spec protect_header(cipher(), quic_aead_ctx:key(), binary(), binary(), non_neg_integer()) ->
     binary() | {error, payload_too_short}.
 protect_header(Cipher, HP, Header, EncryptedPayload, PNOffset) ->
     <<FirstByte, _/binary>> = Header,
@@ -179,7 +179,7 @@ unprotect_header(HP, ProtectedHeader, EncryptedPayload, PNOffset) ->
     unprotect_header(cipher_for_key(HP), HP, ProtectedHeader, EncryptedPayload, PNOffset).
 
 %% @doc Remove header protection with an explicit cipher.
--spec unprotect_header(cipher(), binary(), binary(), binary(), non_neg_integer()) ->
+-spec unprotect_header(cipher(), quic_aead_ctx:key(), binary(), binary(), non_neg_integer()) ->
     {binary(), pos_integer()} | {error, payload_too_short}.
 unprotect_header(Cipher, HP, ProtectedHeader, EncryptedPayload, _PNOffset) ->
     case byte_size(EncryptedPayload) >= ?MIN_PAYLOAD_FOR_SAMPLE of
@@ -260,7 +260,9 @@ compute_hp_mask(chacha20_poly1305, HP, Sample) ->
     <<Counter:32/little, Nonce:12/binary>> = Sample,
     %% Generate 5 bytes of mask using ChaCha20
     Zeros = <<0, 0, 0, 0, 0>>,
-    crypto:crypto_one_time(chacha20, HP, <<Counter:32/little, Nonce/binary>>, Zeros, true).
+    crypto:crypto_one_time(
+        chacha20, key_bytes(HP), <<Counter:32/little, Nonce/binary>>, Zeros, true
+    ).
 
 %% ChaCha20-Poly1305 header protection has no ECB step (RFC 9001
 %% Section 5.4.4) and never touches the ECB cache below: it runs
@@ -284,6 +286,14 @@ compute_hp_mask(chacha20_poly1305, HP, Sample) ->
 %% path; quic_aead_ctx:hp_block/3 falls back to this without the NIF).
 ecb_mask(Cipher, Key, Sample) ->
     crypto:crypto_update(ecb_ctx(Cipher, Key), Sample).
+
+%% A key as quic_aead_ctx takes it: the bytes, or the bytes with the id
+%% the context caches are keyed by.
+key_bytes({Bytes, _Id}) -> Bytes;
+key_bytes(Bytes) -> Bytes.
+
+key_id({_Bytes, Id}) when Id =/= undefined -> Id;
+key_id(Key) -> quic_aead_ctx:key_id(key_bytes(Key)).
 
 %% @private
 %% Seal one packet, returning Ciphertext||Tag. Tries the optional
@@ -373,7 +383,7 @@ otp_seal(Cipher, Key, Nonce, AAD, Plaintext) ->
     case aead_ctx(Cipher, Key, true) of
         undefined ->
             {Ciphertext, Tag} = crypto:crypto_one_time_aead(
-                Cipher, Key, Nonce, Plaintext, AAD, ?TAG_LEN, true
+                Cipher, key_bytes(Key), Nonce, Plaintext, AAD, ?TAG_LEN, true
             ),
             <<Ciphertext/binary, Tag/binary>>;
         Ctx ->
@@ -394,7 +404,7 @@ otp_open(Cipher, Key, Nonce, AAD, CiphertextWithTag) ->
         undefined ->
             CipherLen = byte_size(CiphertextWithTag) - ?TAG_LEN,
             <<Ciphertext:CipherLen/binary, Tag:?TAG_LEN/binary>> = CiphertextWithTag,
-            crypto:crypto_one_time_aead(Cipher, Key, Nonce, Ciphertext, AAD, Tag, false);
+            crypto:crypto_one_time_aead(Cipher, key_bytes(Key), Nonce, Ciphertext, AAD, Tag, false);
         Ctx ->
             crypto:crypto_one_time_aead(Ctx, Nonce, CiphertextWithTag, AAD)
     end.
@@ -403,7 +413,7 @@ otp_open(Cipher, Key, Nonce, AAD, CiphertextWithTag) ->
 %% direction are live across a key update, a third drops the pair.
 %% `undefined' means the running OTP has no context API.
 aead_ctx(Cipher, Key, Enc) ->
-    case aead_ctx_api() andalso byte_size(Key) =:= aead_key_len(Cipher) of
+    case aead_ctx_api() andalso byte_size(key_bytes(Key)) =:= aead_key_len(Cipher) of
         false ->
             undefined;
         true ->
@@ -413,12 +423,12 @@ aead_ctx(Cipher, Key, Enc) ->
                     undefined -> #{};
                     M -> M
                 end,
-            Id = quic_aead_ctx:key_id(Key),
+            Id = key_id(Key),
             case Cache of
                 #{Id := Ctx} ->
                     Ctx;
                 _ ->
-                    Ctx = crypto:crypto_one_time_aead_init(Cipher, Key, ?TAG_LEN, Enc),
+                    Ctx = crypto:crypto_one_time_aead_init(Cipher, key_bytes(Key), ?TAG_LEN, Enc),
                     Kept =
                         case map_size(Cache) >= 2 of
                             true -> #{};
@@ -457,12 +467,12 @@ ecb_ctx(Cipher, Key) ->
             undefined -> #{};
             M -> M
         end,
-    Id = quic_aead_ctx:key_id(Key),
+    Id = key_id(Key),
     case Cache of
         #{Id := Ctx} ->
             Ctx;
         _ ->
-            Ctx = crypto:crypto_init(Cipher, Key, true),
+            Ctx = crypto:crypto_init(Cipher, key_bytes(Key), true),
             Kept =
                 case map_size(Cache) >= 2 of
                     true -> #{};
@@ -524,9 +534,9 @@ apply_header_mask(Header, Mask, PNOffset) ->
 %% Returns: Complete protected packet binary
 -spec protect_short_packet(
     cipher(),
+    quic_aead_ctx:key(),
     binary(),
-    binary(),
-    binary(),
+    quic_aead_ctx:key(),
     non_neg_integer(),
     byte(),
     binary(),
@@ -553,9 +563,9 @@ protect_short_packet(Cipher, Key, IV, HP, PN, FirstByte, DCID, Plaintext) ->
 %% Returns: Complete protected packet binary
 -spec protect_long_packet(
     cipher(),
+    quic_aead_ctx:key(),
     binary(),
-    binary(),
-    binary(),
+    quic_aead_ctx:key(),
     non_neg_integer(),
     binary(),
     iodata()
@@ -588,9 +598,9 @@ protect_packet_common(Cipher, Key, IV, HP, PN, HeaderPrefix, PNBin, Plaintext) -
 %% Returns: {ok, PN, UnprotectedHeader, Plaintext} | {error, term()}
 -spec unprotect_short_packet(
     cipher(),
+    quic_aead_ctx:key(),
     binary(),
-    binary(),
-    binary(),
+    quic_aead_ctx:key(),
     binary(),
     binary(),
     non_neg_integer() | undefined
@@ -612,9 +622,9 @@ unprotect_short_packet(Cipher, Key, IV, HP, Header, EncryptedPayload, LargestRec
 %% Returns: {ok, PN, UnprotectedHeader, Plaintext} | {error, term()}
 -spec unprotect_long_packet(
     cipher(),
+    quic_aead_ctx:key(),
     binary(),
-    binary(),
-    binary(),
+    quic_aead_ctx:key(),
     binary(),
     binary(),
     non_neg_integer() | undefined
@@ -682,7 +692,7 @@ unprotect_short_header(HP, Header, EncryptedPayload, PNOffset) ->
 %% caller, which is required when ChaCha20-Poly1305 is negotiated: its
 %% 32-byte HP key is indistinguishable from AES-256-GCM's, and the two
 %% mask constructions are unrelated.
--spec unprotect_short_header(cipher(), binary(), binary(), binary(), non_neg_integer()) ->
+-spec unprotect_short_header(cipher(), quic_aead_ctx:key(), binary(), binary(), non_neg_integer()) ->
     {ok, 0 | 1, 1..4, non_neg_integer(), binary()} | {error, term()}.
 unprotect_short_header(Cipher, HP, Header, EncryptedPayload, PNOffset) ->
     case unprotect_header(Cipher, HP, Header, EncryptedPayload, PNOffset) of
@@ -715,7 +725,7 @@ unprotect_short_header(Cipher, HP, Header, EncryptedPayload, PNOffset) ->
 %% Returns: {ok, PN, Plaintext} | {error, term()}
 -spec decrypt_short_payload(
     cipher(),
-    binary(),
+    quic_aead_ctx:key(),
     binary(),
     binary(),
     1..4,

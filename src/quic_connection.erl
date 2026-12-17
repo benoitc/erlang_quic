@@ -3482,8 +3482,12 @@ send_server_handshake_flight(Cipher, _TranscriptHashAfterSH, State) ->
         ServerAppSecret, Cipher, State#state.version
     ),
 
-    ClientAppKeys = #crypto_keys{key = ClientKey, iv = ClientIV, hp = ClientHP, cipher = Cipher},
-    ServerAppKeys = #crypto_keys{key = ServerKey, iv = ServerIV, hp = ServerHP, cipher = Cipher},
+    ClientAppKeys = quic_aead_ctx:with_ids(
+        #crypto_keys{key = ClientKey, iv = ClientIV, hp = ClientHP, cipher = Cipher}
+    ),
+    ServerAppKeys = quic_aead_ctx:with_ids(
+        #crypto_keys{key = ServerKey, iv = ServerIV, hp = ServerHP, cipher = Cipher}
+    ),
 
     %% Initialize key update state
     KeyState = #key_update_state{
@@ -4637,7 +4641,9 @@ send_app_packet_now(Payload0, Frames0, State0, Pend, CCState) ->
             lists:member(padding, Frames),
 
     %% Protect packet (encrypt + header protection in single call)
-    #crypto_keys{key = Key, iv = IV, hp = HP, cipher = Cipher} = EncryptKeys,
+    #crypto_keys{iv = IV, cipher = Cipher} = EncryptKeys,
+    Key = quic_aead_ctx:aead_key(EncryptKeys),
+    HP = quic_aead_ctx:hp_key(EncryptKeys),
     Packet = quic_aead:protect_short_packet(
         Cipher, Key, IV, HP, PN, FirstByte, DCID, PaddedPayload
     ),
@@ -5217,7 +5223,9 @@ fused_run_keys(#state{app_keys = {ClientKeys, ServerKeys}, cfg = #conn_cfg{role 
 
 handle_short_run(Packets, Keys, State) ->
     {Run, Tail} = take_short_run(Packets, []),
-    #crypto_keys{key = Key, iv = IV, hp = HP, cipher = Cipher} = Keys,
+    #crypto_keys{iv = IV, cipher = Cipher} = Keys,
+    Key = quic_aead_ctx:aead_key(Keys),
+    HP = quic_aead_ctx:hp_key(Keys),
     case
         quic_aead_ctx:open_run(
             Cipher,
@@ -6547,12 +6555,12 @@ decrypt_app_packet(Header, EncryptedPayload, CurrentKeys, State) ->
     %% RFC 9001 §6 phase-transition bookkeeping).
     Fused =
         case fused_decrypt_keys(CurrentKeys, State) of
-            {ok, #crypto_keys{key = FKey, iv = FIV, hp = FHP, cipher = FCipher}} ->
+            {ok, #crypto_keys{iv = FIV, cipher = FCipher} = FKeys} ->
                 quic_aead_ctx:open_packet(
                     FCipher,
-                    FKey,
+                    quic_aead_ctx:aead_key(FKeys),
                     FIV,
-                    FHP,
+                    quic_aead_ctx:hp_key(FKeys),
                     get_largest_recv(app, State),
                     get_current_key_phase(State),
                     Header,
@@ -6610,7 +6618,8 @@ decrypt_app_packet_slow(Header, EncryptedPayload, CurrentKeys, State) ->
     %% The cipher must come from the negotiated keys: inferring it from
     %% the HP key length mistakes ChaCha20-Poly1305 for AES-256-GCM and
     %% drops every received 1-RTT packet on such connections.
-    #crypto_keys{hp = HP, cipher = HpCipher} = CurrentKeys,
+    #crypto_keys{cipher = HpCipher} = CurrentKeys,
+    HP = quic_aead_ctx:hp_key(CurrentKeys),
     PNOffset = byte_size(Header),
 
     %% Stage 1: Unprotect header to get key_phase and PN info
@@ -6633,7 +6642,8 @@ decrypt_app_packet_slow(Header, EncryptedPayload, CurrentKeys, State) ->
                 end,
 
             %% Stage 2: Decrypt with selected keys
-            #crypto_keys{key = Key, iv = IV, cipher = Cipher} = PeerDecryptKeys,
+            #crypto_keys{iv = IV, cipher = Cipher} = PeerDecryptKeys,
+            Key = quic_aead_ctx:aead_key(PeerDecryptKeys),
             LargestRecv = get_largest_recv(app, State1),
             Opened = quic_aead:decrypt_short_payload(
                 Cipher,
@@ -8640,12 +8650,12 @@ process_tls_message(
                         ServerAppSecret, Cipher, State#state.version
                     ),
 
-                    ClientAppKeys = #crypto_keys{
+                    ClientAppKeys = quic_aead_ctx:with_ids(#crypto_keys{
                         key = ClientKey, iv = ClientIV, hp = ClientHP, cipher = Cipher
-                    },
-                    ServerAppKeys = #crypto_keys{
+                    }),
+                    ServerAppKeys = quic_aead_ctx:with_ids(#crypto_keys{
                         key = ServerKey, iv = ServerIV, hp = ServerHP, cipher = Cipher
-                    },
+                    }),
 
                     %% Initialize key update state with app secrets for future key updates
                     KeyState = #key_update_state{
@@ -12663,7 +12673,9 @@ send_stream_chunk_run(StreamId, Offset, Data, Fin, State0, BytesSentSoFar, Ctx, 
             client -> ClientKeys;
             server -> ServerKeys
         end,
-    #crypto_keys{key = Key, iv = IV, hp = HP, cipher = Cipher} = EncryptKeys,
+    #crypto_keys{iv = IV, cipher = Cipher} = EncryptKeys,
+    Key = quic_aead_ctx:aead_key(EncryptKeys),
+    HP = quic_aead_ctx:hp_key(EncryptKeys),
     Now = erlang:monotonic_time(millisecond),
     PN0 = PNSpace#pn_space.next_pn,
     KeyPhase = get_current_key_phase(State),
@@ -15658,14 +15670,18 @@ initiate_key_update(#state{key_state = KeyState} = State) ->
         iv = NewClientIV,
         % HP key unchanged
         hp = OldClientKeys#crypto_keys.hp,
-        cipher = Cipher
+        cipher = Cipher,
+        key_id = quic_aead_ctx:key_id(NewClientKey),
+        hp_id = OldClientKeys#crypto_keys.hp_id
     },
     NewServerKeys = #crypto_keys{
         key = NewServerKey,
         iv = NewServerIV,
         % HP key unchanged
         hp = OldServerKeys#crypto_keys.hp,
-        cipher = Cipher
+        cipher = Cipher,
+        key_id = quic_aead_ctx:key_id(NewServerKey),
+        hp_id = OldServerKeys#crypto_keys.hp_id
     },
 
     %% Toggle key phase
@@ -15733,14 +15749,18 @@ handle_peer_key_update(#state{key_state = KeyState} = State) ->
                 iv = NewClientIV,
                 % HP key unchanged
                 hp = OldClientKeys#crypto_keys.hp,
-                cipher = Cipher
+                cipher = Cipher,
+                key_id = quic_aead_ctx:key_id(NewClientKey),
+                hp_id = OldClientKeys#crypto_keys.hp_id
             },
             NewServerKeys = #crypto_keys{
                 key = NewServerKey,
                 iv = NewServerIV,
                 % HP key unchanged
                 hp = OldServerKeys#crypto_keys.hp,
-                cipher = Cipher
+                cipher = Cipher,
+                key_id = quic_aead_ctx:key_id(NewServerKey),
+                hp_id = OldServerKeys#crypto_keys.hp_id
             },
 
             NewPhase = 1 - CurrentPhase,
