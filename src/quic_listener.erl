@@ -98,7 +98,9 @@
 -behaviour(gen_server).
 
 %% Suppress pattern warnings for defensive callback handling (user-provided callbacks)
--dialyzer({no_match, assign_owner/3}).
+-dialyzer({no_match, [assign_owner/3, apply_filter/3]}).
+%% The filter's declared type has no result for it to describe.
+-dialyzer({nowarn_function, result_shape/1}).
 
 -export([
     start_link/2,
@@ -112,8 +114,11 @@
     address_validated/2,
     has_auth_method/1,
     validate_reset_secret/1,
-    validate_lb_config/1
+    validate_lb_config/1,
+    validate_datagram_filter/1
 ]).
+
+-export_type([datagram_filter/0]).
 
 %% gen_server callbacks
 -export([
@@ -227,10 +232,24 @@
     %% Sockets bound to the preferred_address endpoints the listening
     %% socket does not already cover (RFC 9000 Section 9.6)
     preferred_sockets = [] :: [gen_udp:socket()],
+    %% `datagram_filter' option: sees each datagram before it is routed
+    datagram_filter :: datagram_filter() | undefined,
     %% Options
     opts :: map()
 }).
 -type state() :: #listener_state{}.
+
+%% A function that sees each datagram before the listener routes it.
+%% `Source' is where it came from. `{ok, Datagram}' routes `Datagram'
+%% instead, `{ok, Datagram, Source1}' also takes `Source1' as the
+%% sender, and `drop' discards it.
+-type datagram_filter() ::
+    fun(
+        (Source :: {inet:ip_address(), inet:port_number()}, Datagram :: binary()) ->
+            {ok, binary()}
+            | {ok, binary(), {inet:ip_address(), inet:port_number()}}
+            | drop
+    ).
 
 %%====================================================================
 %% API
@@ -315,14 +334,16 @@ init({Port, Opts}) ->
     %% Default: gen_udp for backwards compatibility
     Backend = maps:get(socket_backend, Opts, gen_udp),
 
-    case {validate_reset_secret(Opts), validate_lb_config(Opts), Backend} of
+    case {validate_reset_secret(Opts), validate_lb_config(Opts), validate_datagram_filter(Opts)} of
         {{error, Reason}, _, _} ->
             {stop, Reason};
         {ok, {error, Reason}, _} ->
             {stop, Reason};
-        {ok, ok, socket} ->
+        {ok, ok, {error, Reason}} ->
+            {stop, Reason};
+        {ok, ok, ok} when Backend =:= socket ->
             report_port(init_socket_backend(Port, Opts), Opts);
-        {ok, ok, gen_udp} ->
+        {ok, ok, ok} when Backend =:= gen_udp ->
             report_port(init_genudp_backend(Port, Opts), Opts)
     end.
 
@@ -475,7 +496,10 @@ handle_continue(discover_manager, {Socket, SocketState, Backend, Opts, Preferred
     {ok, {CIDConfig, DCIDLen}} = init_cid_config(Opts, ResetSecret),
 
     %% Start GRO receiver if using socket backend
-    GROReceiver = maybe_start_gro_receiver(Backend, SocketState, ConnTab, DCIDLen),
+    DatagramFilter = maps:get(datagram_filter, Opts, undefined),
+    GROReceiver = maybe_start_gro_receiver(
+        Backend, SocketState, ConnTab, DCIDLen, DatagramFilter
+    ),
     {SendSender, SendGSOCounter} = maybe_start_shared_sender(Backend, SocketState),
 
     State = #listener_state{
@@ -514,6 +538,7 @@ handle_continue(discover_manager, {Socket, SocketState, Backend, Opts, Preferred
             maps:get(max_data, Opts, ?DEFAULT_INITIAL_MAX_DATA)
         ),
         preferred_sockets = Preferred,
+        datagram_filter = DatagramFilter,
         opts = Opts
     },
     {noreply, State}.
@@ -540,6 +565,16 @@ validate_lb_config(Opts) ->
     case init_cid_config(Opts, undefined) of
         {ok, _} -> ok;
         {error, Reason} -> {error, {invalid_lb_config, Reason}}
+    end.
+
+%% @doc `datagram_filter' is a function of two arguments, or unset.
+-spec validate_datagram_filter(map()) -> ok | {error, {invalid_datagram_filter, term()}}.
+validate_datagram_filter(Opts) ->
+    case maps:find(datagram_filter, Opts) of
+        error -> ok;
+        {ok, undefined} -> ok;
+        {ok, F} when is_function(F, 2) -> ok;
+        {ok, F} -> {error, {invalid_datagram_filter, F}}
     end.
 
 -spec has_auth_method(map()) -> ok | {error, no_auth_method}.
@@ -582,14 +617,27 @@ get_socket_sockname(Socket, _SocketState, gen_udp) ->
     inet:sockname(Socket).
 
 %% Start GRO receiver process for socket backend
-maybe_start_gro_receiver(socket, SocketState, Conns, DCIDLen) when SocketState =/= undefined ->
+%%
+%% Under load the receiver keeps only the datagrams for a known connection
+%% (see forward_to_listener/7). A `datagram_filter' may change a datagram
+%% before it is routed, so the receiver cannot tell which are for a known
+%% connection and passes `undefined' for the routing table: it then drops
+%% only past the hard bound.
+maybe_start_gro_receiver(socket, SocketState, Conns, DCIDLen, Filter) when
+    SocketState =/= undefined
+->
     Listener = self(),
+    RouteTab =
+        case Filter of
+            undefined -> Conns;
+            _ -> undefined
+        end,
     spawn_link(fun() ->
         gro_receive_loop(
-            SocketState, Listener, Conns, DCIDLen, ?LISTENER_RECV_QUEUE_CHECK_INTERVAL
+            SocketState, Listener, RouteTab, DCIDLen, ?LISTENER_RECV_QUEUE_CHECK_INTERVAL
         )
     end);
-maybe_start_gro_receiver(_, _, _, _) ->
+maybe_start_gro_receiver(_, _, _, _, _) ->
     undefined.
 
 maybe_start_shared_sender(socket, SocketState) when SocketState =/= undefined ->
@@ -640,6 +688,8 @@ forward_to_listener(Listener, IP, Port, Packets, Conns, DCIDLen, Unchecked) ->
             0
     end.
 
+routable(_Packet, undefined, _DCIDLen) ->
+    true;
 routable(Packet, Conns, DCIDLen) ->
     case parse_packet_header(Packet, DCIDLen) of
         {initial, DCID, _SCID, _Version, _Rest} -> ets:member(Conns, DCID);
@@ -701,7 +751,7 @@ handle_info(
     Items = drain_recv_sweep(
         Socket, gen_udp, ?RECV_SWEEP_MAX - 1, [{{SrcIP, SrcPort}, [Packet]}]
     ),
-    dispatch_recv_sweep(Items, State),
+    dispatch_recv_sweep(filter_sweep(State#listener_state.datagram_filter, Items), State),
     {noreply, State};
 %% Handle GRO packets (socket backend with GRO)
 %% May receive multiple packets in single recv call
@@ -721,7 +771,7 @@ handle_info(
     Items = drain_recv_sweep(
         undefined, socket, ?RECV_SWEEP_MAX - length(Packets), [{{SrcIP, SrcPort}, Packets}]
     ),
-    dispatch_recv_sweep(Items, State),
+    dispatch_recv_sweep(filter_sweep(State#listener_state.datagram_filter, Items), State),
     {noreply, State};
 %% Handle socket going passive (backpressure with {active, N}) - gen_udp only
 handle_info(
@@ -749,7 +799,8 @@ handle_info(
                 State#listener_state.socket_backend,
                 State#listener_state.socket_state,
                 State#listener_state.connections,
-                State#listener_state.dcid_len
+                State#listener_state.dcid_len,
+                State#listener_state.datagram_filter
             ),
             {noreply, State#listener_state{gro_receiver = NewReceiver}};
         SendSender when is_pid(SendSender) ->
@@ -771,7 +822,7 @@ handle_info(
 %% out tagged with the socket so the connection answers from it.
 handle_info({udp, Socket, SrcIP, SrcPort, Packet}, #listener_state{} = State) ->
     case lists:member(Socket, State#listener_state.preferred_sockets) of
-        true -> route_preferred(Socket, {SrcIP, SrcPort}, Packet, State);
+        true -> preferred_datagram(Socket, {SrcIP, SrcPort}, Packet, State);
         false -> ok
     end,
     {noreply, State};
@@ -801,6 +852,89 @@ drain_recv_sweep(Socket, Backend, Budget, Acc) ->
     after 0 ->
         lists:reverse(Acc)
     end.
+
+%% The `datagram_filter' option: a function the listener calls on each
+%% datagram, after GRO splitting and before it looks at the connection ID.
+%% It runs in the listener process, so a slow filter holds up every
+%% connection of that listener. A filter that raises or returns anything
+%% but the three results costs the datagram, not the listener.
+%% Unset, the cost is the clause match on `undefined'.
+filter_sweep(undefined, Items) ->
+    Items;
+filter_sweep(Filter, Items) ->
+    lists:flatmap(fun({Addr, Packets}) -> filter_datagrams(Filter, Addr, Packets) end, Items).
+
+%% The datagrams of one train after the filter, in order, as runs that
+%% share a source address: the filter may give each its own.
+filter_datagrams(Filter, Addr, Packets) ->
+    filter_datagrams(Filter, Addr, Packets, []).
+
+filter_datagrams(_Filter, _Addr, [], Acc) ->
+    lists:reverse([{Addr, lists:reverse(Run)} || {Addr, Run} <- Acc]);
+filter_datagrams(Filter, Addr, [Packet | Rest], Acc) ->
+    case apply_filter(Filter, Addr, Packet) of
+        drop ->
+            filter_datagrams(Filter, Addr, Rest, Acc);
+        {Addr1, Packet1} ->
+            filter_datagrams(Filter, Addr, Rest, add_to_run(Addr1, Packet1, Acc))
+    end.
+
+add_to_run(Addr, Packet, [{Addr, Run} | Runs]) -> [{Addr, [Packet | Run]} | Runs];
+add_to_run(Addr, Packet, Runs) -> [{Addr, [Packet]} | Runs].
+
+apply_filter(Filter, Addr, Datagram) ->
+    try Filter(Addr, Datagram) of
+        {ok, Datagram1} when is_binary(Datagram1) ->
+            {Addr, Datagram1};
+        {ok, Datagram1, {IP, Port} = Addr1} when is_binary(Datagram1) ->
+            case valid_source(IP, Port) of
+                true -> {Addr1, Datagram1};
+                false -> filter_rejected(Addr, bad_source)
+            end;
+        drop ->
+            drop;
+        Other ->
+            filter_rejected(Addr, result_shape(Other))
+    catch
+        Class:Reason:Stack ->
+            ?LOG_DEBUG(
+                #{
+                    what => datagram_filter_failed,
+                    source => Addr,
+                    class => Class,
+                    reason => quic_redact:error_tag(Reason),
+                    stacktrace => quic_redact:stack(Stack)
+                },
+                ?QUIC_LOG_META
+            ),
+            drop
+    end.
+
+valid_source(IP, Port) ->
+    is_integer(Port) andalso Port > 0 andalso Port =< 65535 andalso inet:is_ip_address(IP).
+
+filter_rejected(Addr, Shape) ->
+    ?LOG_DEBUG(
+        #{what => datagram_filter_rejected, source => Addr, result => Shape},
+        ?QUIC_LOG_META
+    ),
+    drop.
+
+%% A rejected result is logged by its shape only: it holds the datagram.
+result_shape(Result) when is_atom(Result) -> Result;
+result_shape(Result) when is_tuple(Result), is_atom(element(1, Result)) -> element(1, Result);
+result_shape(_) -> other.
+
+%% A datagram to a preferred address goes through the filter like the rest.
+preferred_datagram(Socket, Addr, Packet, #listener_state{datagram_filter = undefined} = State) ->
+    route_preferred(Socket, Addr, Packet, State);
+preferred_datagram(Socket, Addr, Packet, #listener_state{datagram_filter = Filter} = State) ->
+    lists:foreach(
+        fun({Addr1, Packets}) ->
+            [route_preferred(Socket, Addr1, P, State) || P <- Packets]
+        end,
+        filter_datagrams(Filter, Addr, [Packet])
+    ).
 
 %% Merge the sweep per source address (per-flow packet order preserved,
 %% cross-flow order irrelevant) and route each group through the
