@@ -13078,13 +13078,11 @@ send_stream_chunked_run_step(StreamId, Offset, Data, Fin, State0, BytesSentSoFar
 %% the queued entries actually go out in does not matter.
 queue_blocked_send(StreamId, Offset, Data, Fin, DataSize, State) ->
     QState = queue_stream_data(StreamId, Offset, Data, Fin, State),
-    case maps:find(StreamId, QState#state.streams) of
-        {ok, Stream} ->
+    case QState#state.streams of
+        #{StreamId := Stream} = Streams ->
             NewStream = Stream#stream_state{send_offset = Offset + DataSize},
-            {ok, QState#state{
-                streams = maps:put(StreamId, NewStream, QState#state.streams)
-            }};
-        error ->
+            {ok, QState#state{streams = Streams#{StreamId := NewStream}}};
+        _ ->
             {ok, QState}
     end.
 
@@ -13283,29 +13281,28 @@ check_send_queue_flow_control(StreamId, Offset, DataSize, #state{
     data_sent = DataSent,
     streams = Streams
 }) ->
-    %% Check connection-level flow control
-    ConnectionAllowed =
-        case maps:find(StreamId, Streams) of
-            {ok, Stream} -> conn_allowance(Stream, Offset, MaxDataRemote, DataSent);
-            error -> MaxDataRemote - DataSent
-        end,
-    case DataSize =< ConnectionAllowed of
-        false ->
-            {blocked, connection};
-        true ->
-            %% Check stream-level flow control using the queue entry's Offset
-            case maps:find(StreamId, Streams) of
-                {ok, #stream_state{send_max_data = SendMaxData}} ->
+    case maps:find(StreamId, Streams) of
+        {ok, #stream_state{send_max_data = SendMaxData} = Stream} ->
+            %% Check connection-level flow control
+            case DataSize =< conn_allowance(Stream, Offset, MaxDataRemote, DataSent) of
+                false ->
+                    {blocked, connection};
+                true ->
+                    %% Check stream-level flow control using the queue entry's Offset.
                     %% Data at Offset with DataSize must fit within SendMaxData
                     case Offset + DataSize =< SendMaxData of
                         false ->
                             {blocked, {stream, StreamId}};
                         true ->
                             ok
-                    end;
-                error ->
-                    %% Stream not found - allow (will fail later)
-                    ok
+                    end
+            end;
+        error ->
+            %% Stream not found: only the connection-level limit applies, and
+            %% the send fails later.
+            case DataSize =< MaxDataRemote - DataSent of
+                false -> {blocked, connection};
+                true -> ok
             end
     end.
 
