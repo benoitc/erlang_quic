@@ -94,6 +94,7 @@
     handshake_with_timeouts/3,
     state_for_datagram/2,
     app_packets_sent/1,
+    connection_stats/1,
     state_receiving_datagrams/1,
     offered_ticket/1
 ]).
@@ -1217,6 +1218,13 @@ state_for_datagram(PeerMax, PMTU) ->
 app_packets_sent(#state{loss_state = L}) ->
     Sent = lists:sort(maps:to_list(quic_loss:sent_packets(app, L))),
     [{Size, Frames} || {_PN, #sent_packet{size = Size, frames = Frames}} <- Sent].
+
+%% What quic:get_stats/1 answers for State.
+-spec connection_stats(#state{}) -> map().
+connection_stats(State) ->
+    {keep_state, _, [{reply, _, {ok, Stats}}]} =
+        quic_connection:connected({call, {self(), make_ref()}}, get_stats, State),
+    Stats.
 
 %% A connected client that advertised LocalMax as its
 %% max_datagram_frame_size, owned by the caller.

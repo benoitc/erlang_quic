@@ -433,7 +433,7 @@ QUIC-based Erlang distribution protocol implementation.
 - Custom backends via `quic_discovery` behaviour
 
 ### Distribution API
-- `quic:get_stats/1` - Get packet counts for liveness detection
+- `quic:get_stats/1` - Get packet, byte and loss counts, also used for liveness detection
 - `quic:send_ping/1` - Send transport-level PING frame
 
 ### Extension Hooks
