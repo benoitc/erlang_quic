@@ -50,7 +50,12 @@
 -define(C_DATAGRAM_RECV_DELIVERED, 7).
 -define(C_DATAGRAM_RECV_DROPPED, 8).
 -define(C_SEND_QUEUE_FULL_REFUSALS, 9).
--define(N_COUNTERS, 9).
+%% Size of every QUIC packet sent, retransmissions and probes included.
+-define(C_BYTES_SENT, 10).
+%% Packets loss detection declared lost, and their size.
+-define(C_PACKETS_LOST, 11).
+-define(C_BYTES_LOST, 12).
+-define(N_COUNTERS, 12).
 
 %% The ACK_FREQUENCY request the peer last made of us.
 -record(peer_ack_freq, {

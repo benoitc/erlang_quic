@@ -842,6 +842,12 @@ get_path_stats(Conn) when is_pid(Conn) ->
 %% Returns a map with:
 %% - `packets_received': Total QUIC packets successfully received
 %% - `packets_sent': Total QUIC packets sent
+%% - `bytes_sent': Total size of the QUIC packets sent (the UDP payload
+%%   bytes), retransmissions and probes included
+%% - `packets_lost': Packets loss detection declared lost (RFC 9002
+%%   Section 6.1), ACK-only packets too
+%% - `bytes_lost': The size of those packets. A packet acknowledged
+%%   after it was declared lost stays counted
 %% - `data_received': Total bytes of application data received
 %% - `data_sent': Total bytes of application data sent
 %% - `send_queue_full_refusals': Writes refused with `send_queue_full'

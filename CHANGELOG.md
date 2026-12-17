@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- `quic:get_stats/1` reports `bytes_sent`, `packets_lost` and
+  `bytes_lost`. `bytes_sent` is the size of every QUIC packet the
+  connection sent, retransmissions and probes included, and
+  `packets_lost` and `bytes_lost` count the packets loss detection
+  declared lost (RFC 9002 Section 6.1) and their size. `data_sent` and
+  `retransmits` measured something else: stream data without
+  retransmissions, and the packets sent again after a loss, which is
+  not the number of losses. A packet acknowledged after it was
+  declared lost stays counted.
+
 ## [3.4.0] - 2026-12-13
 
 ### Added
