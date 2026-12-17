@@ -92,6 +92,7 @@ on `inet6`, `{ip, _}` or `{ifaddr, _}`.
 | `max_connections` | integer or `infinity` | `infinity` | Cap on concurrent connections; a client past it is answered with CONNECTION_REFUSED. Connections whose client address is not yet validated do not count against a client whose address is. Set it on a server open to the internet: the default puts no limit on how many connections peers can hold. A distribution listener defaults to 1024 |
 | `max_unvalidated_connections` | integer or `infinity` | 1024 | Connections whose client address is not yet validated (RFC 9000 Section 8.1), across the server's listener pool, past which a client without a token is sent a Retry, whatever `address_validation` says |
 | `address_validation` | `never`, `always` or `fun(({IP, Port}) -> boolean())` | `never` | Whether a client must prove its address with a Retry before the server starts a connection for it (RFC 9000 Section 8.1.2). `always` sends a Retry to every client without a valid token. With `never`, a busy server still sends a Retry to a client without a token: past `max_unvalidated_connections`, or at `max_connections` while a client with a validated address would still fit. With a function, the listener calls it for each Initial without a valid token and sends a Retry when it returns `true`; see [Retry only under load](#retry-only-under-load) |
+| `datagram_filter` | `fun((Source, Datagram) -> {ok, Datagram1} \| {ok, Datagram1, Source1} \| drop)` | - | Called for every datagram before the listener reads its connection ID; see "Filtering datagrams" below |
 | `address_token_max_age_ms` | integer | 600000 | How long, in ms, a token the server sent in NEW_TOKEN lets the client skip the Retry on a later connection. A Retry token is accepted for at most 10 seconds, or for this value if it is lower |
 
 #### Retry only under load
@@ -134,6 +135,28 @@ A refused client gets CONNECTION_CLOSE in an Initial packet and stops at
 once instead of waiting for its handshake timeout (RFC 9000 Section
 5.2.2). Each listener sends at most 100 of these per second and drops the
 rest without a reply.
+
+### Filtering datagrams
+
+A UDP load balancer that speaks PROXY protocol version 2 puts a header in front of every datagram it forwards, naming the client. `datagram_filter` is a function the listener calls with each datagram and its source address, before it reads the connection ID. It returns:
+
+- `{ok, Datagram1}` to route `Datagram1` in place of the datagram, with the source unchanged;
+- `{ok, Datagram1, Source1}` to also make `Source1` the sender. It becomes the connection's peer address (`quic:peername/1`), and replies go to it;
+- `drop` to discard the datagram.
+
+```erlang
+%% Remove a four byte header, keep the load balancer as the peer
+Filter = fun(_Source, <<_Header:4/binary, Datagram/binary>>) -> {ok, Datagram};
+            (_Source, _Short) -> drop
+         end,
+quic:start_server(my_server, 4433, Opts#{datagram_filter => Filter}).
+```
+
+A header is only worth believing from the load balancer, so check `Source` against its addresses before you use what the header says; anyone can send a datagram with a header of their own.
+
+The filter works on both socket backends and on preferred-address sockets, after GRO splitting. Without it the receive path does no extra work.
+
+It runs in the listener process, once per datagram, so it has to return quickly and must not call the listener. A call that raises, or returns anything else, drops that datagram and is logged at debug level; the listener keeps running. With a filter set, a listener on the `socket` backend that falls behind no longer drops datagrams for unknown connections before the hard queue bound, because it cannot tell which they are before the filter has run.
 
 ### Advanced Options
 

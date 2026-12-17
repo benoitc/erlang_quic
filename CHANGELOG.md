@@ -38,6 +38,13 @@ All notable changes to this project will be documented in this file.
   `max_unvalidated_connections` and `max_connections` still force a
   Retry while the server is busy, whatever the function would say. The
   default, `never`, is unchanged.
+- A `datagram_filter` server option: a function the listener calls with
+  each datagram and its source address before it reads the connection
+  ID. It can drop the datagram, or return it with another payload and
+  source address. A server behind a UDP load balancer that speaks PROXY
+  protocol version 2 uses it to remove the header the load balancer puts
+  in front of each datagram. It works on both socket backends and on
+  preferred-address sockets. Without it nothing changes.
 
 ### Changed
 - `quic:start_server/3` returns `{error, {bad_address_validation,

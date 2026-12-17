@@ -1038,6 +1038,23 @@ get_peer_transport_params(Conn) when is_pid(Conn) ->
 %%       exception fails the handshake with a `handshake_failure' alert,
 %%       and the handshake can still fail after it returns. Not called
 %%       when `alpn' is empty.</li>
+%%   <li>`datagram_filter' -
+%%       `fun((Source :: {inet:ip_address(), inet:port_number()}, Datagram :: binary()) ->
+%%       {ok, Datagram1} | {ok, Datagram1, Source1} | drop)'.
+%%       Called for every datagram the server receives, on both socket
+%%       backends and on preferred-address sockets, after GRO splitting
+%%       and before the connection ID is read. `{ok, Datagram1}' routes
+%%       `Datagram1' in its place, `{ok, Datagram1, Source1}' also takes
+%%       `Source1' as the sender, which is then the connection's peer
+%%       address and where replies go, and `drop' discards the datagram.
+%%       Use it to remove a PROXY protocol header that a UDP load
+%%       balancer puts in front of each datagram. It runs in the listener
+%%       process, so it must return quickly, and it must not call the
+%%       listener. A call that raises, or returns anything else, drops
+%%       that datagram and is logged at debug level. Not set by default,
+%%       and then the receive path does no extra work. Under load the
+%%       `socket' backend then also stops dropping datagrams for unknown
+%%       connections early, as it cannot tell which they are.</li>
 %% </ul>
 %%
 %% Example:
@@ -1087,7 +1104,8 @@ validate_server_opts(Opts) ->
                 validate_alpn_handler(Opts),
                 quic_listener:validate_reset_secret(Opts),
                 quic_listener:validate_lb_config(Opts),
-                quic_listener:validate_address_validation(Opts)
+                quic_listener:validate_address_validation(Opts),
+                quic_listener:validate_datagram_filter(Opts)
             ]);
         {error, _} = Error ->
             Error
