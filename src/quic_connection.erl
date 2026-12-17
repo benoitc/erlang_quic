@@ -13860,7 +13860,21 @@ send_pending(StreamId, Limit, State) ->
 %% before ReliableSize (reliable bytes still owed).
 stream_has_queued_below(StreamId, ReliableSize, #state{send_queue = PQ} = State) ->
     parked_below(StreamId, ReliableSize, State) orelse
-        queued_below(StreamId, ReliableSize, PQ).
+        (queue_may_hold_below(StreamId, ReliableSize, State) andalso
+            queued_below(StreamId, ReliableSize, PQ)).
+
+%% False when the send queue cannot hold data of StreamId below Limit, so
+%% the scan of every bucket is skipped. New data is queued at or above the
+%% stream's send_highest, what lies below it was sent at least once, and
+%% only a retransmission queues that again (enqueue_retransmit_stream/5,
+%% which sets retransmit_queued). A stream we do not know is scanned.
+queue_may_hold_below(StreamId, Limit, #state{streams = Streams}) ->
+    case Streams of
+        #{StreamId := #stream_state{send_highest = Highest, retransmit_queued = Retx}} ->
+            Retx orelse Highest < Limit;
+        _ ->
+            true
+    end.
 
 parked_below(StreamId, ReliableSize, #state{send_parked = Parked}) ->
     case Parked of
@@ -14576,11 +14590,20 @@ enqueue_retransmit_stream(StreamId, Offset, Data, Fin, State) ->
     Urgency = get_stream_urgency(StreamId, Streams),
     Entry = {retransmit_stream, StreamId, Offset, Data, Fin, DataSize},
     State#state{
+        streams = mark_retransmit_queued(StreamId, Streams),
         send_queue = quic_pqueue:in_front(Entry, Urgency, PQ),
         send_queue_bytes = QueueBytes + DataSize,
         send_queue_count = QueueCount + 1,
         send_queue_version = Version + 1
     }.
+
+mark_retransmit_queued(StreamId, Streams) ->
+    case Streams of
+        #{StreamId := #stream_state{retransmit_queued = false} = Stream} ->
+            Streams#{StreamId := Stream#stream_state{retransmit_queued = true}};
+        _ ->
+            Streams
+    end.
 
 %% RFC 9000 Section 13.3: what a late ACK acknowledged is not sent again.
 drop_late_acked(_Space, [], Lost, State) ->
