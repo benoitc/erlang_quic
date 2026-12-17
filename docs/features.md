@@ -323,6 +323,7 @@ ok = quic:set_stream_reliable_size(Conn, StreamId, byte_size(Header)).
 - `quic:reset_stream/3` - Reset stream with error code
 - `quic:reset_stream_at/4` - Reset stream with reliable delivery up to specified size
 - `quic:set_stream_reliable_size/3` - Make the resets quic sends on its own for a stream (answering STOP_SENDING, a send deadline) RESET_STREAM_AT with this reliable size, capped at what was written, when the peer supports it
+- `quic:notify_stream_acked/2` - Send the owner `{quic, Conn, {stream_acked, StreamId}}` once the peer has acknowledged all of the stream's data up to its FIN; not for a reset stream
 - `quic:set_stream_priority/4` - Set stream priority (urgency, incremental)
 - `quic:get_stream_priority/2` - Get stream priority
 

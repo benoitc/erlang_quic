@@ -194,6 +194,7 @@ The owner process receives messages in the format `{quic, ConnRef, Event}`:
 | `{datagram, Data}` | Datagram received (RFC 9221) |
 | `{stop_sending, StreamId, ErrorCode}` | Stop sending requested by peer |
 | `{send_ready, StreamId}` | Stream ready for writing |
+| `{stream_acked, StreamId}` | After `quic:notify_stream_acked/2`: the peer acknowledged all of the stream's data up to its FIN |
 
 ## API Reference
 

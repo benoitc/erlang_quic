@@ -55,6 +55,8 @@ a local RESET_STREAM_AT waits the same way in `pending_send_reset_at`.
 `complete_parked/3` looks again at a waiting stream only when an ACK covers
 some of its data, and `handle_pto_timeout` checks all of them. A stream that
 finishes or is reset leaves both maps in `mark_send_done_and_reclaim/2`.
+That is also where a stream that asked with `quic:notify_stream_acked/2` and
+was never reset has its `{stream_acked, StreamId}` sent to the owner.
 
 **`send_stream_chunk_run/8`** is the bulk path. Once the first full-size chunk
 is approved, as many further chunks as congestion control, pacing and the burst
