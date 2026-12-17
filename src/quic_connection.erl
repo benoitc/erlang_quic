@@ -2167,6 +2167,13 @@ connected(
         data_sent => DataSent,
         ack_sent => count(?C_ACK_SENT, State),
         retransmits => count(?C_RETRANSMITS, State),
+        %% Size of every QUIC packet sent, retransmissions and probes
+        %% included, as packets_sent counts them.
+        bytes_sent => count(?C_BYTES_SENT, State),
+        %% Packets loss detection declared lost and their size. A packet
+        %% acknowledged after it was declared lost stays counted.
+        packets_lost => count(?C_PACKETS_LOST, State),
+        bytes_lost => count(?C_BYTES_LOST, State),
         %% Streams that carried 0-RTT-encrypted data and kept it. A
         %% rejection clears them (RFC 9001 Section 4.6.2), so a non-zero
         %% value here means early data was sent and the server took it.
@@ -4081,7 +4088,7 @@ send_initial_packet(Payload, Frames, State) ->
 
             %% Update packet number space and packet counter
             NewPNSpace = PNSpace#pn_space{next_pn = PN + 1},
-            bump(?C_PACKETS_SENT, 1, State1),
+            bump_packet_sent(byte_size(Packet), State1),
             State1#state{hs = (State1#state.hs)#hs{pn_initial = NewPNSpace}}
     end.
 
@@ -4147,6 +4154,20 @@ bump_ack_sent(State) ->
 %% copies nothing.
 bump(Ix, N, #state{cfg = #conn_cfg{counters = C}}) ->
     counters:add(C, Ix, N).
+
+%% A QUIC packet of Size bytes was sent: one more packet, and its size.
+bump_packet_sent(Size, State) ->
+    bump(?C_PACKETS_SENT, 1, State),
+    bump(?C_BYTES_SENT, Size, State).
+
+%% Loss detection declared Lost lost, in flight or not (RFC 9002
+%% Section 6.1). A packet is counted once, when it is declared; one
+%% acknowledged late stays counted.
+bump_packets_lost([], _State) ->
+    ok;
+bump_packets_lost(Lost, State) ->
+    bump(?C_PACKETS_LOST, length(Lost), State),
+    bump(?C_BYTES_LOST, lists:sum([Sz || #sent_packet{size = Sz} <- Lost]), State).
 
 count(Ix, #state{cfg = #conn_cfg{counters = C}}) ->
     counters:get(C, Ix).
@@ -4304,7 +4325,7 @@ send_handshake_packet(Payload, Frames, State) ->
 
             %% Update PN space and packet counter
             NewPNSpace = PNSpace#pn_space{next_pn = PN + 1},
-            bump(?C_PACKETS_SENT, 1, State1),
+            bump_packet_sent(byte_size(Packet), State1),
             State1#state{hs = (State1#state.hs)#hs{pn_handshake = NewPNSpace}}
     end.
 
@@ -4697,7 +4718,7 @@ send_app_packet_now(Payload0, Frames0, State0, Pend, CCState) ->
         end,
     {NewKeyState, KeyLimit} = count_sealed(State#state.key_state, 1),
     {AckTimer, AckCount} = sent_ack_fields(AckFields, State),
-    bump(?C_PACKETS_SENT, 1, State),
+    bump_packet_sent(PacketSize, State),
     {PendPayload, PendFrames, PendSize, Coalesce} =
         case Pend of
             keep ->
@@ -4842,6 +4863,8 @@ flush_long_datagram(#state{hs = #hs{dgram = {Initials, Handshakes, Size, Pad}} =
             false -> Datagram0
         end,
     State1 = State#state{hs = HS#hs{dgram = {[], [], 0, false}}},
+    %% The packets were counted as they were added; the padding goes out too.
+    bump(?C_BYTES_SENT, byte_size(Datagram) - byte_size(Datagram0), State1),
     State1#state{socket_state = send_and_take_socket_state(Datagram, State1)};
 flush_long_datagram(State) ->
     State.
@@ -7087,6 +7110,7 @@ process_frame(Level, {ack, Ranges, AckDelay, _ECN}, State0) ->
             HasInFlight = maps:get(has_in_flight, AckMeta, false),
             LostBytes = maps:get(lost_bytes, AckMeta, 0),
             LargestLostSentTime = maps:get(largest_lost_sent_time, AckMeta, undefined),
+            bump_packets_lost(LostPackets, State),
 
             %% RFC 9002 Appendix A.7: the losses this ACK reveals, then
             %% the packets it acknowledges. Every loss behind the last
@@ -12261,7 +12285,7 @@ send_zero_rtt_packet(Payload, Frames, EarlyKeys, State) ->
 
     %% Update PN space and packet counter
     NewPNSpace = PNSpace#pn_space{next_pn = PN + 1},
-    bump(?C_PACKETS_SENT, 1, State),
+    bump_packet_sent(byte_size(Packet), State),
     State#state{
         pn_app = NewPNSpace,
         socket_state = NewSocketState,
@@ -12722,6 +12746,7 @@ send_stream_chunk_run(StreamId, Offset, Data, Fin, State0, BytesSentSoFar, Ctx, 
     %% send since the last receive (see send_app_packet_now/3).
     RestartIdle = not State#state.ack_eliciting_since_recv,
     bump(?C_PACKETS_SENT, K, State),
+    bump(?C_BYTES_SENT, lists:sum([byte_size(P) || P <- Packets]), State),
     State1 = State#state{
         pn_app = PNSpace#pn_space{next_pn = PN0 + K},
         loss_state = Loss1,
@@ -14814,6 +14839,7 @@ handle_loss_timeout(#state{loss_state = LossState, pto_space = Space} = State) -
 apply_lost_packets(_Space, [], State) ->
     State;
 apply_lost_packets(Space, Lost, #state{cc_state = CCState, loss_state = LossState} = State) ->
+    bump_packets_lost(Lost, State),
     %% Only in-flight losses count and set the congestion event (RFC 9002 Appendix B.8).
     InFlight = [P || #sent_packet{in_flight = true} = P <- Lost],
     LostBytes = lists:sum([Sz || #sent_packet{size = Sz} <- InFlight]),

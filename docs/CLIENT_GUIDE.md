@@ -418,11 +418,14 @@ makes a full handshake.
 {ok, Stats} = quic:get_stats(Conn).
 %% Stats = #{
 %%     packets_sent => 150,
+%%     bytes_sent => 180000,
+%%     packets_lost => 2,
+%%     bytes_lost => 2400,
 %%     packets_received => 148,
 %%     data_sent => 50000,
 %%     data_received => 45000,
 %%     ack_sent => 42,
-%%     retransmits => 0,
+%%     retransmits => 2,
 %%     batch_flushes => 12,
 %%     packets_coalesced => 30,
 %%     gso_flushes => 0,
