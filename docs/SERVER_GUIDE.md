@@ -91,8 +91,44 @@ on `inet6`, `{ip, _}` or `{ifaddr, _}`.
 | `alpn_handler` | fun/2 | - | Picks each connection's owner by the negotiated ALPN; see below |
 | `max_connections` | integer or `infinity` | `infinity` | Cap on concurrent connections; a client past it is answered with CONNECTION_REFUSED. Connections whose client address is not yet validated do not count against a client whose address is. Set it on a server open to the internet: the default puts no limit on how many connections peers can hold. A distribution listener defaults to 1024 |
 | `max_unvalidated_connections` | integer or `infinity` | 1024 | Connections whose client address is not yet validated (RFC 9000 Section 8.1), across the server's listener pool, past which a client without a token is sent a Retry, whatever `address_validation` says |
-| `address_validation` | `never` or `always` | `never` | Whether a client must prove its address with a Retry before the server starts a connection for it (RFC 9000 Section 8.1.2). `always` sends a Retry to every client without a valid token. With `never`, a busy server still sends a Retry to a client without a token: past `max_unvalidated_connections`, or at `max_connections` while a client with a validated address would still fit |
+| `address_validation` | `never`, `always` or `fun(({IP, Port}) -> boolean())` | `never` | Whether a client must prove its address with a Retry before the server starts a connection for it (RFC 9000 Section 8.1.2). `always` sends a Retry to every client without a valid token. With `never`, a busy server still sends a Retry to a client without a token: past `max_unvalidated_connections`, or at `max_connections` while a client with a validated address would still fit. With a function, the listener calls it for each Initial without a valid token and sends a Retry when it returns `true`; see [Retry only under load](#retry-only-under-load) |
 | `address_token_max_age_ms` | integer | 600000 | How long, in ms, a token the server sent in NEW_TOKEN lets the client skip the Retry on a later connection. A Retry token is accepted for at most 10 seconds, or for this value if it is lower |
+
+#### Retry only under load
+
+A Retry costs every new client a round trip. To send one only while
+handshakes from addresses the server has not validated arrive faster than
+usual, give `address_validation` a function:
+
+```erlang
+Counter = atomics:new(2, []),
+Decide = fun(_Addr) ->
+    Now = erlang:monotonic_time(second),
+    case atomics:get(Counter, 1) of
+        Now ->
+            atomics:add_get(Counter, 2, 1) > 100;
+        _ ->
+            atomics:put(Counter, 1, Now),
+            atomics:put(Counter, 2, 1),
+            false
+    end
+end,
+quic:start_server(my_server, 4433, Opts#{address_validation => Decide}).
+```
+
+The function gets the client's `{IP, Port}`, and the server sends a Retry
+when it returns `true`. It is called only for an Initial without a valid
+token: an Initial with a valid Retry or NEW_TOKEN token starts a validated
+connection without calling it, so a returning client holding a NEW_TOKEN
+token never pays for a Retry.
+
+The function runs in the listener process, once in each listener of a
+pool, and the listener serves nothing else while it runs. Keep it short, do
+not block in it, and keep shared state in `atomics` or `counters` as above.
+A function that crashes or returns something other than a boolean counts as
+`true`, so the client gets a Retry, and the failure is logged at most once a
+second. `max_unvalidated_connections` and `max_connections` still force a
+Retry while the server is busy, whatever the function returns.
 
 A refused client gets CONNECTION_CLOSE in an Initial packet and stops at
 once instead of waiting for its handshake timeout (RFC 9000 Section

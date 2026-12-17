@@ -112,7 +112,8 @@
     address_validated/2,
     has_auth_method/1,
     validate_reset_secret/1,
-    validate_lb_config/1
+    validate_lb_config/1,
+    validate_address_validation/1
 ]).
 
 %% gen_server callbacks
@@ -212,8 +213,10 @@
     %% Address validation policy (RFC 9000 §8.1.2). `never' preserves
     %% the legacy no-retry behaviour; `always' makes the listener emit
     %% a Retry packet whenever a client's Initial arrives without a
-    %% valid token. Token freshness bound is `token_max_age_ms'.
-    address_validation = never :: never | always,
+    %% valid token. A fun(Addr) -> boolean() decides per Initial without a
+    %% valid token whether to send a Retry. Token freshness bound is
+    %% `token_max_age_ms'.
+    address_validation = never :: address_validation(),
     token_max_age_ms = 600000 :: non_neg_integer(),
     %% Connection handler callback: fun(Conn) -> {ok, HandlerPid} where Conn is pid()
     connection_handler ::
@@ -231,6 +234,8 @@
     opts :: map()
 }).
 -type state() :: #listener_state{}.
+-type address_validation() ::
+    never | always | fun((quic_address_token:addr()) -> boolean()).
 
 %%====================================================================
 %% API
@@ -247,6 +252,9 @@
 %%   - connections_table: Shared ETS table for connection tracking (pool mode)
 %%   - preferred_ipv4: {IP, Port} for preferred IPv4 address (RFC 9000 Section 9.6)
 %%   - preferred_ipv6: {IP, Port} for preferred IPv6 address (RFC 9000 Section 9.6)
+%%   - address_validation: `never' (default), `always', or a fun of the
+%%     client's {IP, Port} returning whether to send a Retry for an Initial
+%%     without a valid token (RFC 9000 Section 8.1.2)
 -spec start_link(inet:port_number(), map() | fun(() -> map())) ->
     {ok, pid()} | {error, term()}.
 start_link(Port, Opts) ->
@@ -315,14 +323,23 @@ init({Port, Opts}) ->
     %% Default: gen_udp for backwards compatibility
     Backend = maps:get(socket_backend, Opts, gen_udp),
 
-    case {validate_reset_secret(Opts), validate_lb_config(Opts), Backend} of
-        {{error, Reason}, _, _} ->
+    case
+        {
+            validate_reset_secret(Opts),
+            validate_lb_config(Opts),
+            validate_address_validation(Opts),
+            Backend
+        }
+    of
+        {{error, Reason}, _, _, _} ->
             {stop, Reason};
-        {ok, {error, Reason}, _} ->
+        {ok, {error, Reason}, _, _} ->
             {stop, Reason};
-        {ok, ok, socket} ->
+        {ok, ok, {error, Reason}, _} ->
+            {stop, Reason};
+        {ok, ok, ok, socket} ->
             report_port(init_socket_backend(Port, Opts), Opts);
-        {ok, ok, gen_udp} ->
+        {ok, ok, ok, gen_udp} ->
             report_port(init_genudp_backend(Port, Opts), Opts)
     end.
 
@@ -505,7 +522,7 @@ handle_continue(discover_manager, {Socket, SocketState, Backend, Opts, Preferred
         tickets_table = TicketTab,
         owns_tables = OwnsTables,
         reset_secret = ResetSecret,
-        address_validation = maps:get(address_validation, Opts, never),
+        address_validation = guard_decision(maps:get(address_validation, Opts, never)),
         token_max_age_ms = maps:get(address_token_max_age_ms, Opts, 600000),
         connection_handler = ConnHandler,
         cid_config = CIDConfig,
@@ -540,6 +557,17 @@ validate_lb_config(Opts) ->
     case init_cid_config(Opts, undefined) of
         {ok, _} -> ok;
         {error, Reason} -> {error, {invalid_lb_config, Reason}}
+    end.
+
+%% @doc `address_validation' is `never', `always', or a fun of one
+%% argument that decides per Initial.
+-spec validate_address_validation(map()) -> ok | {error, {bad_address_validation, term()}}.
+validate_address_validation(Opts) ->
+    case maps:get(address_validation, Opts, never) of
+        never -> ok;
+        always -> ok;
+        Fun when is_function(Fun, 1) -> ok;
+        Other -> {error, {bad_address_validation, Other}}
     end.
 
 -spec has_auth_method(map()) -> ok | {error, no_auth_method}.
@@ -1626,9 +1654,14 @@ new_refusal_allowance() ->
 
 %% At most ?MAX_REFUSALS_PER_SECOND refusals per window; past that, drop.
 refusal_allowed(Ref, Now) ->
+    window_allowed(Ref, Now, ?MAX_REFUSALS_PER_SECOND).
+
+%% At most `Max' per window of one second; slot 1 holds the window, slot
+%% 2 the count.
+window_allowed(Ref, Now, Max) ->
     case Now =< atomics:get(Ref, 1) of
         true ->
-            (atomics:add_get(Ref, 2, 1) =< ?MAX_REFUSALS_PER_SECOND);
+            (atomics:add_get(Ref, 2, 1) =< Max);
         false ->
             atomics:put(Ref, 1, Now),
             atomics:put(Ref, 2, 1),
@@ -1694,8 +1727,8 @@ handle_unknown_packet(
 %% Long Header off and inspects the Token field.
 %%
 %% Returns:
-%%   spawn_unvalidated — policy is `never' and the Initial carries no
-%%     valid Retry token; pass through.
+%%   spawn_unvalidated — policy is `never', or a fun that answered `false',
+%%     and the Initial carries no valid Retry token; pass through.
 %%   spawn_validated   — token present + signature + addr + freshness
 %%     all validated; connection is exempt from re-validation.
 %%   {send_retry, ClientSCID, Token} — emit a Retry addressed back to
@@ -1716,14 +1749,16 @@ decide_address_validation(Packet, _Version, Addr, Secret, never, MaxAge) ->
         _ ->
             spawn_unvalidated
     end;
-decide_address_validation(Packet, _Version, Addr, Secret, always, MaxAge) ->
+decide_address_validation(Packet, Version, Addr, Secret, always, MaxAge) ->
+    decide_address_validation(Packet, Version, Addr, Secret, fun(_) -> true end, MaxAge);
+decide_address_validation(Packet, _Version, Addr, Secret, Ask, MaxAge) when is_function(Ask, 1) ->
+    %% `always' asks nothing and answers `true'. A fun is asked only for an
+    %% Initial without a valid token; one with a valid token never reaches
+    %% it, and neither does one whose Token field cannot be read.
     case parse_initial_token(Packet) of
         {ok, <<>>, ClientSCID, ODCID} ->
             %% No token → mint one and require the client to echo it.
-            Token = quic_address_token:encode_retry(
-                Secret, Addr, ODCID, erlang:system_time(millisecond)
-            ),
-            {send_retry, ClientSCID, Token};
+            retry_or_spawn(Ask, Secret, Addr, ODCID, ClientSCID);
         {ok, Token, ClientSCID, RetriedDCID} ->
             case validate_initial_token(Secret, Token, Addr, MaxAge) of
                 {ok, #{kind := retry, odcid := OrigDCID}} ->
@@ -1736,13 +1771,57 @@ decide_address_validation(Packet, _Version, Addr, Secret, always, MaxAge) ->
                     %% Initial's DCID is the original; no retry SCID.
                     {spawn_validated, RetriedDCID, undefined};
                 {error, _} ->
-                    Fresh = quic_address_token:encode_retry(
-                        Secret, Addr, RetriedDCID, erlang:system_time(millisecond)
-                    ),
-                    {send_retry, ClientSCID, Fresh}
+                    retry_or_spawn(Ask, Secret, Addr, RetriedDCID, ClientSCID)
             end;
         {error, _} ->
             drop
+    end.
+
+retry_or_spawn(Ask, Secret, Addr, ODCID, ClientSCID) ->
+    case Ask(Addr) of
+        true ->
+            Token = quic_address_token:encode_retry(
+                Secret, Addr, ODCID, erlang:system_time(millisecond)
+            ),
+            {send_retry, ClientSCID, Token};
+        false ->
+            spawn_unvalidated
+    end.
+
+%% The `address_validation' fun runs in the listener, so while it runs
+%% the listener serves nothing else and the fun's state is its own to
+%% keep. A fun that crashes, or answers anything but a boolean, counts as
+%% `true': better a Retry than an unvalidated connection for a decision
+%% that failed. The failure is logged at most once per second per
+%% listener, with the stack's arguments left out.
+guard_decision(Ask) when is_function(Ask, 1) ->
+    Logs = new_refusal_allowance(),
+    fun(Addr) ->
+        try Ask(Addr) of
+            Answer when is_boolean(Answer) ->
+                Answer;
+            Other ->
+                log_decision_failure(Logs, #{
+                    reason => bad_return, returned => quic_redact:error_tag(Other)
+                }),
+                true
+        catch
+            Class:Reason:Stack ->
+                log_decision_failure(Logs, #{
+                    class => Class,
+                    reason => quic_redact:error_tag(Reason),
+                    stacktrace => quic_redact:stack(Stack)
+                }),
+                true
+        end
+    end;
+guard_decision(Policy) ->
+    Policy.
+
+log_decision_failure(Logs, Details) ->
+    case window_allowed(Logs, erlang:monotonic_time(second), 1) of
+        true -> ?LOG_WARNING(Details#{what => address_validation_failed}, ?QUIC_LOG_META);
+        false -> ok
     end.
 
 %% Extract the Token field from a Long Header Initial packet. Also

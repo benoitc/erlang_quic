@@ -1044,7 +1044,8 @@ validate_server_opts(Opts) ->
                 validate_owner_queue(Opts),
                 validate_alpn_handler(Opts),
                 quic_listener:validate_reset_secret(Opts),
-                quic_listener:validate_lb_config(Opts)
+                quic_listener:validate_lb_config(Opts),
+                quic_listener:validate_address_validation(Opts)
             ]);
         {error, _} = Error ->
             Error
