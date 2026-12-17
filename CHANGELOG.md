@@ -22,6 +22,28 @@ All notable changes to this project will be documented in this file.
   back new streams while earlier ones are not acknowledged. A stream that
   does not ask, or is reset, gets no message, and nothing changes for
   existing owners.
+- `address_validation` also takes a function of one argument, the
+  client's `{IP, Port}`, that decides per Initial whether to send a
+  Retry (RFC 9000 Section 8.1.2). The listener calls it only for an
+  Initial without a valid token and sends a Retry when it returns
+  `true`; with `false` the connection starts without address
+  validation, as under `never`. An Initial with a valid Retry or
+  NEW_TOKEN token starts a validated connection without calling it, so
+  a server can send a Retry only while handshakes arrive faster than
+  usual, and a returning client with a NEW_TOKEN token never pays for
+  one. The function runs in the listener process, once in each
+  listener of a pool, so it has to be quick and must not block. A
+  function that crashes or returns something other than a boolean
+  counts as `true`, and the failure is logged at most once a second.
+  `max_unvalidated_connections` and `max_connections` still force a
+  Retry while the server is busy, whatever the function would say. The
+  default, `never`, is unchanged.
+
+### Changed
+- `quic:start_server/3` returns `{error, {bad_address_validation,
+  Value}}` for an `address_validation` that is not `never`, `always` or
+  a function of one argument. Such a value used to crash the listener
+  at the first client Initial.
 
 ### Fixed
 - A probe timeout in the application data space sent one packet, so a
