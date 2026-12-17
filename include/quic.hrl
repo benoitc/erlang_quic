@@ -675,6 +675,11 @@
     %% counts the sum of these over all streams, as the peer does (RFC
     %% 9000 Section 4.1), whatever order the bytes went out in.
     send_highest = 0 :: non_neg_integer(),
+    %% Set once a retransmission of this stream has been queued, and kept.
+    %% Data the stream has not sent yet is queued at or above send_highest,
+    %% so while this is false nothing below send_highest is waiting in the
+    %% send queue, and the FIN-ack path need not scan it.
+    retransmit_queued = false :: boolean(),
 
     %% Receive state
     recv_offset :: non_neg_integer(),
