@@ -4460,13 +4460,19 @@ hold_frame(Frame, #state{ctrl_queue = {_, Q}} = State) when
         false -> enqueue_ctrl(Frame, State)
     end;
 %% Not sent yet, so not a repeat: the one PATH_RESPONSE still goes out.
-%% Only the two latest are held.
+%% Only the two latest are held, at the head of the queue.
 hold_frame({path_response, _} = Frame, #state{ctrl_queue = {Held, Q}} = State) ->
-    case [F || {path_response, _} = F <- queue:to_list(Q)] of
-        [Oldest, _ | _] ->
-            enqueue_ctrl(Frame, State#state{ctrl_queue = {Held - 1, queue:delete(Oldest, Q)}});
+    case queue:out(Q) of
+        {{value, {path_response, _} = First}, Q1} ->
+            case queue:out(Q1) of
+                {{value, {path_response, _} = Second}, Q2} ->
+                    State#state{ctrl_queue = {Held, queue:in_r(Second, queue:in_r(Frame, Q2))}};
+                _ ->
+                    In = fun(F, _) -> queue:in_r(First, queue:in_r(F, Q1)) end,
+                    enqueue_ctrl(Frame, In, State)
+            end;
         _ ->
-            enqueue_ctrl(Frame, State)
+            enqueue_ctrl(Frame, fun queue:in_r/2, State)
     end;
 hold_frame(Frame, State) ->
     case quic_loss:retransmittable_frames([Frame]) of
@@ -4474,9 +4480,12 @@ hold_frame(Frame, State) ->
         [_] -> enqueue_ctrl(Frame, State)
     end.
 
-enqueue_ctrl(_Frame, #state{close_reason = Reason} = State) when Reason =/= undefined ->
+enqueue_ctrl(Frame, State) ->
+    enqueue_ctrl(Frame, fun queue:in/2, State).
+
+enqueue_ctrl(_Frame, _In, #state{close_reason = Reason} = State) when Reason =/= undefined ->
     State;
-enqueue_ctrl(_Frame, #state{ctrl_queue = {Held, _}} = State) when Held >= ?MAX_CTRL_QUEUE ->
+enqueue_ctrl(_Frame, _In, #state{ctrl_queue = {Held, _}} = State) when Held >= ?MAX_CTRL_QUEUE ->
     ?LOG_ERROR(#{what => control_queue_overflow, frames => Held}, ?QUIC_LOG_META),
     close_with_error(
         app,
@@ -4486,8 +4495,8 @@ enqueue_ctrl(_Frame, #state{ctrl_queue = {Held, _}} = State) when Held >= ?MAX_C
         <<"control frame queue overflow">>,
         State#state{ctrl_queue = {0, queue:new()}}
     );
-enqueue_ctrl(Frame, #state{ctrl_queue = {Held, Q}} = State) ->
-    State#state{ctrl_queue = {Held + 1, queue:in(Frame, Q)}}.
+enqueue_ctrl(Frame, In, #state{ctrl_queue = {Held, Q}} = State) ->
+    State#state{ctrl_queue = {Held + 1, In(Frame, Q)}}.
 
 %% Send the held control frames, oldest first, stopping at the first packet
 %% the window refuses; it and everything behind it stay held, in order.

@@ -203,6 +203,8 @@ All notable changes to this project will be documented in this file.
   keep a connection with many frames waiting busy for a second.
 - A PTO probe takes only the waiting control frames that fit it. It
   used to pack all of them.
+- A PATH_RESPONSE that has to wait for the congestion window no longer
+  walks the waiting control frames, and it goes out before them.
 
 ## [3.4.0] - 2026-12-13
 
