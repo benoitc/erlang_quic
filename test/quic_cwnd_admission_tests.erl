@@ -303,6 +303,24 @@ control_queue_overflow_closes_test() ->
     ),
     ?assertMatch({transport, ?QUIC_INTERNAL_ERROR, _}, close_error(S1)).
 
+%% Superseded frames are dropped before a full queue closes the
+%% connection, which it still does unless that frees a quarter of it.
+full_queue_drops_superseded_frames_test_() ->
+    Full = fun(Stale) ->
+        S = in_flight(?FLIGHT),
+        Old = {max_data, S#state.max_data_local - 1},
+        Frames = lists:duplicate(Stale, Old) ++ lists:duplicate(16384 - Stale, handshake_done),
+        quic_connection:send_frame(
+            {retire_connection_id, 1}, S#state{ctrl_queue = {16384, queue:from_list(Frames)}}
+        )
+    end,
+    [
+        ?_assertEqual([{retire_connection_id, 1}], held(Full(16384))),
+        ?_assertEqual(undefined, close_error(Full(4096))),
+        ?_assertEqual(12289, length(held(Full(4096)))),
+        ?_assertMatch({transport, ?QUIC_INTERNAL_ERROR, _}, close_error(Full(4095)))
+    ].
+
 %%====================================================================
 %% Other paths into the window
 %%====================================================================
