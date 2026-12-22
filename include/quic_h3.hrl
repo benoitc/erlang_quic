@@ -181,7 +181,11 @@
     flow = auto :: auto | manual | held | abandoned,
     received = 0 :: non_neg_integer(),
     unconsumed = 0 :: non_neg_integer(),
-    consumed_sent = 0 :: non_neg_integer()
+    consumed_sent = 0 :: non_neg_integer(),
+
+    %% Bytes the partial frame kept for the stream is complete at, 0 when
+    %% there is none or its length is not in yet.
+    frame_await = 0 :: non_neg_integer()
 }).
 
 %%====================================================================

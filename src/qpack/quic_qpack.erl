@@ -58,7 +58,8 @@
 
 %% Encoder stream processing (instructions FROM encoder)
 -export([
-    process_encoder_instructions/2
+    process_encoder_instructions/2,
+    encoder_instruction_size/1
 ]).
 
 %% Decoder stream processing (instructions FROM decoder)
@@ -408,6 +409,38 @@ process_encoder_instructions(Data, State) ->
             %% this clause it escapes and takes the caller down with it.
             {error, {qpack_decompression_failed, Reason}}
     end.
+
+%% @doc Bytes the encoder instruction Data starts with takes at least, as far
+%% as what is there of it says, or 0. For an instruction that
+%% process_encoder_instructions/2 found incomplete.
+-spec encoder_instruction_size(binary()) -> non_neg_integer().
+encoder_instruction_size(Data) ->
+    try
+        instruction_size(Data)
+    catch
+        throw:incomplete -> 0
+    end.
+
+instruction_size(<<1:1, _S:1, IndexBits:6, Rest/binary>> = Data) ->
+    {_Index, Value} = skip_int(IndexBits, 63, Rest),
+    string_end(Data, Value);
+instruction_size(<<2#01:2, _H:1, LenBits:5, Rest/binary>> = Data) ->
+    {Len, Rest1} = skip_int(LenBits, 31, Rest),
+    case Rest1 of
+        <<_Name:Len/binary, Value/binary>> -> string_end(Data, Value);
+        _ -> byte_size(Data) - byte_size(Rest1) + Len + 1
+    end;
+instruction_size(_Data) ->
+    0.
+
+string_end(Data, <<_H:1, LenBits:7, Rest/binary>>) ->
+    {Len, Rest1} = skip_int(LenBits, 127, Rest),
+    byte_size(Data) - byte_size(Rest1) + Len;
+string_end(Data, <<>>) ->
+    byte_size(Data) + 1.
+
+skip_int(Bits, Max, Rest) when Bits < Max -> {Bits, Rest};
+skip_int(Bits, _Max, Rest) -> decode_multi_byte_int(Rest, Bits, 0).
 
 -spec decode_encoder_instruction(binary(), non_neg_integer()) ->
     {ok, term(), binary()} | incomplete | {error, term()}.

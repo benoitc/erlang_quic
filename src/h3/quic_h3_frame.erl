@@ -26,6 +26,7 @@
     %% Frame decoding
     decode/1,
     decode_streaming/2,
+    frame_size/1,
     decode_all/1,
     decode_stream_type/1,
     %% Settings helpers
@@ -194,6 +195,15 @@ take_data(Length, Data) ->
     Size = min(Length, byte_size(Data)),
     <<Piece:Size/binary, Rest/binary>> = Data,
     {data, Piece, Length - Size, Rest}.
+
+%% @doc Size of the frame Data starts with, header included, or 0 when its
+%% header is not all there.
+-spec frame_size(binary()) -> non_neg_integer().
+frame_size(Data) ->
+    case decode_type_and_length(Data) of
+        {ok, _Type, Length, Rest} -> byte_size(Data) - byte_size(Rest) + Length;
+        {more, _} -> 0
+    end.
 
 %% Internal: decode frame type and length varints
 -spec decode_type_and_length(binary()) ->

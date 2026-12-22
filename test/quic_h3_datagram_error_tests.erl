@@ -182,7 +182,9 @@ make_state(Overrides) ->
         streams_wanted => [],
         no_content_ended => {sets:new([{version, 2}]), queue:new()},
         answered_unread => #{},
-        request_handlers => #{}
+        request_handlers => #{},
+        control_await => 0,
+        encoder_await => 0
     },
     Merged = maps:merge(Default, Overrides),
     %% Build the state tuple in the same order as the record definition
@@ -223,4 +225,5 @@ make_state(Overrides) ->
         maps:get(held_seq, Merged), maps:get(held_bytes, Merged),
         maps:get(reset_final_size, Merged), maps:get(notify_streams, Merged),
         maps:get(streams_wanted, Merged), maps:get(no_content_ended, Merged),
-        maps:get(answered_unread, Merged), maps:get(request_handlers, Merged)}.
+        maps:get(answered_unread, Merged), maps:get(request_handlers, Merged),
+        maps:get(control_await, Merged), maps:get(encoder_await, Merged)}.

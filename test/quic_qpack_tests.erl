@@ -1135,3 +1135,27 @@ never_indexed_counts_against_the_size_limit_test() ->
     ?assertMatch(
         {{error, field_section_too_large}, _}, quic_qpack:decode(Encoded, D, 5 + 10 + 31)
     ).
+
+%% More than an instruction takes would leave it waiting for good, and less
+%% than what is there would have it parsed again for nothing.
+encoder_instruction_size_test() ->
+    Long = binary:copy(<<"v">>, 200),
+    Instructions = [
+        %% name reference, one and more index bytes
+        <<2#11:2, 5:6, 3, "abc">>,
+        <<2#10:2, 63:6, 200, 1, 127, 73, Long/binary>>,
+        %% literal name, one and more length bytes
+        <<2#010:3, 3:5, "abc", 0>>,
+        <<2#010:3, 31:5, 169, 1, Long/binary, 127, 73, Long/binary>>,
+        <<2#010:3, 0:5, 2, "ab">>,
+        <<2#000:3, 31:5, 5>>,
+        <<2#001:3, 31:5, 225, 31>>
+    ],
+    [
+        begin
+            Size = quic_qpack:encoder_instruction_size(binary:part(I, 0, Have)),
+            ?assert(Size =:= 0 orelse (Size > Have andalso Size =< byte_size(I)))
+        end
+     || I <- Instructions, Have <- lists:seq(1, byte_size(I) - 1)
+    ],
+    ?assertEqual(203 + 3, quic_qpack:encoder_instruction_size(<<2#10:2, 63:6, 0, 127, 75>>)).

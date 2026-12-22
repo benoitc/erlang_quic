@@ -25,7 +25,7 @@ In this order, they give you the whole path of a connection without opening the 
 | Recovery | `quic_cc` with `quic_cc_newreno`, `quic_cc_cubic`, `quic_cc_bbr`; `quic_loss` (per-packet-number-space sent packets and loss state, with the probe backoff and bytes in flight connection-wide), `quic_rtt` (the path's RTT estimate, which every space shares), `quic_ack` (the connection's ACK range and frame path, plus an `#ack_state{}` accumulator only tests drive) |
 | Transport services | `quic_socket`, `quic_pmtu`, `quic_lb`, `quic_happy`, `quic_ticket`, `quic_token_cache`, `quic_address_token`, `quic_qlog` |
 | Supervision | `quic_app`, `quic_sup`, `quic_server_sup`, `quic_server_registry`, `quic_conn_sup`, `quic_happy_sup`, `quic_listener_sup`, `quic_listener_sup_sup`, `quic_listener_manager` |
-| HTTP/3 | `src/h3/`: `quic_h3`, `quic_h3_connection`, `quic_h3_frame`, `quic_h3_capsule`, plus the client and server escripts |
+| HTTP/3 | `src/h3/`: `quic_h3`, `quic_h3_connection`, `quic_h3_frame`, `quic_h3_buffer` (a stream's bytes kept until more arrive), `quic_h3_capsule`, plus the client and server escripts |
 | QPACK | `src/qpack/`: `quic_qpack`, `quic_qpack_huffman`, `quic_qpack_prefix` |
 | Distribution | `src/dist/`: `quic_dist`, `quic_dist_controller`, `quic_dist_dispatch`, `quic_dist_auth`, `quic_dist_tickets`, `quic_epmd`, `quic_discovery*` |
 | Interop | `src/interop/`: the runner client and server escripts |
