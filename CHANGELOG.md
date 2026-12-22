@@ -55,6 +55,9 @@ All notable changes to this project will be documented in this file.
 - A ClientHello whose `pre_shared_key` extension does not have one
   binder for each identity is refused with `illegal_parameter`
   (RFC 9846 Section 4.3.11). The counts were not compared.
+- A server looks up the first 32 PSK identities a client offers, and
+  ignores the rest. `psk_callback` ran for every one, which could be
+  thousands of calls for one ClientHello.
 
 ## [3.4.0] - 2026-12-13
 
