@@ -230,6 +230,13 @@ All notable changes to this project will be documented in this file.
   is now repeated at most once per retry interval, and the packet waits
   for room in the window (RFC 9000 Section 8.2.1, RFC 9002 Section 7).
   The new address is challenged at once, as before.
+- A distribution peer that closed its connection with an error code
+  before the distribution handshake completed made the node write a
+  state machine report and a crash report to the error log, on the
+  accepting side and on the dialing side. Such a close now ends the
+  connection attempt without a report and is logged at debug level. A
+  close with an error code on an established connection is reported as
+  before.
 
 ## [3.4.0] - 2026-12-13
 

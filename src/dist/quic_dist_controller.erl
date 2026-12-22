@@ -535,7 +535,7 @@ init_state(enter, _OldState, #state{role = client} = State) ->
         {ok, State1} ->
             {keep_state, State1, [{state_timeout, 0, start_handshake}]};
         {error, Reason} ->
-            {stop, {stream_setup_failed, Reason}}
+            {stop, stop_reason(init_state, {stream_setup_failed, Reason})}
     end;
 init_state(enter, _OldState, #state{role = server} = State) ->
     %% Server: the listener made us the owner before the connection saw
@@ -602,9 +602,9 @@ init_state({call, _From}, {recv, _Length}, State) ->
     {keep_state, State, [postpone]};
 %% Handle QUIC errors during init
 init_state(info, {quic, Conn, {closed, Reason}}, #state{conn = Conn}) ->
-    {stop, close_reason(Reason)};
+    {stop, stop_reason(init_state, close_reason(Reason))};
 init_state(info, {quic, Conn, {transport_error, Code, Reason}}, #state{conn = Conn}) ->
-    {stop, {transport_error, Code, Reason}};
+    {stop, stop_reason(init_state, {transport_error, Code, Reason})};
 init_state(EventType, Event, State) ->
     handle_common_event(EventType, Event, init_state, State).
 
@@ -1112,18 +1112,18 @@ handle_common_event(
 handle_common_event(
     info,
     {quic, Conn, {closed, Reason}},
-    _StateName,
+    StateName,
     #state{conn = Conn} = State
 ) ->
     %% Connection closed
-    stop_and_fail_reads(close_reason(Reason), State);
+    stop_and_fail_reads(stop_reason(StateName, close_reason(Reason)), State);
 handle_common_event(
     info,
     {quic, Conn, {transport_error, Code, Reason}},
-    _StateName,
+    StateName,
     #state{conn = Conn} = State
 ) ->
-    stop_and_fail_reads({transport_error, Code, Reason}, State);
+    stop_and_fail_reads(stop_reason(StateName, {transport_error, Code, Reason}), State);
 handle_common_event(
     info,
     {quic, _OtherRef, {stream_data, StreamId, Data, _Fin}},
@@ -1162,13 +1162,25 @@ stop_and_fail_reads(Reason, #state{recv_waiters = Waiters} = State) ->
 %% A node leaving is not a fault. A peer that closed the connection
 %% cleanly, which for distribution means an application close with error
 %% code 0, stops as a shutdown so no crash report is logged; anything
-%% else keeps a reason that is reported, because it is a real failure.
+%% else keeps a reason that is reported once the handshake has
+%% completed, see stop_reason/2.
 close_reason({peer_closed, application, 0, _Phrase} = Reason) ->
     {shutdown, {connection_closed, Reason}};
 close_reason(normal = Reason) ->
     {shutdown, {connection_closed, Reason}};
 close_reason(Reason) ->
     {connection_closed, Reason}.
+
+%% Until the handshake completes the peer has not passed the cookie
+%% check, and a connection it ends any way it likes is a failed
+%% connection attempt, not a failure of this node.
+stop_reason(connected, Reason) ->
+    Reason;
+stop_reason(_StateName, {shutdown, _} = Reason) ->
+    Reason;
+stop_reason(_StateName, Reason) ->
+    ?LOG_DEBUG(#{what => dist_handshake_connection_closed, reason => Reason}, ?QUIC_LOG_META),
+    {shutdown, Reason}.
 
 %%====================================================================
 %% Internal Functions - Streams

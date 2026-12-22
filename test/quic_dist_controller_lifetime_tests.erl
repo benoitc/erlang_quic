@@ -71,6 +71,62 @@ a_transport_error_fails_the_pending_read_test() ->
     ?assertEqual({ok, {error, closed}}, wait_read(Reader, 2000)),
     stop_conn(Conn).
 
+%% With an auth callback the controller waits in `init_state' for the
+%% QUIC handshake, and a close finds it there.
+a_close_before_the_auth_callback_is_a_shutdown_test() ->
+    Conn = fake_conn(),
+    Auth = {fun(_Info) -> ok end, 5000},
+    {ok, Ctrl} = quic_dist_controller:start_link(Conn, server, Auth),
+    _ = erlang:unlink(Ctrl),
+    MRef = erlang:monitor(process, Ctrl),
+    Ctrl ! {quic, Conn, {closed, {peer_closed, application, 7, <<>>}}},
+    ?assertMatch({ok, {shutdown, _}}, wait_down(MRef, 2000)),
+    stop_conn(Conn).
+
+%% Before the handshake completes the peer has not passed the cookie
+%% check. However it ends the connection, the controller stops without a
+%% crash report.
+a_close_before_the_handshake_completes_is_a_shutdown_test_() ->
+    [
+        ?_assertMatch({ok, {shutdown, _}}, stop_reason_after(Event))
+     || Event <- [
+            {closed, {peer_closed, application, 7, <<>>}},
+            {closed, {peer_closed, transport, 16#0a, 0, <<"no">>}},
+            {closed, stateless_reset},
+            {transport_error, 16#0a, protocol_violation}
+        ]
+    ].
+
+%% The dialing side opens its streams as it starts. A peer that closed
+%% right after the QUIC handshake makes that fail.
+a_dial_to_a_closed_connection_is_a_shutdown_test() ->
+    Conn = spawn(fun draining_conn_loop/0),
+    Trap = process_flag(trap_exit, true),
+    try
+        {ok, Ctrl} = quic_dist_controller:start_link(Conn, client),
+        Reason =
+            receive
+                {'EXIT', Ctrl, R} -> R
+            after 2000 -> timeout
+            end,
+        ?assertMatch({shutdown, {stream_setup_failed, _}}, Reason)
+    after
+        process_flag(trap_exit, Trap),
+        Conn ! stop
+    end.
+
+%% Once the handshake has completed a close with an error code is
+%% reported as before.
+a_close_with_an_error_code_when_connected_is_reported_test() ->
+    {Conn, Ctrl} = handshaking_controller(),
+    Ctrl ! {handshake_complete, 'b@host'},
+    ok = wait_state(Ctrl, connected, 2000),
+    MRef = erlang:monitor(process, Ctrl),
+    Reason = {peer_closed, application, 7, <<>>},
+    Ctrl ! {quic, Conn, {closed, Reason}},
+    ?assertEqual({ok, {connection_closed, Reason}}, wait_down(MRef, 2000)),
+    stop_conn(Conn).
+
 %% The listener made the server controller the owner before the first
 %% packet. A peer that closes right away leaves a connection that refuses
 %% any further swap; the controller must start all the same.
@@ -92,10 +148,33 @@ a_server_controller_starts_on_a_closed_connection_test() ->
 %% Helpers
 %%====================================================================
 
+stop_reason_after(Event) ->
+    {Conn, Ctrl} = handshaking_controller(),
+    MRef = erlang:monitor(process, Ctrl),
+    Ctrl ! {quic, Conn, Event},
+    Result = wait_down(MRef, 2000),
+    stop_conn(Conn),
+    Result.
+
 flush() ->
     receive
         Msg -> [Msg | flush()]
     after 0 -> []
+    end.
+
+%% A connection the peer closed after it took its owner.
+draining_conn_loop() ->
+    receive
+        {'$gen_call', From, open_stream} ->
+            gen_statem:reply(From, {error, {invalid_state, draining}}),
+            draining_conn_loop();
+        {'$gen_call', From, _Other} ->
+            gen_statem:reply(From, ok),
+            draining_conn_loop();
+        stop ->
+            ok;
+        _ ->
+            draining_conn_loop()
     end.
 
 %% A connection the peer has closed: it refuses a new owner.
