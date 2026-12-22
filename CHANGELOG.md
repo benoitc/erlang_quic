@@ -196,6 +196,11 @@ All notable changes to this project will be documented in this file.
   `{error, no_available_connection_id}`, which a client calling it faster
   than the peer's acknowledgements arrive can see; the next call after an
   acknowledgement succeeds (RFC 9000 Section 5.1.2).
+- Handling an ACK frame no longer costs time in proportion to the
+  control frames waiting for the congestion window. Every ACK frame
+  used to take all of them out, pack them into packets and put them
+  back when the window had no room, so a packet of ACK frames could
+  keep a connection with many frames waiting busy for a second.
 
 ## [3.4.0] - 2026-12-13
 

@@ -4403,7 +4403,10 @@ admit_in_flight(_Size, #state{cc_state = undefined} = State) ->
 %% Held control frames go first, so nothing overtakes them.
 admit_in_flight(_Size, #state{ctrl_queue = {Held, _}} = State) when Held > 0 ->
     {blocked, State};
-admit_in_flight(Size, State0) ->
+admit_in_flight(Size, State) ->
+    admit_window(Size, State).
+
+admit_window(Size, State0) ->
     #state{cc_state = CCState, cfg = #conn_cfg{pacing_enabled = Pacing}} =
         State = settle_pending(Size, State0),
     case cc_check(CCState, Size + ?PACKET_OVERHEAD, Pacing) of
@@ -4493,23 +4496,72 @@ flush_ctrl_queue(#state{ctrl_queue = {0, _}} = State) ->
     State;
 flush_ctrl_queue(#state{app_keys = undefined} = State) ->
     State;
-flush_ctrl_queue(#state{ctrl_queue = {_, Q}} = State) ->
-    Frames = [F || F <- queue:to_list(Q), is_current_limit(F, State)],
-    send_ctrl_packets(
-        pack_frames(Frames, get_max_stream_data_per_packet(State)),
-        State#state{ctrl_queue = {0, queue:new()}}
-    ).
+flush_ctrl_queue(#state{hs = #hs{hs_probe = false}, cc_state = CCState} = State) when
+    CCState =/= undefined
+->
+    case quic_cc:can_send(CCState, ?PACKET_OVERHEAD + 1) of
+        true -> send_ctrl_packets(State);
+        false -> State
+    end;
+flush_ctrl_queue(State) ->
+    send_ctrl_packets(State).
 
-send_ctrl_packets([], State) ->
-    State;
-send_ctrl_packets([Frames | Rest], State) ->
-    Payload = iolist_to_binary([quic_frame:encode(F) || F <- Frames]),
-    case app_admit(byte_size(Payload), Frames, State) of
-        {ok, State1, CCState} ->
-            send_ctrl_packets(Rest, send_app_packet_internal(Payload, Frames, State1, CCState));
-        {blocked, State1} ->
-            hold_frames(lists:append([Frames | Rest]), State1)
+send_ctrl_packets(#state{ctrl_queue = {Held, Q}} = State0) ->
+    Max = get_max_stream_data_per_packet(State0),
+    case take_ctrl_packet(Q, Held, Max, 0, [], [], State0) of
+        {[], _Payload, _Size, Left} ->
+            State0#state{ctrl_queue = Left};
+        {Frames, Payload, Size, Left} ->
+            case admit_held(Size, State0#state{ctrl_queue = Left}) of
+                {ok, State1, CCState} ->
+                    send_ctrl_packets(
+                        send_app_packet_internal(Payload, Frames, State1, CCState)
+                    );
+                {blocked, #state{ctrl_queue = {Held1, Q1}} = State1} ->
+                    State1#state{
+                        ctrl_queue = {
+                            Held1 + length(Frames), lists:foldr(fun queue:in_r/2, Q1, Frames)
+                        }
+                    }
+            end
     end.
+
+%% The current frames at the head of the queue that fit one packet; a frame
+%% larger than that gets a packet of its own.
+take_ctrl_packet(Q, Held, Max, Size, Frames, Payload, State) ->
+    case queue:out(Q) of
+        {empty, _} ->
+            {lists:reverse(Frames), lists:reverse(Payload), Size, {Held, Q}};
+        {{value, F}, Q1} ->
+            case is_current_limit(F, State) of
+                false ->
+                    take_ctrl_packet(Q1, Held - 1, Max, Size, Frames, Payload, State);
+                true ->
+                    Bin = iolist_to_binary(quic_frame:encode(F)),
+                    case Frames =/= [] andalso Size + byte_size(Bin) > Max of
+                        true ->
+                            {lists:reverse(Frames), lists:reverse(Payload), Size, {Held, Q}};
+                        false ->
+                            take_ctrl_packet(
+                                Q1,
+                                Held - 1,
+                                Max,
+                                Size + byte_size(Bin),
+                                [F | Frames],
+                                [Bin | Payload],
+                                State
+                            )
+                    end
+            end
+    end.
+
+%% admit_in_flight/2 for the held control frames themselves.
+admit_held(_Size, #state{hs = #hs{hs_probe = true}, cc_state = CCState} = State) ->
+    {ok, State, CCState};
+admit_held(_Size, #state{cc_state = undefined} = State) ->
+    {ok, State, undefined};
+admit_held(Size, State) ->
+    admit_window(Size, State).
 
 %% The window may have opened: held control frames go before stream data.
 send_held(#state{app_keys = undefined} = State) ->

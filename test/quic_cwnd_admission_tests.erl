@@ -228,6 +228,47 @@ superseded_limit_is_not_sent_test() ->
     S2 = quic_connection:send_frame({max_data, Max + 1000}, S1#state{max_data_local = Max + 1000}),
     ?assertEqual([[{max_data, Max + 1000}]], sent_frames(ack_all(S2))).
 
+%% A send opportunity with the window full leaves the held frames alone,
+%% at a cost that does not grow with their number.
+full_window_flush_does_not_walk_the_queue_test() ->
+    Flush = fun(N) ->
+        S = holding(N, in_flight(?FLIGHT)),
+        {Cost, S1} = reductions(fun() -> quic_connection:send_held(S) end),
+        ?assertEqual(held(S), held(S1)),
+        Cost
+    end,
+    Short = Flush(16),
+    ?assert(Flush(16000) =< Short + 10000).
+
+%% With room for less than the first held packet, the cost is that of
+%% building the one packet; the frames stay held in order.
+refused_packet_flush_does_not_walk_the_queue_test() ->
+    Flush = fun(N) ->
+        S = holding(N, with_room(in_flight(?FLIGHT), 600)),
+        {Cost, S1} = reductions(fun() -> quic_connection:send_held(S) end),
+        ?assertEqual(next_pn(S), next_pn(S1)),
+        ?assertEqual(held(S), held(S1)),
+        Cost
+    end,
+    Short = Flush(2000),
+    ?assert(Flush(16000) =< Short + 100000).
+
+%% Room for one packet: the head of the queue goes, without the limit a
+%% newer one replaced; the rest stays held in order.
+flush_sends_what_the_window_admits_test() ->
+    S0 = with_room(in_flight(?FLIGHT), 1300),
+    Max = S0#state.max_data_local,
+    Frames = [{new_token, binary:copy(<<N>>, 400)} || N <- lists:seq(1, 6)],
+    S1 = S0#state{
+        max_data_local = Max + 1000,
+        ctrl_queue = {7, queue:from_list([{max_data, Max} | Frames])}
+    },
+    S2 = quic_connection:send_held(S1),
+    [Sent] = sent_frames(S2),
+    ?assertNotEqual([], Sent),
+    ?assertNotEqual([], held(S2)),
+    ?assertEqual(Frames, Sent ++ held(S2)).
+
 %% The queue is bounded; past it the connection closes with INTERNAL_ERROR.
 control_queue_overflow_closes_test() ->
     S0 = in_flight(?FLIGHT),
@@ -470,6 +511,22 @@ frame_name(F) -> F.
 held(#state{ctrl_queue = {N, Q}}) ->
     ?assertEqual(N, queue:len(Q)),
     queue:to_list(Q).
+
+%% N control frames held.
+holding(N, S) ->
+    S#state{ctrl_queue = {N, queue:from_list([{retire_connection_id, I} || I <- lists:seq(1, N)])}}.
+
+%% The reductions Fun costs, in a process of its own, and its result.
+reductions(Fun) ->
+    {Pid, Ref} = spawn_monitor(fun() ->
+        {reductions, R0} = process_info(self(), reductions),
+        Result = Fun(),
+        {reductions, R1} = process_info(self(), reductions),
+        exit({ok, R1 - R0, Result})
+    end),
+    receive
+        {'DOWN', Ref, process, Pid, {ok, Cost, Result}} -> {Cost, Result}
+    end.
 
 next_pn(#state{pn_app = #pn_space{next_pn = PN}}) -> PN.
 
