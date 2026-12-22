@@ -9377,6 +9377,16 @@ do_server_client_hello_cont(
                 <<"no common signature algorithm">>,
                 State0
             );
+        {error, no_certificate} ->
+            %% A server with PSKs only, and none of them offered (RFC 9846
+            %% Sections 4.2.1 and 6.2).
+            ?LOG_DEBUG(#{what => no_psk_selected}, ?QUIC_LOG_META),
+            Alert =
+                case PSKInfo of
+                    undefined -> ?TLS_ALERT_HANDSHAKE_FAILURE;
+                    _ -> ?TLS_ALERT_UNKNOWN_PSK_IDENTITY
+                end,
+            send_tls_alert(Alert, State0);
         {ok, CVCode, CVScheme} ->
             State0b = State0#state{
                 hs = (State0#state.hs)#hs{
@@ -9506,11 +9516,12 @@ resolve_server_cert(ClientHelloInfo, #state{cfg = #conn_cfg{sni_callback = Fn}} 
 
 %% @private Choose the server's CertificateVerify scheme. PSK
 %% handshakes need none. Cert handshakes intersect the key's schemes
-%% with the client's offer; no overlap is fatal.
+%% with the client's offer; no overlap is fatal, and so is having no
+%% certificate.
 negotiate_cert_verify(SelectedPsk, _State) when SelectedPsk =/= undefined ->
     {ok, undefined, undefined};
 negotiate_cert_verify(_None, #state{hs = #hs{server_private_key = undefined}}) ->
-    {ok, undefined, undefined};
+    {error, no_certificate};
 negotiate_cert_verify(_None, State) ->
     case
         select_signature_algorithm(
