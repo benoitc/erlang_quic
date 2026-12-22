@@ -54,7 +54,9 @@
 - [x] Per-path connection IDs, bound before the path's first packet, with the
   replaced one retired (RFC 9000 Section 9.5). A migration with no unused CID
   is refused rather than reusing one: `quic:migrate/1,2` returns
-  `{error, no_available_connection_id}`
+  `{error, no_available_connection_id}`. So is one made while twice
+  `active_connection_id_limit` retired CIDs still await acknowledgement
+  (RFC 9000 Section 5.1.2)
 - [x] `disable_active_migration` transport parameter support
 - [x] Path validation timeout with retry (3 * PTO, up to 3 attempts)
 

@@ -186,6 +186,16 @@ All notable changes to this project will be documented in this file.
   rest when the second is over (RFC 9000 Section 5.1.1). A peer that
   retires all eight of its connection IDs at once still gets eight new
   ones at once.
+- A connection kept every peer connection ID it had retired when a path
+  was dropped or replaced, for as long as the peer left the
+  RETIRE_CONNECTION_ID unacknowledged, and a peer that kept supplying new
+  IDs made that list grow without limit. With twice
+  `active_connection_id_limit` retirements unacknowledged, a new path is
+  no longer given a connection ID of its own until one is acknowledged, as
+  when the peer has no spare one. `quic:migrate/1,2` then returns
+  `{error, no_available_connection_id}`, which a client calling it faster
+  than the peer's acknowledgements arrive can see; the next call after an
+  acknowledgement succeeds (RFC 9000 Section 5.1.2).
 
 ## [3.4.0] - 2026-12-13
 
