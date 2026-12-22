@@ -15041,7 +15041,7 @@ handle_loss_timeout(#state{loss_state = LossState, pto_space = Space} = State) -
     LargestAcked = quic_loss:largest_acked(LossState, Space),
     {NewLossState, Lost} = quic_loss:detect_lost_packets(Space, LossState, LargestAcked),
     State1 = State#state{loss_state = NewLossState},
-    State2 = apply_lost_packets(Space, Lost, State1),
+    State2 = send_held(apply_lost_packets(Space, Lost, State1)),
     flush_event(State2#state{pto_dirty = true}, event).
 
 %% The congestion response, the retransmission and the qlog record that

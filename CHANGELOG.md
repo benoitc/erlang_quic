@@ -208,6 +208,9 @@ All notable changes to this project will be documented in this file.
 - When 16384 control frames wait, the ones a newer frame has replaced
   are dropped first, and the connection is closed only if more than
   12288 are left.
+- When the loss timer declares a packet lost, the waiting control
+  frames are sent with the room that gives. A retransmission used to
+  wait behind them for the next acknowledgement or PTO probe.
 
 ## [3.4.0] - 2026-12-13
 
