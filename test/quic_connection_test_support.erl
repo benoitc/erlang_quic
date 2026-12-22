@@ -34,6 +34,8 @@
     with_keys_and_socket/1,
     server_with_peer_cid/1,
     pending_peer_path/1,
+    old_path/1,
+    age_old_path_probe/2,
     zero_rtt_client/1,
     next_app_pn/1,
     after_own_key_update/1,
@@ -373,6 +375,16 @@ server_with_peer_cid(DCID) ->
 
 -spec pending_peer_path(#state{}) -> #path_state{} | undefined.
 pending_peer_path(#state{mig = #mig{pending_peer_validation = Path}}) -> Path.
+
+-spec old_path(#state{}) -> #path_state{} | undefined.
+old_path(#state{mig = #mig{old_path_validation = Path}}) -> Path.
+
+%% Moves the last challenge to an old path Ms into the past.
+-spec age_old_path_probe(non_neg_integer(), #state{}) -> #state{}.
+age_old_path_probe(Ms, #state{mig = #mig{old_path_probe = {SentAt, Path}} = Mig} = State) ->
+    State#state{mig = Mig#mig{old_path_probe = {SentAt - Ms, Path}}};
+age_old_path_probe(_Ms, State) ->
+    State.
 %% A connection whose own key update to phase 1 the peer has confirmed:
 %% the previous keys are still held, and packets up to Largest arrived.
 -spec after_own_key_update(non_neg_integer()) -> #state{}.
