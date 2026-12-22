@@ -297,7 +297,7 @@ flush_sends_what_the_window_admits_test() ->
 %% The queue is bounded; past it the connection closes with INTERNAL_ERROR.
 control_queue_overflow_closes_test() ->
     S0 = in_flight(?FLIGHT),
-    Full = lists:duplicate(16384, {retire_connection_id, 0}),
+    Full = [{retire_connection_id, I} || I <- lists:seq(2, 16385)],
     S1 = quic_connection:send_frame(
         {retire_connection_id, 1}, S0#state{ctrl_queue = {16384, queue:from_list(Full)}}
     ),
@@ -309,7 +309,9 @@ full_queue_drops_superseded_frames_test_() ->
     Full = fun(Stale) ->
         S = in_flight(?FLIGHT),
         Old = {max_data, S#state.max_data_local - 1},
-        Frames = lists:duplicate(Stale, Old) ++ lists:duplicate(16384 - Stale, handshake_done),
+        Frames =
+            lists:duplicate(Stale, Old) ++
+                [{retire_connection_id, I} || I <- lists:seq(2, 16385 - Stale)],
         quic_connection:send_frame(
             {retire_connection_id, 1}, S#state{ctrl_queue = {16384, queue:from_list(Frames)}}
         )
@@ -358,6 +360,37 @@ spurious_loss_ack_sends_what_is_held_test() ->
     ?assertEqual(?CWND, quic_cc:cwnd(cc(S2))),
     ?assert(next_pn(S2) > next_pn(S1)),
     ?assertEqual([], held(S2)).
+
+%% The same frame held many times, as when repairs of several lost
+%% packets wait, goes out once per packet and does not fill the queue.
+repeated_held_frames_are_sent_once_test() ->
+    S0 = in_flight(?FLIGHT),
+    Frames = lists:duplicate(50, handshake_done) ++ [{retire_connection_id, 0}, handshake_done],
+    S1 = S0#state{ctrl_queue = {52, queue:from_list(Frames)}},
+    S2 = ack_all(S1),
+    ?assertEqual([], held(S2)),
+    ?assertEqual([[handshake_done, {retire_connection_id, 0}]], sent_frames(S2)).
+
+repeated_held_frames_do_not_overflow_the_queue_test() ->
+    S0 = in_flight(?FLIGHT),
+    Full = lists:duplicate(16384, handshake_done),
+    S1 = quic_connection:send_frame(
+        {retire_connection_id, 1}, S0#state{ctrl_queue = {16384, queue:from_list(Full)}}
+    ),
+    ?assertEqual(undefined, close_error(S1)),
+    ?assertEqual([handshake_done, {retire_connection_id, 1}], held(S1)).
+
+%% The probe sends a held frame once, also when the oldest packet has it.
+probe_sends_repeated_held_frames_once_test() ->
+    S0 = in_flight(?FLIGHT, [handshake_done]),
+    Frames = [handshake_done, {retire_connection_id, 0}, handshake_done],
+    S1 = S0#state{ctrl_queue = {3, queue:from_list(Frames)}, pto_space = app},
+    S2 = quic_connection:handle_pto_timeout(S1),
+    ?assertEqual([], held(S2)),
+    ?assertEqual(
+        [[handshake_done, {retire_connection_id, 0}], [ping]],
+        [strip_immediate_ack(Fs) || Fs <- sent_frames(S2)]
+    ).
 
 %% A loss the timer declares opens the window: what is held goes out
 %% then, and a superseded frame at the head does not keep the
