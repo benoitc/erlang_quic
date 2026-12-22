@@ -221,6 +221,8 @@ All notable changes to this project will be documented in this file.
   frames once, a lost or probed packet is repaired with each of its
   frames once, and a full queue drops the repeats before the connection
   is closed.
+- An ACK frame that acknowledges none of the packets in flight no
+  longer costs time in proportion to their number.
 
 ## [3.4.0] - 2026-12-13
 
