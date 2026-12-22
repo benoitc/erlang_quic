@@ -2333,7 +2333,8 @@ connected(
             path_validation_timer = undefined, path_validation_token = undefined
         }
     },
-    handle_path_validation_timeout(State1);
+    {keep_state, State2} = handle_path_validation_timeout(State1),
+    {keep_state, flush_event(State2, event)};
 connected(info, {path_validation_timeout, _StaleToken}, State) ->
     %% Stale token from canceled validation - ignore
     {keep_state, State};
@@ -4592,7 +4593,7 @@ send_held(#state{app_keys = undefined} = State) ->
     State;
 send_held(State) ->
     case flush_ctrl_queue(State) of
-        #state{ctrl_queue = {0, _}} = State1 -> process_send_queue(State1);
+        #state{ctrl_queue = {0, _}} = State1 -> process_send_queue(probe_old_path(State1));
         State1 -> State1
     end.
 
@@ -10958,12 +10959,13 @@ note_app_limited(
 note_app_limited(State) ->
     State.
 
-%% Acknowledged packets from an earlier path leave the window as they
-%% are and only stop counting as in flight (RFC 9000 Section 9.4).
+%% Acknowledged packets from an earlier path, and a challenge sent to
+%% the old one, leave the window as they are and only stop counting as
+%% in flight (RFC 9000 Section 9.4).
 cc_after_ack(CCState, _AckedBytes, _SentTime, false, _AckedPackets, _Level, _LossState) ->
     CCState;
 cc_after_ack(CCState, AckedBytes, SentTime, true, AckedPackets, app, LossState) ->
-    case quic_loss:earlier_path_bytes(LossState, AckedPackets) of
+    case other_path_bytes(LossState, AckedPackets) of
         0 ->
             quic_cc:on_packets_acked(CCState, AckedBytes, SentTime);
         AckedBytes ->
@@ -10974,6 +10976,15 @@ cc_after_ack(CCState, AckedBytes, SentTime, true, AckedPackets, app, LossState) 
     end;
 cc_after_ack(CCState, AckedBytes, SentTime, true, _AckedPackets, _Level, _LossState) ->
     quic_cc:on_packets_acked(CCState, AckedBytes, SentTime).
+
+other_path_bytes(LossState, Packets) ->
+    quic_loss:earlier_path_bytes(LossState, Packets) +
+        lists:sum([
+            Sz
+         || #sent_packet{size = Sz, in_flight = true, frames = Frames} = P <- Packets,
+            lists:keymember(path_challenge, 1, Frames),
+            not quic_loss:on_earlier_path(LossState, P)
+        ]).
 
 %% A lost PMTU probe leaves the flight without being a congestion signal
 %% (RFC 9000 Section 14.4, RFC 8899 Section 3).
@@ -10994,7 +11005,8 @@ cc_after_loss(app, CCState, LostBytes, LargestLostSentTime, Lost, LossState) ->
 cc_after_loss(Space, CCState, LostBytes, LargestLostSentTime, Lost, LossState) ->
     loss_response(Space, CCState, LostBytes, LargestLostSentTime, Lost, LossState).
 
-%% In the application space only a PMTU probe carries PADDING.
+%% In the application space only a PMTU probe and the challenge to an
+%% old path carry PADDING.
 is_pmtu_probe(#sent_packet{frames = Frames}) ->
     lists:member(padding, Frames).
 
@@ -17177,18 +17189,7 @@ start_peer_path_validation(NewAddr, Via, IsNATRebinding, DataSize, NewDCID, NewS
     %% RFC 9000 Section 9.3.2: Also probe the old path to defend against spoofing
     %% An attacker on-path could copy a packet with spoofed source address
     OldAddr = State#state.remote_addr,
-    OldChallengeData = crypto:strong_rand_bytes(8),
-    OldPathState = #path_state{
-        remote_addr = OldAddr,
-        status = validating,
-        challenge_data = OldChallengeData,
-        challenge_count = 1,
-        bytes_sent = 0,
-        bytes_received = 0,
-        dcid = State#state.dcid,
-        is_nat_rebinding = false,
-        via = current_via(State)
-    },
+    OldPathState = old_path_state(OldAddr, State),
 
     %% RFC 9000 §9.3: follow the highest-numbered non-probing packet
     %% immediately (the caller gates on non-probing) and validate in the
@@ -17219,8 +17220,7 @@ start_peer_path_validation(NewAddr, Via, IsNATRebinding, DataSize, NewDCID, NewS
             },
             %% Send PATH_CHALLENGE to both addresses, each under its own path's CID
             State2 = send_path_challenge_to_addr(NewAddr, NewChallengeData, NewDCID, State1),
-            State3 = send_path_challenge_to_old_addr(OldAddr, OldChallengeData, State2),
-            start_path_validation_timer(State3);
+            start_path_validation_timer(probe_old_path(State2));
         false ->
             %% RFC 9000 Section 9.6.2: a client moving to the preferred
             %% address is answered from the original one until the new
@@ -17255,36 +17255,64 @@ path_cid_for(Addr, false, State) ->
         none -> {State, State#state.dcid, undefined}
     end.
 
-%% @doc Send PATH_CHALLENGE to old path address for anti-spoofing validation.
--spec send_path_challenge_to_old_addr(
-    {inet:ip_address(), inet:port_number()},
-    binary(),
-    #state{}
-) -> #state{}.
-send_path_challenge_to_old_addr(Addr, ChallengeData, State) ->
-    Via =
-        case (State#state.mig)#mig.old_path_validation of
-            #path_state{via = V} -> V;
-            undefined -> current_via(State)
-        end,
-    DCID =
-        case (State#state.mig)#mig.old_path_validation of
-            #path_state{dcid = D} when D =/= undefined -> D;
-            _ -> State#state.dcid
-        end,
-    State1 = send_path_challenge(Addr, ChallengeData, DCID, Via, State),
-    %% Update old path bytes_sent for tracking
-    case (State1#state.mig)#mig.old_path_validation of
-        #path_state{} = PathState ->
-            % Padded probe packet
-            PacketSize = 1200,
-            NewPath = PathState#path_state{
-                bytes_sent = PathState#path_state.bytes_sent + PacketSize
-            },
-            State1#state{mig = (State1#state.mig)#mig{old_path_validation = NewPath}};
-        undefined ->
-            State1
+%% RFC 9000 Section 8.2.1: an old address whose challenge is unanswered
+%% and within the retry interval is not challenged again.
+old_path_state(Addr, #state{mig = #mig{old_path_probe = Probe}} = State) ->
+    Via = current_via(State),
+    Since = erlang:monotonic_time(millisecond) - path_validation_timeout(State),
+    case Probe of
+        {SentAt, #path_state{remote_addr = Addr, via = Via} = Path} when SentAt > Since ->
+            Path;
+        _ ->
+            #path_state{
+                remote_addr = Addr,
+                status = validating,
+                challenge_data = crypto:strong_rand_bytes(8),
+                dcid = State#state.dcid,
+                via = Via
+            }
     end.
+
+%% In flight under the window; one it refuses is tried again while the
+%% validation lasts. Tracked with its PADDING, so that losing it is no
+%% congestion signal (RFC 9000 Section 9.4).
+probe_old_path(
+    #state{
+        mig = #mig{
+            old_path_validation =
+                #path_state{
+                    challenge_count = 0,
+                    remote_addr = Addr,
+                    via = Via,
+                    challenge_data = Data,
+                    dcid = DCID
+                } = Path
+        }
+    } = State0
+) ->
+    case hs_amp_allows(1200, State0) andalso admit_in_flight(1200 - ?PACKET_OVERHEAD, State0) of
+        {ok, #state{pn_app = PNSpace} = State1, CCState} ->
+            Frames = [{path_challenge, Data}, padding],
+            State = State1#state{cc_state = CCState},
+            case send_path_frames(Addr, Via, DCID, Frames, true, State) of
+                #state{pn_app = PNSpace} ->
+                    State1;
+                #state{mig = Mig} = State2 ->
+                    Sent = Path#path_state{challenge_count = 1, bytes_sent = 1200},
+                    amp_charge(1200, State2#state{
+                        mig = Mig#mig{
+                            old_path_validation = Sent,
+                            old_path_probe = {erlang:monotonic_time(millisecond), Sent}
+                        }
+                    })
+            end;
+        {blocked, State1} ->
+            State1;
+        false ->
+            State0
+    end;
+probe_old_path(State) ->
+    State.
 
 %% @doc Send PATH_CHALLENGE to a specific address for peer validation.
 %% Similar to send_path_challenge but used for validating peer's new address.
@@ -17369,7 +17397,7 @@ handle_path_validation_timeout(#state{mig = #mig{pending_peer_validation = PathS
                 path_dcid(PathState, State1),
                 State1
             ),
-            State3 = start_path_validation_timer(State2),
+            State3 = start_path_validation_timer(probe_old_path(State2)),
             {keep_state, State3};
         false ->
             {keep_state, abandon_peer_validation(State)}
@@ -17440,8 +17468,16 @@ handle_path_response(ResponseData, State) ->
         {address_validated, State1} ->
             release_held(State1);
         no_match ->
-            handle_alt_path_response(ResponseData, State)
+            handle_alt_path_response(ResponseData, forget_answered_probe(ResponseData, State))
     end.
+
+%% An answer that arrives after the validation it belonged to has ended.
+forget_answered_probe(
+    Data, #state{mig = #mig{old_path_probe = {_, #path_state{challenge_data = Data}}} = Mig} = State
+) ->
+    State#state{mig = Mig#mig{old_path_probe = undefined}};
+forget_answered_probe(_Data, State) ->
+    State.
 
 handle_alt_path_response(ResponseData, State) ->
     case
@@ -17514,7 +17550,9 @@ check_peer_validation_response(ResponseData, #state{mig = Mig} = State) ->
         {_, #path_state{challenge_data = ResponseData} = OldPath} ->
             %% Old path validated - confirms peer is real (anti-spoofing signal)
             ValidatedOldPath = OldPath#path_state{status = validated, challenge_data = undefined},
-            {old_path_validated, State#state{mig = Mig#mig{old_path_validation = ValidatedOldPath}}};
+            {old_path_validated, State#state{
+                mig = Mig#mig{old_path_validation = ValidatedOldPath, old_path_probe = undefined}
+            }};
         _ ->
             no_match
     end.
@@ -17593,6 +17631,7 @@ handle_peer_path_validated(PendingPath, #state{mig = #mig{path_validation_timer 
         mig = (State2#state.mig)#mig{
             pending_peer_validation = undefined,
             old_path_validation = undefined,
+            old_path_probe = undefined,
             validated_addr = undefined,
             validated_dcid = undefined,
             migration_state = idle,
@@ -18551,8 +18590,7 @@ handle_pmtu_ack_event([], State) ->
 handle_pmtu_ack_event(Acked, #state{pmtu_state = PMTUState} = State) ->
     case quic_pmtu:has_black_hole_strikes(PMTUState) of
         true ->
-            Sizes = [Size || #sent_packet{size = Size} <- Acked],
-            State#state{pmtu_state = quic_pmtu:on_ack_event(Sizes, PMTUState)};
+            State#state{pmtu_state = quic_pmtu:on_ack_event(current_path_sizes(Acked), PMTUState)};
         false ->
             State
     end.
@@ -18569,8 +18607,7 @@ handle_pmtu_loss_event(Lost, #state{pmtu_state = PMTUState, cc_state = CCState} 
     case quic_pmtu:get_state(PMTUState) of
         search_complete ->
             OldMTU = quic_pmtu:current_mtu(PMTUState),
-            Sizes = [Size || #sent_packet{size = Size} <- Lost],
-            NewPMTUState = quic_pmtu:on_loss_event(Sizes, PMTUState),
+            NewPMTUState = quic_pmtu:on_loss_event(current_path_sizes(Lost), PMTUState),
             NewMTU = quic_pmtu:current_mtu(NewPMTUState),
             NewCCState =
                 case NewMTU < OldMTU of
@@ -18584,6 +18621,14 @@ handle_pmtu_loss_event(Lost, #state{pmtu_state = PMTUState, cc_state = CCState} 
         _ ->
             State
     end.
+
+%% The challenge to an old path says nothing about the current one.
+current_path_sizes(Packets) ->
+    [
+        Size
+     || #sent_packet{size = Size, frames = Frames} <- Packets,
+        not lists:keymember(path_challenge, 1, Frames)
+    ].
 
 %% @doc Get the current MTU for sending.
 -spec get_current_mtu(#state{}) -> pos_integer().

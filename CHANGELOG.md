@@ -223,6 +223,13 @@ All notable changes to this project will be documented in this file.
   is closed.
 - An ACK frame that acknowledges none of the packets in flight no
   longer costs time in proportion to their number.
+- A server that sees its client's address change challenges the address
+  it was using before, as RFC 9000 Section 9.3.3 requires. It sent that
+  full-size packet for every change, however fast they came and without
+  regard to the congestion window. A challenge that is not yet answered
+  is now repeated at most once per retry interval, and the packet waits
+  for room in the window (RFC 9000 Section 8.2.1, RFC 9002 Section 7).
+  The new address is challenged at once, as before.
 
 ## [3.4.0] - 2026-12-13
 
