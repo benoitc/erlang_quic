@@ -7512,8 +7512,7 @@ process_frame(
                             %% Valid RESET_STREAM_AT - update stream state. The recv side
                             %% is terminal once the reliable bytes are already delivered.
                             Delivered = Stream#stream_state.recv_offset >= ReliableSize,
-                            NewStreams = maps:put(
-                                StreamId,
+                            {Reset, StateFl} = release_done_recv_buffer(
                                 Stream#stream_state{
                                     state = reset,
                                     final_size = FinalSize,
@@ -7522,10 +7521,10 @@ process_frame(
                                     recv_done = Delivered orelse Stream#stream_state.recv_done,
                                     recv_highest = FinalSize
                                 },
-                                Streams
+                                flush_pending_delivery(State)
                             ),
+                            NewStreams = maps:put(StreamId, Reset, Streams),
                             %% Notify owner - same message as RESET_STREAM
-                            StateFl = flush_pending_delivery(State),
                             notify_stream_reset(StreamId, ErrorCode, FinalSize, State),
                             maybe_reclaim_stream(
                                 StreamId,
@@ -10055,7 +10054,7 @@ process_stream_data_slow(StreamId, Offset, Data, Fin, State) ->
                                 deliver_stream_data(StreamId, DeliverData, DeliverFin, State)
                         end,
 
-                    NewStream = Stream#stream_state{
+                    NewStream0 = Stream#stream_state{
                         recv_offset = NewRecvOffset,
                         recv_fin = Stream#stream_state.recv_fin orelse DeliverFin,
                         recv_buffer = NewBuffer,
@@ -10080,10 +10079,12 @@ process_stream_data_slow(StreamId, Offset, Data, Fin, State) ->
                     %% holding nothing.
                     NewRecvBufferBytes = max(0, RecvBufferBytes + BufferedDelta),
 
-                    State1 = State#state{
+                    {NewStream, State0} = release_done_recv_buffer(
+                        NewStream0, State#state{recv_buffer_bytes = NewRecvBufferBytes}
+                    ),
+                    State1 = State0#state{
                         streams = maps:put(StreamId, NewStream, Streams),
                         data_received = NewDataReceivedVal,
-                        recv_buffer_bytes = NewRecvBufferBytes,
                         pend_deliver = PendDeliver1
                     },
                     %% The stream is reclaimed at the end of this clause (after the
@@ -11805,14 +11806,29 @@ lower_recv_reset_at(StreamId, ReliableSize, #stream_state{recv_reset_at = R} = S
     is_integer(R), ReliableSize < R
 ->
     Delivered = (Stream#stream_state.recv_offset >= ReliableSize),
-    Lowered = Stream#stream_state{
-        recv_reset_at = ReliableSize, recv_done = Delivered orelse Stream#stream_state.recv_done
-    },
-    maybe_reclaim_stream(StreamId, State#state{
-        streams = maps:put(StreamId, Lowered, State#state.streams)
+    {Lowered, State1} = release_done_recv_buffer(
+        Stream#stream_state{
+            recv_reset_at = ReliableSize,
+            recv_done = Delivered orelse Stream#stream_state.recv_done
+        },
+        State
+    ),
+    maybe_reclaim_stream(StreamId, State1#state{
+        streams = maps:put(StreamId, Lowered, State1#state.streams)
     });
 lower_recv_reset_at(_StreamId, _ReliableSize, _Stream, State) ->
     State.
+
+%% Chunks left when RESET_STREAM_AT ends the receive side are never delivered.
+release_done_recv_buffer(
+    #stream_state{recv_done = true, recv_buffered = Buffered} = Stream, State
+) when Buffered > 0 ->
+    {
+        Stream#stream_state{recv_buffer = gb_trees:empty(), recv_buffered = 0},
+        State#state{recv_buffer_bytes = max(0, State#state.recv_buffer_bytes - Buffered)}
+    };
+release_done_recv_buffer(Stream, State) ->
+    {Stream, State}.
 
 %% The owner hears of a peer's reset; with stream_reset_final_size it is
 %% also told the stream's final size, the bytes the peer counts against

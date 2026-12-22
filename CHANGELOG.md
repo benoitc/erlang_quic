@@ -171,6 +171,14 @@ All notable changes to this project will be documented in this file.
   allows. Both are exempt from the congestion window (Section 7.5) and
   count as one expiration for the backoff. With nothing to send again,
   the probe is still a single PING.
+- With `reset_stream_at` enabled, out-of-order data still buffered on a
+  stream when the peer's RESET_STREAM_AT
+  (draft-ietf-quic-reliable-stream-reset-11 Section 4) ended its
+  receive side stayed counted against the connection's receive buffer
+  limit, and was kept in memory while the send side of a bidirectional
+  stream was open. A long-lived connection was in the end closed with
+  FLOW_CONTROL_ERROR "recv buffer overflow" while it buffered nothing.
+  The data is now dropped and no longer counted.
 
 ## [3.4.0] - 2026-12-13
 
