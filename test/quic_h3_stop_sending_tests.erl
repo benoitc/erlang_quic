@@ -305,6 +305,49 @@ last_delivery_after_a_stop_test_() ->
 %% Claimed streams
 %%====================================================================
 
+%% QUIC says nothing when a claimed stream is over in both directions, so
+%% the claims of ended streams are checked against it now and then.
+ended_claims_are_forgotten_test_() ->
+    with_meck(fun() ->
+        {Fake, Conn} = start_server(#{stream_type_handler => fun(_, _, _) -> claim end}),
+        [
+            Conn ! {quic, Fake, {stream_data, Id, <<16#40, 16#41, "x">>, true}}
+         || Id <- lists:seq(0, 4000, 4)
+        ],
+        ?assert(map_size(state(Conn, fun quic_h3_connection:test_claimed_streams/1)) < 128),
+        stop(Conn, Fake)
+    end).
+
+claim_lives_while_quic_has_the_stream_test_() ->
+    with_meck(fun() ->
+        {Fake, Conn} = start_server(#{stream_type_handler => fun(_, _, _) -> claim end}),
+        [
+            Conn ! {quic, Fake, {stream_data, Id, <<16#40, 16#41, "x">>, true}}
+         || Id <- lists:seq(0, 4000, 4)
+        ],
+        ?assert(is_map_key(0, state(Conn, fun quic_h3_connection:test_claimed_streams/1))),
+        flush(Conn),
+        Conn ! {quic, Fake, {stop_sending, 0, 7}},
+        ?assertEqual({stream_type_stop_sending, bidi, 0, 7}, event(Conn)),
+        stop(Conn, Fake)
+    end).
+
+%% What QUIC sent before it said the stream is gone still finds the claim.
+stop_queued_during_the_check_reaches_the_owner_test_() ->
+    with_meck(fun() ->
+        {Fake, Conn} = start_server(#{stream_type_handler => fun(_, _, _) -> claim end}),
+        ok = sys:suspend(Conn),
+        [
+            Conn ! {quic, Fake, {stream_data, Id, <<16#40, 16#41, "x">>, true}}
+         || Id <- lists:seq(4, 512, 4)
+        ],
+        Conn ! {quic, Fake, {stop_sending, 512, 7}},
+        ok = sys:resume(Conn),
+        ?assertEqual(#{}, state(Conn, fun quic_h3_connection:test_claimed_streams/1)),
+        ?assertEqual({stream_type_stop_sending, bidi, 512, 7}, stopped(Conn)),
+        stop(Conn, Fake)
+    end).
+
 stop_before_the_claim_is_passed_on_test_() ->
     with_meck(fun() ->
         {Fake, Conn} = start_server(#{stream_type_handler => fun(_, _, _) -> claim end}),
@@ -355,7 +398,9 @@ flush(Conn) ->
     after 0 -> ok
     end.
 
+%% Asked twice: what the connection sent itself is then handled too.
 state(Conn, Fun) ->
+    _ = sys:get_state(Conn),
     {_, State} = sys:get_state(Conn),
     Fun(State).
 
@@ -400,6 +445,13 @@ event(Conn) ->
     after 1000 -> none
     end.
 
+stopped(Conn) ->
+    receive
+        {quic_h3, Conn, {stream_type_stop_sending, _, _, _} = Event} -> Event;
+        {quic_h3, Conn, {stop_sending, _, _} = Event} -> Event
+    after 1000 -> none
+    end.
+
 request(Path, Body) ->
     Block = quic_qpack:encode([
         {<<":method">>, <<"POST">>},
@@ -421,9 +473,12 @@ stop(Conn, Fake) ->
     exit(Fake, kill),
     ok.
 
-%% Answers the calls made straight to quic_connection.
+%% Answers the calls made straight to quic_connection. Stream 0 is the one
+%% it still has.
 fake_quic_loop() ->
     receive
+        {'$gen_call', From, {consume, StreamId, 0}} when StreamId =/= 0 ->
+            gen_statem:reply(From, {error, unknown_stream});
         {'$gen_call', From, _} ->
             gen_statem:reply(From, ok);
         _ ->

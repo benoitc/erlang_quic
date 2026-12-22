@@ -21,6 +21,8 @@ All notable changes to this project will be documented in this file.
   waited for the QPACK encoder stream, no Stream Cancellation was sent
   (RFC 9204 Section 2.2.2.2), and the trailers were later read as a new
   request. They are now cancelled.
+- A stream claimed by a `stream_type_handler` stayed in the connection's
+  tables after both sides had ended it. It is now forgotten.
 
 ## [3.4.0] - 2026-12-13
 
