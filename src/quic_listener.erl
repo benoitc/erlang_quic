@@ -189,8 +189,9 @@
     %% (socket backend only; see quic_socket:start_shared_sender/1).
     send_sender :: pid() | undefined,
     send_gso_counter :: atomics:atomics_ref() | undefined,
-    %% Refusal allowance: slot 1 the window (monotonic second), slot 2 the count
-    refusals :: atomics:atomics_ref(),
+    %% For refusals and for stateless resets: slot 1 the window, slot 2 the
+    %% count, and for resets slot 3 the credit left from the start
+    allowances :: {Refusals :: atomics:atomics_ref(), Resets :: atomics:atomics_ref()},
     port :: inet:port_number(),
     tls :: #listener_tls{},
     %% Connection ID -> Pid mapping
@@ -485,7 +486,7 @@ handle_continue(discover_manager, {Socket, SocketState, Backend, Opts, Preferred
         gro_receiver = GROReceiver,
         send_sender = SendSender,
         send_gso_counter = SendGSOCounter,
-        refusals = new_refusal_allowance(),
+        allowances = {new_refusal_allowance(), new_reset_allowance()},
         port = ActualPort,
         tls = #listener_tls{
             cert = Cert,
@@ -882,6 +883,13 @@ dispatch_batched_packets(
 
 %% Refusals (RFC 9000 Section 5.2.2) each listener sends per second.
 -define(MAX_REFUSALS_PER_SECOND, 100).
+
+%% Stateless resets each listener sends per window (RFC 9000 Section
+%% 10.3.3). The peers of a restarted server all send at once and then
+%% back off, so a new listener has a credit beyond that, spent once.
+-define(MAX_RESETS_PER_WINDOW, 500).
+-define(RESET_WINDOW_MS, 100).
+-define(RESET_START_CREDIT, 32768).
 
 %% Group packets by their destination connection
 group_packets_by_conn([], _DCIDLen, _Conns, Acc) ->
@@ -1600,7 +1608,7 @@ send_to_connection(ConnPid, Packet, RemoteAddr) ->
 
 %% RFC 9000 Section 5.2.2: answer a refused Initial with CONNECTION_CLOSE.
 send_refusal(Code, Packet, DCID, Version, {IP, Port}, State) ->
-    #listener_state{refusals = Refusals} = State,
+    #listener_state{allowances = {Refusals, _}} = State,
     case parse_initial_token(Packet) of
         {ok, _Token, ClientSCID, DCID} ->
             case refusal_allowed(Refusals, erlang:monotonic_time(second)) of
@@ -1626,11 +1634,14 @@ new_refusal_allowance() ->
 
 %% At most ?MAX_REFUSALS_PER_SECOND refusals per window; past that, drop.
 refusal_allowed(Ref, Now) ->
-    case Now =< atomics:get(Ref, 1) of
+    allowed(Ref, Now, ?MAX_REFUSALS_PER_SECOND).
+
+allowed(Ref, Window, Max) ->
+    case Window =< atomics:get(Ref, 1) of
         true ->
-            (atomics:add_get(Ref, 2, 1) =< ?MAX_REFUSALS_PER_SECOND);
+            atomics:add_get(Ref, 2, 1) =< Max;
         false ->
-            atomics:put(Ref, 1, Now),
+            atomics:put(Ref, 1, Window),
             atomics:put(Ref, 2, 1),
             true
     end.
@@ -1659,7 +1670,8 @@ handle_unknown_packet(
         socket = Socket,
         socket_state = SocketState,
         socket_backend = Backend,
-        reset_secret = Secret
+        reset_secret = Secret,
+        allowances = {_, Resets}
     }
 ) ->
     %% RFC 9000 §10.3: reply to a 1-RTT (short-header) packet we cannot route to
@@ -1676,8 +1688,13 @@ handle_unknown_packet(
     %%     too small to trigger another, so the exchange terminates.
     %%   * Only when a reset secret is configured, so the token is verifiable by a
     %%     peer that received it during the original handshake.
+    %%   * Only within the allowance. A peer whose packet gets no reset sends
+    %%     again and is answered in a later window.
     TriggerSize = byte_size(Packet),
-    case is_short_header_packet(Packet) andalso TriggerSize > 21 andalso is_binary(Secret) of
+    case
+        is_short_header_packet(Packet) andalso TriggerSize > 21 andalso is_binary(Secret) andalso
+            reset_allowed(Resets, erlang:monotonic_time(millisecond))
+    of
         true ->
             Token = compute_stateless_reset_token(Secret, DCID),
             ResetPacket = build_stateless_reset(Token, TriggerSize),
@@ -1685,6 +1702,16 @@ handle_unknown_packet(
         false ->
             ok
     end.
+
+new_reset_allowance() ->
+    Ref = atomics:new(3, []),
+    atomics:put(Ref, 1, erlang:monotonic_time(millisecond) div ?RESET_WINDOW_MS - 1),
+    atomics:put(Ref, 3, ?RESET_START_CREDIT),
+    Ref.
+
+reset_allowed(Ref, NowMs) ->
+    allowed(Ref, NowMs div ?RESET_WINDOW_MS, ?MAX_RESETS_PER_WINDOW) orelse
+        (atomics:get(Ref, 3) > 0 andalso atomics:sub(Ref, 3, 1) =:= ok).
 
 %% Decide whether a freshly arrived Initial gets a Retry, spawns a
 %% validated connection, or spawns an unvalidated one per the

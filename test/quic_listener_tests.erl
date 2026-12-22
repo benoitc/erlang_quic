@@ -475,20 +475,21 @@ refusals_bounded_test_() ->
         end)
     end}.
 
-%% The listener's one two-slot atomics ref.
 refusal_allowance(Listener) ->
-    [Ref] = [
-        E
-     || E <- tuple_to_list(sys:get_state(Listener)),
-        is_reference(E),
-        try atomics:info(E) of
-            #{size := 2} -> true;
-            _ -> false
-        catch
-            error:badarg -> false
-        end
+    [Refusals] = [
+        Ref
+     || {Ref, Resets} <- tuple_to_list(sys:get_state(Listener)),
+        is_atomics(Ref),
+        is_atomics(Resets)
     ],
-    Ref.
+    Refusals.
+
+is_atomics(E) ->
+    try atomics:info(E) of
+        #{} -> true
+    catch
+        error:badarg -> false
+    end.
 
 await_atomic(Ref, Ix, Value, Left) when Left > 0 ->
     case atomics:get(Ref, Ix) of
