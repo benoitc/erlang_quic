@@ -1055,6 +1055,17 @@ when this library resets the stream for an error, and, with reason
 A handler that cancels its own stream with `cancel/2,3` or closes the
 connection keeps running.
 
+After a STOP_SENDING, `send_response/4`, `send_data/4` and the other
+response calls on the stream return `{error, stream_closed}`, or
+`{error, unknown_stream}` once the request has ended too. A process
+registered for the stream still gets the rest of the request body, since
+a client may stop the response and go on sending. When none is, and the
+server has a request handler, the body is dropped and the client is asked
+to stop sending it. A request whose STOP_SENDING arrived before it was
+dispatched starts no handler; the connection owner gets the `request` and
+`stop_sending` events. It gets neither for a request that was complete and
+still waiting for SETTINGS (`defer_requests_until_settings`).
+
 ## Module Internals
 
 ### quic_h3_connection.erl

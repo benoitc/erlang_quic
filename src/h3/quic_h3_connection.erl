@@ -99,6 +99,15 @@
 %% How many streams and pushes ended by a HEAD, 204 or 304 response are remembered.
 -define(NO_CONTENT_ENDED_MAX, 128).
 
+%% QUIC's events about a stream, which keep their order when they wait.
+-define(IS_STREAM_EVENT(E),
+    (is_tuple(E) andalso
+        (element(1, E) =:= stream_opened orelse
+            element(1, E) =:= stream_data orelse
+            element(1, E) =:= stream_reset orelse
+            element(1, E) =:= stop_sending))
+).
+
 %% The peer opened this stream: client-initiated ids are even.
 -define(IS_PEER_STREAM(Id, S), ((S#state.role =:= server) =:= ((Id) band 1 =:= 0))).
 
@@ -154,7 +163,10 @@
     test_push_stream/2,
     test_stream_data_buffers/1,
     test_stream_handlers/1,
-    test_streams/1
+    test_streams/1,
+    test_unread_streams/1,
+    test_blocked_streams/1,
+    test_pending_response_headers/1
 ]).
 
 %%====================================================================
@@ -367,7 +379,12 @@
     %% Held streams answered in full, by monitor on the answering process.
     answered_unread = #{} :: #{reference() => stream_id()},
     %% The process each request was dispatched to, while its stream is known.
-    request_handlers = #{} :: #{stream_id() => pid()}
+    request_handlers = #{} :: #{stream_id() => pid()},
+    %% Bidirectional streams the peer opened that are not yet a request or
+    %% claimed, with the code of a STOP_SENDING that came first. An entry
+    %% goes with the stream's first use or its reset, so QUIC's stream
+    %% limit bounds them.
+    unread_streams = #{} :: #{stream_id() => open | {stopped, error_code()}}
 }).
 
 %%====================================================================
@@ -830,7 +847,7 @@ bootstrapping(
 %% that waits for them to arrive again. RFC 9114 §3.3 ordering.
 bootstrapping(info, {quic, QC, {connected, _}}, #state{quic_conn = QC}) ->
     {keep_state_and_data, [postpone]};
-bootstrapping(info, {quic, QC, {stream_data, _, _, _}}, #state{quic_conn = QC}) ->
+bootstrapping(info, {quic, QC, Event}, #state{quic_conn = QC}) when ?IS_STREAM_EVENT(Event) ->
     {keep_state_and_data, [postpone]};
 bootstrapping(info, {quic, QC, {error, Reason}}, #state{quic_conn = QC} = State) ->
     handle_quic_failed(Reason, State);
@@ -906,6 +923,8 @@ early_data(
         {error, Reason, State1} ->
             handle_connection_error(Reason, State1)
     end;
+early_data(info, {quic, QC, {stream_opened, StreamId}}, #state{quic_conn = QC} = State) ->
+    {keep_state, stream_opened(StreamId, State)};
 early_data(
     info,
     {quic, QuicConn, {stream_reset, StreamId, ErrorCode}},
@@ -998,8 +1017,10 @@ awaiting_quic(enter, _OldState, _State) ->
 awaiting_quic(info, {quic, QuicConn, {connected, _Info}}, #state{quic_conn = QuicConn} = State) ->
     %% QUIC is ready - transition to h3_connecting to open H3 streams
     {next_state, h3_connecting, State};
-%% Postpone stream data received before we're ready
-awaiting_quic(info, {quic, QuicConn, {stream_data, _, _, _}}, #state{quic_conn = QuicConn}) ->
+%% Postpone stream events received before we're ready
+awaiting_quic(info, {quic, QuicConn, Event}, #state{quic_conn = QuicConn}) when
+    ?IS_STREAM_EVENT(Event)
+->
     {keep_state_and_data, [postpone]};
 awaiting_quic({call, From}, {request, _Headers, _Opts}, _State) ->
     {keep_state_and_data, [{reply, From, {error, not_connected}}]};
@@ -1084,6 +1105,8 @@ h3_connecting(
         {error, Reason, State1} ->
             handle_connection_error(Reason, State1)
     end;
+h3_connecting(info, {quic, QC, {stream_opened, StreamId}}, #state{quic_conn = QC} = State) ->
+    {keep_state, stream_opened(StreamId, State)};
 h3_connecting(
     info,
     {quic, QuicConn, {stream_reset, StreamId, ErrorCode}},
@@ -1266,6 +1289,8 @@ goaway_received(EventType, Event, State) ->
 %% RFC 9114 Section 5.2: streams below the GOAWAY identifier keep running
 %% after a GOAWAY, so everything that acts on an existing stream is handled
 %% the same way in all three states. Only new requests differ.
+live_event(info, {quic, QC, {stream_opened, StreamId}}, #state{quic_conn = QC} = State) ->
+    {keep_state, stream_opened(StreamId, State)};
 live_event(
     info,
     {quic, QuicConn, {stream_reset, StreamId, ErrorCode}},
@@ -1607,6 +1632,22 @@ send_settings(
 %% Internal: Stream Handling
 %%====================================================================
 
+stream_opened(StreamId, #state{unread_streams = Unread} = State) when
+    StreamId band 2 =:= 0
+->
+    State#state{unread_streams = Unread#{StreamId => open}};
+stream_opened(_StreamId, State) ->
+    State.
+
+%% The stream is a request or claimed from here on. Returns the code of a
+%% STOP_SENDING that came before.
+take_unread(StreamId, #state{unread_streams = Unread} = State) ->
+    case maps:take(StreamId, Unread) of
+        {{stopped, Code}, Rest} -> {Code, State#state{unread_streams = Rest}};
+        {open, Rest} -> {undefined, State#state{unread_streams = Rest}};
+        error -> {undefined, State}
+    end.
+
 %% QUIC holds a peer's stream until its reader is known (hold_peer_streams/1).
 new_request_stream(StreamId, State) ->
     Flow =
@@ -1912,11 +1953,14 @@ stream_type_varint(qpack_encoder) -> ?H3_STREAM_QPACK_ENCODER;
 stream_type_varint(qpack_decoder) -> ?H3_STREAM_QPACK_DECODER;
 stream_type_varint({unknown, V}) -> V.
 
-claim_bidi_stream(StreamId, Type, Credit, #state{owner = Owner} = State) ->
+claim_bidi_stream(StreamId, Type, Credit, #state{owner = Owner} = State0) ->
+    {Stopped, State} = take_unread(StreamId, State0),
     quic_connection:set_stream_flow_control(
         State#state.quic_conn, StreamId, claimed_flow(Credit)
     ),
     Owner ! {quic_h3, self(), {stream_type_open, bidi, StreamId, Type}},
+    Stopped =:= undefined orelse
+        (Owner ! {quic_h3, self(), {stream_type_stop_sending, bidi, StreamId, Stopped}}),
     State#state{
         bidi_type_buffers = maps:remove(StreamId, State#state.bidi_type_buffers),
         claimed_bidi_streams = maps:put(
@@ -2318,8 +2362,7 @@ retry_blocked_streams_fold([{StreamId, {_RIC, Section, Fin}} | Rest], State) ->
         end,
     case handle_request_frame(StreamId, Frame, HeadersFin, Stream, State) of
         {ok, Stream1, State1} when HeadersFin ->
-            State2 = State1#state{streams = maps:put(StreamId, Stream1, State1#state.streams)},
-            retry_blocked_streams_fold(Rest, State2);
+            retry_blocked_streams_fold(Rest, store_stream(StreamId, Stream1, State1));
         {ok, Stream1, State1} ->
             case handle_request_stream_data(StreamId, Held, Fin, Stream1, State1) of
                 {ok, State2} -> retry_blocked_streams_fold(Rest, State2);
@@ -3048,17 +3091,18 @@ read_request_stream(StreamId, Data, Fin, Stream0, #state{stream_buffers = Buffer
 %% Every bidirectional stream the peer opens and no stream type handler
 %% claimed starts here. RFC 9114 Section 5.2: a server that sent GOAWAY
 %% rejects the requests at or above its identifier, before anyone sees them.
-new_peer_request(StreamId, _Data, Fin, #state{role = server, goaway_id = GoawayId} = State) when
+new_peer_request(StreamId, _Data, Fin, #state{role = server, goaway_id = GoawayId} = State0) when
     is_integer(GoawayId), StreamId >= GoawayId
 ->
-    #state{quic_conn = QuicConn} = State,
+    {_Stopped, #state{quic_conn = QuicConn} = State} = take_unread(StreamId, State0),
     _ = quic:reset_stream(QuicConn, StreamId, ?H3_REQUEST_REJECTED),
     Fin orelse quic:stop_sending(QuicConn, StreamId, ?H3_REQUEST_REJECTED),
     Rejected = (new_request_stream(StreamId, State))#h3_stream{state = closed, reset = not Fin},
     {ok, store_stream(StreamId, Rejected, abandon_sections(StreamId, State))};
 new_peer_request(StreamId, Data, Fin, #state{role = server} = State) ->
-    State1 = accepted_request(StreamId, State),
-    read_request_stream(StreamId, Data, Fin, new_request_stream(StreamId, State1), State1);
+    {Stopped, State1} = take_unread(StreamId, accepted_request(StreamId, State)),
+    Stream = stop_response(StreamId, Stopped, new_request_stream(StreamId, State1), State1),
+    read_request_stream(StreamId, Data, Fin, Stream, State1);
 %% RFC 9114 Section 6.1: HTTP/3 has no server-initiated bidirectional
 %% stream; only one a stream type handler claimed is allowed.
 new_peer_request(_StreamId, _Data, _Fin, #state{role = client} = State) ->
@@ -3327,7 +3371,7 @@ process_request_frame(StreamId, Frame, FrameFin, Rest, Fin, Stream, State) ->
             {Closed, State1} = fail_request_stream(SId, Code, Fin, Stream, State),
             {ok, <<>>, Closed, State1};
         {error, {stop_reading, SId}} ->
-            {Closed, State1} = abandon_reading(SId, Stream, State),
+            {Closed, State1} = abandon_reading(SId, Fin, Stream, State),
             {ok, <<>>, Closed, State1};
         {error, Reason} ->
             {error, Reason}
@@ -3817,15 +3861,22 @@ notify_headers_received(
     Req = {StreamId, Stream#h3_stream.method, Stream#h3_stream.path, Headers},
     State#state{deferred_requests = [Req | live_requests(Q, State)]};
 notify_headers_received(StreamId, Headers, Stream, Owner, server, State) ->
-    dispatch_request(
-        Owner, {StreamId, Stream#h3_stream.method, Stream#h3_stream.path, Headers}, State
-    );
+    Req = {StreamId, Stream#h3_stream.method, Stream#h3_stream.path, Headers},
+    dispatch_request(Owner, Req, Stream, State);
 notify_headers_received(StreamId, Headers, Stream, Owner, client, State) ->
     Status = Stream#h3_stream.status,
     Owner ! {quic_h3, self(), {response, StreamId, Status, Headers}},
     State.
 
-dispatch_request(Owner, {StreamId, Method, Path, Headers}, State) ->
+%% A response the client stopped before the request was dispatched needs no
+%% handler: the owner is told of both, as when the STOP_SENDING comes later.
+dispatch_request(Owner, {StreamId, Method, Path, Headers}, #h3_stream{stopped = Code}, State) when
+    Code =/= undefined
+->
+    Owner ! {quic_h3, self(), {request, StreamId, Method, Path, Headers}},
+    notify_stream(StreamId, {stop_sending, StreamId, Code}, State),
+    State;
+dispatch_request(Owner, {StreamId, Method, Path, Headers}, _Stream, State) ->
     Owner ! {quic_h3, self(), {request, StreamId, Method, Path, Headers}},
     case invoke_handler(self(), StreamId, Method, Path, Headers) of
         Pid when is_pid(Pid) ->
@@ -3870,7 +3921,9 @@ dispatch_deferred_requests(#state{deferred_requests = []} = State) ->
     State;
 dispatch_deferred_requests(#state{deferred_requests = Q, owner = Owner} = State) ->
     lists:foldl(
-        fun(Req, S) -> dispatch_request(Owner, Req, S) end,
+        fun({StreamId, _, _, _} = Req, S) ->
+            dispatch_request(Owner, Req, map_get(StreamId, S#state.streams), S)
+        end,
         State#state{deferred_requests = []},
         lists:reverse(live_requests(Q, State))
     ).
@@ -4482,7 +4535,8 @@ handle_stream_closed(
                 discarded_uni_streams = sets:del_element(StreamId, Discarded),
                 claimed_uni_streams = maps:remove(StreamId, ClaimedUni),
                 claimed_bidi_streams = maps:remove(StreamId, ClaimedBidi),
-                bidi_type_buffers = maps:remove(StreamId, BidiBuffers)
+                bidi_type_buffers = maps:remove(StreamId, BidiBuffers),
+                unread_streams = maps:remove(StreamId, State2#state.unread_streams)
             }}
     end.
 
@@ -4536,6 +4590,15 @@ test_deferred_requests(#state{deferred_requests = Q}) ->
 
 test_streams(#state{streams = Streams}) ->
     Streams.
+
+test_unread_streams(#state{unread_streams = Unread}) ->
+    Unread.
+
+test_blocked_streams(#state{blocked_streams = Blocked}) ->
+    Blocked.
+
+test_pending_response_headers(#state{pending_response_headers = Pending}) ->
+    Pending.
 
 test_stream(StreamId, #state{streams = Streams}) ->
     maps:get(StreamId, Streams).
@@ -4742,6 +4805,8 @@ do_send_response(
             {error, Reason};
         ok ->
             case live_stream(StreamId, Streams) of
+                {ok, #h3_stream{stopped = Code}} when Code =/= undefined ->
+                    {error, stream_closed};
                 {ok, Stream} ->
                     %% Use encode/3 with StreamId for section ack tracking
                     {Encoded, Encoder1} = quic_qpack:encode(
@@ -4810,6 +4875,7 @@ do_send_data(StreamId, Data, Fin, State) ->
     case response_gate(StreamId, State) of
         ended -> {ok, State};
         no_final_response -> {error, no_final_response};
+        stopped -> {error, stream_closed};
         open -> send_data_frame(StreamId, Data, Fin, State)
     end.
 
@@ -4851,6 +4917,7 @@ do_send_trailers(StreamId, Trailers, State) ->
     case response_gate(StreamId, State) of
         ended -> {ok, State};
         no_final_response -> {error, no_final_response};
+        stopped -> {error, stream_closed};
         open -> encode_and_send_trailers(StreamId, Trailers, State)
     end.
 
@@ -4892,6 +4959,11 @@ response_gate(StreamId, #state{role = server, streams = Streams} = State) ->
     case Streams of
         #{StreamId := #h3_stream{reset = true}} ->
             open;
+        #{StreamId := #h3_stream{stopped = Code} = Stream} when Code =/= undefined ->
+            case stream_gate(Stream) of
+                ended -> ended;
+                _ -> stopped
+            end;
         #{StreamId := Stream} ->
             stream_gate(Stream);
         #{} ->
@@ -5273,21 +5345,35 @@ settle_unread(StreamId, #state{streams = Streams} = State) ->
             #{StreamId := Stream} = Streams,
             {Stream1, State1} =
                 case body_started(Stream) of
-                    true -> abandon_reading(StreamId, Stream, State);
+                    true -> abandon_reading(StreamId, held_fin(StreamId, State), Stream, State);
                     false -> {Stream#h3_stream{flow = abandoned}, State}
                 end,
-            State1#state{streams = (State1#state.streams)#{StreamId => Stream1}};
+            store_stream(StreamId, Stream1, State1);
         false ->
             State
     end.
 
-%% RFC 9114 Section 4.1: the response is complete, so the client is asked
-%% to stop sending with H3_NO_ERROR, and what it sent is dropped.
-abandon_reading(StreamId, Stream, State) ->
-    State1 = release_buffered(StreamId, State),
-    _ = stop_reading(StreamId, ?H3_NO_ERROR, Stream, State1),
-    Closed = Stream#h3_stream{state = closed, reset = true, data_remaining = 0},
+%% The client is asked to stop sending, and what it sent is dropped: with
+%% H3_NO_ERROR once the response is complete (RFC 9114 Section 4.1), with
+%% H3_REQUEST_CANCELLED when the client stopped it (Section 4.1.1).
+%% After the client's FIN there is nothing to stop and the stream is over.
+%% Trailers still to be read, blocked or not, are cancelled for QPACK (RFC
+%% 9204 Section 2.2.2.2).
+abandon_reading(StreamId, Fin, Stream, State) ->
+    State1 = cancel_sections(StreamId, release_buffered(StreamId, State)),
+    Reset = not Fin andalso stop_reading(StreamId, abandon_code(Stream), Stream, State1),
+    Closed = Stream#h3_stream{state = closed, reset = Reset, data_remaining = 0},
     {Closed, State1#state{stream_buffers = maps:remove(StreamId, State1#state.stream_buffers)}}.
+
+%% Whether the FIN has come, for a stream that waits for the encoder stream.
+held_fin(StreamId, #state{blocked_streams = Blocked}) ->
+    case Blocked of
+        #{StreamId := {_RIC, _Section, Fin}} -> Fin;
+        #{} -> false
+    end.
+
+abandon_code(#h3_stream{stopped = undefined}) -> ?H3_NO_ERROR;
+abandon_code(_Stream) -> ?H3_REQUEST_CANCELLED.
 
 body_started(#h3_stream{body_received = Received, data_remaining = Remaining}) ->
     (Received > 0) orelse (Remaining > 0).
@@ -5770,11 +5856,15 @@ ignore_uni_stream(StreamId, #state{discarded_uni_streams = Discarded} = State) -
 %% RFC 9204 Section 2.2.2.2: a stream given up before all its field
 %% sections were read releases the peer's references to the dynamic table.
 maybe_send_stream_cancel(StreamId, #state{blocked_streams = Blocked} = State) ->
-    State1 = State#state{blocked_streams = maps:remove(StreamId, Blocked)},
-    case {maps:is_key(StreamId, Blocked), still_reading(StreamId, State)} of
-        {true, _} -> send_stream_cancel(StreamId, State1);
-        {false, true} -> abandon_sections(StreamId, State1);
-        {false, false} -> State1
+    case is_map_key(StreamId, Blocked) orelse still_reading(StreamId, State) of
+        true -> cancel_sections(StreamId, State);
+        false -> State
+    end.
+
+cancel_sections(StreamId, #state{blocked_streams = Blocked} = State) ->
+    case maps:take(StreamId, Blocked) of
+        {_Entry, Rest} -> send_stream_cancel(StreamId, State#state{blocked_streams = Rest});
+        error -> abandon_sections(StreamId, State)
     end.
 
 %% A request stream whose peer half has not ended, or a push being read.
@@ -6220,16 +6310,80 @@ handle_peer_reset(StreamId, ErrorCode, FinalSize, State0) ->
     end.
 
 %% The QUIC layer has answered with RESET_STREAM; the writer is told to stop.
-handle_peer_stop_sending(StreamId, ErrorCode, #state{owner = Owner} = State) ->
+handle_peer_stop_sending(StreamId, ErrorCode, #state{owner = Owner, streams = Streams} = State) ->
     case claimed_stream_direction(StreamId, State) of
         {ok, Direction} ->
             Owner !
                 {quic_h3, self(), {stream_type_stop_sending, Direction, StreamId, ErrorCode}},
             State;
-        error when (StreamId band 2) =:= 0 ->
-            notify_stream(StreamId, {stop_sending, StreamId, ErrorCode}, State),
-            stop_unless_reset_here(StreamId, {stop_sending, StreamId, ErrorCode}, State);
+        error when (StreamId band 2) =/= 0 ->
+            State;
+        error when is_map_key(StreamId, Streams) ->
+            stop_request_stream(StreamId, ErrorCode, map_get(StreamId, Streams), State);
         error ->
+            stop_unread_stream(StreamId, ErrorCode, State)
+    end.
+
+%% RFC 9114 Section 4.1.1: the client wants no response, but can go on
+%% sending the request, so only our half of the stream is over.
+stop_request_stream(StreamId, ErrorCode, #h3_stream{reset = true}, State) ->
+    notify_stream(StreamId, {stop_sending, StreamId, ErrorCode}, State),
+    State;
+stop_request_stream(StreamId, ErrorCode, Stream, State) ->
+    State1 = State#state{
+        pending_response_headers = maps:remove(StreamId, State#state.pending_response_headers)
+    },
+    Stopped = stop_response(StreamId, ErrorCode, Stream, State1),
+    State2 =
+        case undispatched(StreamId, Stream, State1) of
+            true ->
+                State1;
+            false ->
+                Event = {stop_sending, StreamId, ErrorCode},
+                notify_stream(StreamId, Event, State1),
+                stop_request_handler(StreamId, Event, State1)
+        end,
+    case Stopped#h3_stream.flow =:= abandoned andalso body_started(Stopped) of
+        true ->
+            Fin = held_fin(StreamId, State2),
+            {Closed, State3} = abandon_reading(StreamId, Fin, Stopped, State2),
+            store_stream(StreamId, Closed, State3);
+        false ->
+            store_stream(StreamId, Stopped, State2)
+    end.
+
+stop_response(_StreamId, undefined, Stream, _State) ->
+    Stream;
+stop_response(StreamId, ErrorCode, Stream, State) ->
+    Stream1 = close_half(local, Stream#h3_stream{stopped = ErrorCode}),
+    case has_reader(StreamId, State) of
+        true -> Stream1;
+        false -> Stream1#h3_stream{flow = abandoned}
+    end.
+
+%% With a request handler configured, a stopped request has a reader only
+%% if a process registered for its stream before the stop.
+has_reader(StreamId, #state{role = server, stream_handlers = Handlers}) ->
+    is_map_key(StreamId, Handlers) orelse get(h3_handler) =:= undefined;
+has_reader(_StreamId, _State) ->
+    true.
+
+%% A request nobody was told of yet: its HEADERS are not in or not decoded,
+%% or it waits for SETTINGS. dispatch_request/4 passes the stop on.
+undispatched(StreamId, #h3_stream{frame_state = FrameState}, #state{role = server} = State) ->
+    FrameState =:= expecting_headers orelse
+        lists:keymember(StreamId, 1, State#state.deferred_requests);
+undispatched(_StreamId, _Stream, _State) ->
+    false.
+
+%% No request and no claim: a stream not read from yet, or one already
+%% finished here, whose owner is told as before.
+stop_unread_stream(StreamId, ErrorCode, #state{unread_streams = Unread} = State) ->
+    case Unread of
+        #{StreamId := _} ->
+            State#state{unread_streams = Unread#{StreamId := {stopped, ErrorCode}}};
+        #{} ->
+            notify_stream(StreamId, {stop_sending, StreamId, ErrorCode}, State),
             State
     end.
 
