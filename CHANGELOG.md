@@ -86,6 +86,9 @@ All notable changes to this project will be documented in this file.
   header field or a PRIORITY_UPDATE frame (RFC 9218 Section 4), that was
   not valid UTF-8. A member that is not understood is now skipped whatever
   its bytes, and the other members of the priority still apply.
+- With `defer_requests_until_settings`, and on a client waiting for a
+  PUSH_PROMISE, a reset of one held stream took time in proportion to
+  everything the connection held. It now depends on that stream alone.
 
 ## [3.4.0] - 2026-12-13
 
