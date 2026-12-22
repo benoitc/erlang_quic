@@ -196,7 +196,7 @@ All notable changes to this project will be documented in this file.
   was authenticated and is offered only under the same verification;
   otherwise, and for tickets stored by earlier versions when
   verification is on, the handshake is a full one. The
-  `#session_ticket{}` record has a new last field, `verified_by`.
+  `#session_ticket{}` record has a new field, `verified_by`.
 - `quic:get_server_info/1` returned the listener's options with its
   private key and PSKs, and the registry table it reads is open to
   every process on the node. Both now hold the options with those
@@ -240,6 +240,11 @@ All notable changes to this project will be documented in this file.
   has for `require_client_cert`, which it used to ignore. A listener
   started without `quic:start_server/3` now has its client certificate
   options checked too.
+- A client that checks the server's certificate no longer keeps resuming
+  past that certificate's end, or for more than seven days after the
+  handshake that checked it (RFC 9846 Section 4.7.1). It does a full
+  handshake then, which checks the certificate again. The
+  `#session_ticket{}` record has two more new fields, last in it.
 - Resuming no longer extends a client's certificate past its end. A
   server gives a new ticket on every resumed connection, so a client that
   kept resuming was never asked for its certificate again, also after it

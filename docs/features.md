@@ -172,6 +172,7 @@ rather than from its own timer.
 - [x] 0-RTT early data
 - [x] A server accepts a ticket for the lifetime it advertised (24 hours), not longer
 - [x] Resuming extends a certificate handshake for 7 days at most, and not past the end of the client's certificate; after that the server does a full handshake (RFC 9846 Section 4.7.1). `quic:peercert/1` returns the client's certificate on a resumed connection too
+- [x] The same limit on the client, with the server's certificate when `verify` is on: an older ticket is not offered
 - [x] A HelloRetryRequest is the rejection of 0-RTT: the owner gets `early_data_rejected` when it arrives (RFC 9001 Section 4.6.2)
 - [x] After a Retry the client sends the same ClientHello again (RFC 9000 Section 17.2.5.3)
 

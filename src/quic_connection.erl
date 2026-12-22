@@ -3095,16 +3095,18 @@ offered_ticket(Ticket, ServerName, AlpnList, Ciphers) ->
     end.
 
 %% RFC 9846 Section 4.7.1: the same server name, an offered ALPN and an
-%% offered suite with the ticket's hash.
+%% offered suite with the ticket's hash, while the server's authentication
+%% holds.
 -spec resumable(term(), binary(), [binary()], [atom()]) -> boolean().
 resumable(
-    #session_ticket{server_name = ServerName, alpn = Alpn, cipher = Cipher},
+    #session_ticket{server_name = ServerName, alpn = Alpn, cipher = Cipher} = Ticket,
     ServerName,
     AlpnList,
     Ciphers
 ) ->
     Hash = quic_crypto:cipher_to_hash(Cipher),
-    ((Alpn =:= undefined) orelse lists:member(Alpn, AlpnList)) andalso
+    quic_ticket:is_authenticated(Ticket) andalso
+        ((Alpn =:= undefined) orelse lists:member(Alpn, AlpnList)) andalso
         lists:any(fun(C) -> quic_crypto:cipher_to_hash(C) =:= Hash end, Ciphers);
 resumable(_Ticket, _ServerName, _AlpnList, _Ciphers) ->
     false.
@@ -3301,7 +3303,12 @@ validate_client_psk_selection(
             %% Single-identity resumption offer: index 0 is the only valid
             %% choice. Re-derive the PSK the binder/early secret used.
             PSK = quic_ticket:derive_psk(Ticket#session_ticket.resumption_secret, Ticket),
-            {ok, #{identity => Ticket#session_ticket.ticket, secret => PSK, mode => psk_dhe_ke}};
+            {ok, #{
+                identity => Ticket#session_ticket.ticket,
+                secret => PSK,
+                mode => psk_dhe_ke,
+                authenticated_until => quic_ticket:authenticated_until(Ticket)
+            }};
         _ ->
             {error, illegal_parameter}
     end;
@@ -3320,6 +3327,9 @@ validate_client_psk_selection(0, Mode, Identity, Secret, Modes) ->
     end;
 validate_client_psk_selection(_Idx, _Mode, _Identity, _Secret, _Modes) ->
     {error, illegal_parameter}.
+
+psk_authenticated_until(#{authenticated_until := Until}) -> Until;
+psk_authenticated_until(_ExternalPskOrNone) -> undefined.
 
 %% @private
 %% Notify the connection owner of a handshake failure so quic:connect/4
@@ -8605,7 +8615,8 @@ process_tls_message(
                             server_hs_secret = ServerHsSecret,
                             handshake_keys = {ClientHsKeys, ServerHsKeys},
                             negotiated_group = (State#state.hs)#hs.tls_group,
-                            selected_psk = ClientSelectedPsk
+                            selected_psk = ClientSelectedPsk,
+                            authenticated_until = psk_authenticated_until(ClientSelectedPsk)
                         }
                     },
                     send_initial_ack(State1)
@@ -8981,7 +8992,8 @@ process_tls_message(
                 cipher = Cipher,
                 alpn = ALPN,
                 transport_params = remembered_transport_params(State#state.transport_params),
-                verified_by = connection_trust(State)
+                verified_by = connection_trust(State),
+                authenticated_until = (State#state.hs)#hs.authenticated_until
             },
 
             %% Store ticket
@@ -9187,10 +9199,17 @@ server_certificate_verify(Alg, Body, OriginalMsg, State) ->
     Cipher = ClientHsKeys#crypto_keys.cipher,
     TranscriptHash = quic_crypto:transcript_hash(Cipher, (State#state.hs)#hs.tls_transcript),
     Transcript = <<((State#state.hs)#hs.tls_transcript)/binary, OriginalMsg/binary>>,
+    %% Without `verify' the certificate's validity is not looked at.
+    CheckedCert =
+        case (State#state.cfg)#conn_cfg.verify of
+            true -> (State#state.hs)#hs.peer_cert;
+            false -> undefined
+        end,
     Advance = State#state{
         hs = (State#state.hs)#hs{
             tls_state = ?TLS_AWAITING_FINISHED,
             tls_transcript = Transcript,
+            authenticated_until = quic_ticket:authentication_end(CheckedCert),
             negotiated_scheme = code_to_sig_alg(Alg)
         }
     },
