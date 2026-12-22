@@ -520,9 +520,24 @@ format_status(Status) ->
     ).
 
 redact_status_data(data, #state{} = State) ->
-    quic_redact:fields(State, [#state.session_ticket]);
+    buffer_sizes(quic_redact:fields(State, [#state.session_ticket]));
 redact_status_data(_Key, Value) ->
     Value.
+
+%% The handshake buffers hold what the peer sent before the cookie check.
+buffer_sizes(State) ->
+    try
+        #state{recv_buffer = Buffer, pending_data_buffers = Buffers} = State,
+        Sizes = maps:map(fun(_StreamId, Data) -> {bytes, byte_size(Data)} end, Buffers),
+        setelement(
+            #state.pending_data_buffers,
+            setelement(#state.recv_buffer, State, {bytes, byte_size(Buffer)}),
+            Sizes
+        )
+    catch
+        _:_ ->
+            quic_redact:fields(State, [#state.recv_buffer, #state.pending_data_buffers])
+    end.
 
 %%====================================================================
 %% State: init_state

@@ -127,6 +127,44 @@ a_close_with_an_error_code_when_connected_is_reported_test() ->
     ?assertEqual({ok, {connection_closed, Reason}}, wait_down(MRef, 2000)),
     stop_conn(Conn).
 
+%% What the peer sent before the cookie check is not printed with the
+%% controller state, only how much of it there is.
+status_shows_buffer_sizes_not_contents_test() ->
+    {Conn, Ctrl} = handshaking_controller(),
+    Sent = crypto:strong_rand_bytes(32),
+    Ctrl ! {quic, Conn, {stream_data, 0, <<"ctl:", Sent/binary>>, false}},
+    Ctrl ! {quic, Conn, {stream_data, 4, <<"data:", Sent/binary>>, false}},
+    {status, _, _, Items} = sys:get_status(Ctrl),
+    ?assertEqual(nomatch, binary:match(term_to_binary(Items), Sent)),
+    Text = lists:flatten(io_lib:format("~w", [Items])),
+    ?assertNotEqual(nomatch, string:find(Text, "{bytes,36}")),
+    ?assertNotEqual(nomatch, string:find(Text, "{bytes,37}")),
+    gen_statem:stop(Ctrl),
+    stop_conn(Conn).
+
+%% A buffer of a shape format_status/1 does not expect is hidden, not
+%% printed.
+status_hides_a_buffer_of_an_unexpected_shape_test() ->
+    {Conn, Ctrl} = handshaking_controller(),
+    Sent = crypto:strong_rand_bytes(32),
+    Ctrl ! {quic, Conn, {stream_data, 4, Sent, false}},
+    {handshaking, Data} = sys:get_state(Ctrl),
+    Buffers = #{4 => Sent},
+    [Pos] = [I || I <- lists:seq(1, tuple_size(Data)), element(I, Data) =:= Buffers],
+    Odd = setelement(Pos, Data, #{4 => [Sent]}),
+    Status = quic_dist_controller:format_status(#{
+        state => handshaking,
+        data => Odd,
+        reason => normal,
+        queue => [],
+        postponed => [],
+        timeouts => [],
+        log => []
+    }),
+    ?assertEqual(nomatch, binary:match(term_to_binary(Status), Sent)),
+    gen_statem:stop(Ctrl),
+    stop_conn(Conn).
+
 %% The listener made the server controller the owner before the first
 %% packet. A peer that closes right away leaves a connection that refuses
 %% any further swap; the controller must start all the same.

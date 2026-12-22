@@ -237,6 +237,9 @@ All notable changes to this project will be documented in this file.
   connection attempt without a report and is logged at debug level. A
   close with an error code on an established connection is reported as
   before.
+- The status of a distribution controller, which those reports print,
+  shows the sizes of its handshake buffers instead of their contents,
+  which are what the peer sent before the cookie check.
 
 ## [3.4.0] - 2026-12-13
 
