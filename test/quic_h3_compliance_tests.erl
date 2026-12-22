@@ -5320,6 +5320,67 @@ interim_content_length_does_not_carry_over_test() ->
         [[], [{<<"content-length">>, <<"2">>}]]
     ).
 
+%% Interim responses are taken up to 1 MiB of field sections per request:
+%% 17 of 61,440 bytes, and the next one costs the request only.
+interim_responses_are_bounded_test() ->
+    flush_owner_events(),
+    Quic = fake_quic_conn(),
+    State0 = client_request_state(Quic, <<"GET">>),
+    {ok, State1} = quic_h3_connection:handle_stream_data(0, interims(17), false, State0),
+    ?assertEqual(17, length(owner_events())),
+    {ok, State2} = quic_h3_connection:handle_stream_data(0, response_frame(200, []), false, State1),
+    ?assertMatch([{response, 0, 200, _}], owner_events()),
+    ?assertMatch(#h3_stream{status = 200}, quic_h3_connection:test_stream(0, State2)),
+    {ok, _} = quic_h3_connection:handle_stream_data(0, interims(1), false, State1),
+    ?assertEqual([{stream_reset, 0, ?H3_EXCESSIVE_LOAD}], owner_events()),
+    ?assert(lists:member({close_stream, 0, ?H3_EXCESSIVE_LOAD}, fake_quic_calls(Quic))).
+
+%% An hour of 102 (Processing) every second.
+many_small_interim_responses_are_taken_test() ->
+    flush_owner_events(),
+    Data = binary:copy(response_frame(102, []), 3600),
+    {ok, _} = quic_h3_connection:handle_stream_data(
+        0, Data, false, client_request_state(fake_quic_conn(), <<"GET">>)
+    ),
+    ?assertEqual(3600, length(owner_events())).
+
+%% One response within the limit this side set is always taken.
+interim_bound_follows_the_field_section_limit_test() ->
+    flush_owner_events(),
+    State = make_test_state(#{
+        role => client,
+        quic_conn => fake_quic_conn(),
+        streams => #{0 => #h3_stream{id = 0, type = request, state = half_closed_local}},
+        local_max_field_section_size => 2 * ?H3_MAX_INTERIM_SIZE
+    }),
+    {ok, _} = quic_h3_connection:handle_stream_data(0, interims(18), false, State),
+    ?assertEqual(18, length(owner_events())).
+
+pushed_interim_responses_are_bounded_test() ->
+    flush_owner_events(),
+    Quic = fake_quic_conn(),
+    Push = #h3_stream{id = 3, type = push, state = open},
+    State = make_test_state(#{
+        role => client, quic_conn => Quic, received_pushes => #{0 => Push}
+    }),
+    Frame = {headers, quic_qpack:encode(interim_fields())},
+    {ok, State1} = lists:foldl(
+        fun(_, {ok, S}) -> quic_h3_connection:handle_push_frame(3, 0, Frame, false, S) end,
+        {ok, State},
+        lists:seq(1, 17)
+    ),
+    ?assertEqual(17, length(owner_events())),
+    {ok, _} = quic_h3_connection:handle_push_frame(3, 0, Frame, false, State1),
+    ?assertEqual([{push_cancelled, 0}], owner_events()),
+    ?assert(lists:member({stop_sending, 3, ?H3_EXCESSIVE_LOAD}, fake_quic_calls(Quic))).
+
+%% 61,440 bytes as RFC 9114 Section 4.2.2 counts them.
+interim_fields() ->
+    [{<<":status">>, <<"103">>}, {<<"link">>, binary:copy(<<"v">>, 61440 - 42 - 36)}].
+
+interims(N) ->
+    binary:copy(quic_h3_frame:encode_headers(quic_qpack:encode(interim_fields())), N).
+
 %% RFC 9114 Section 4.5: HTTP/3 has no 101, so a response carrying one is
 %% malformed and the stream is reset.
 a_received_101_is_malformed_test() ->
