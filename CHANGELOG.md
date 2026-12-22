@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- A listener limits how many stateless resets it sends, to 5000 a second.
+  It used to answer every packet for a connection it does not know, and
+  many such packets delayed those of its live connections. A listener
+  that has just started may send about 30000 more, so the clients of a
+  restarted server still learn of it at once (RFC 9000 Section 10.3.3).
+
 ## [3.4.0] - 2026-12-13
 
 ### Added
