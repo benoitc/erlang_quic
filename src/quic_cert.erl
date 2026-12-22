@@ -209,8 +209,10 @@ candidate_anchorings([Cert | Rest] = SubPath, Anchors) ->
     [{Anchor, SubPath} || Anchor <- Anchors, is_issuer(Cert, Anchor)] ++
         candidate_anchorings(Rest, Anchors).
 
-%% The first anchoring that validates wins. An expired cert sends the
-%% search on to the next one, mirroring OTP's
+%% The first anchoring that validates wins. Two failures say that the
+%% anchor may be the wrong one, and the search goes on:
+%%
+%% An expired cert, as OTP's
 %% `ssl_certificate:find_cross_sign_root_paths/4': an expired cross-signed
 %% root (e.g. Let's Encrypt ISRG Root X2 cross-signed by the expired X1)
 %% is dropped for a still-valid trust anchor with the same key, reached
@@ -218,7 +220,11 @@ candidate_anchorings([Cert | Rest] = SubPath, Anchors) ->
 %% intermediate stays in every remaining sub-path, so it still fails as
 %% `cert_expired'.
 %%
-%% Failed is the failure to report when none validates; an expiry stands.
+%% A signature the anchor's key does not verify: anchors are found by
+%% name, and a CA keeps its name when it changes its key.
+%%
+%% Failed is the failure to report when none validates. An expiry
+%% stands; a bad signature gives way to what another anchor says.
 try_anchorings([], Failed) ->
     {error, {bad_cert, Failed}};
 try_anchorings([Candidate | Rest], Failed0) ->
@@ -226,10 +232,20 @@ try_anchorings([Candidate | Rest], Failed0) ->
         ok ->
             ok;
         {error, Reason} ->
-            case Failed0 =:= cert_expired orelse is_expiry(Reason) of
-                true -> try_anchorings(Rest, cert_expired);
-                false -> {error, {bad_cert, Reason}}
+            Failed = failure(Failed0, Reason),
+            case Failed =:= cert_expired orelse is_wrong_key(Failed) of
+                true -> try_anchorings(Rest, Failed);
+                false -> {error, {bad_cert, Failed}}
             end
+    end.
+
+failure(cert_expired, _Reason) ->
+    cert_expired;
+failure(Failed, Reason) ->
+    case {is_expiry(Reason), is_wrong_key(Reason)} of
+        {true, _} -> cert_expired;
+        {false, true} when Failed =/= undefined -> Failed;
+        _ -> Reason
     end.
 
 validate_path({#cert{der = Anchor}, SubPath}) ->
@@ -247,6 +263,11 @@ validate_path({#cert{der = Anchor}, SubPath}) ->
 is_expiry(cert_expired) -> true;
 is_expiry(root_cert_expired) -> true;
 is_expiry(_) -> false.
+
+%% public_key can raise on a signature of another kind than the key.
+is_wrong_key(invalid_signature) -> true;
+is_wrong_key(validation_failed) -> true;
+is_wrong_key(_) -> false.
 
 %% A self-signed cert is its own issuer, which covers self-signed leaves
 %% supplied as anchors.

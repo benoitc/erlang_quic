@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- Two trust anchors with the same name both work. A CA that changes its
+  key keeps its name, and during the change `cacerts` holds both of its
+  certificates; only the one listed first was tried, so peers with a
+  certificate from the other were refused.
 - A certificate chain of more than 32 certificates is refused, by both
   sides, and the search for a trust anchor in a shorter one decodes each
   certificate once. The length was limited only by the size of the
