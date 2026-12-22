@@ -240,6 +240,9 @@ All notable changes to this project will be documented in this file.
 - The status of a distribution controller, which those reports print,
   shows the sizes of its handshake buffers instead of their contents,
   which are what the peer sent before the cookie check.
+- A distribution connection could hold back messages the connection had
+  no room for until the node had something new to send to the same
+  peer. They are now sent as soon as there is room.
 
 ## [3.4.0] - 2026-12-13
 

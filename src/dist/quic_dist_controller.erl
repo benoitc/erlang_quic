@@ -168,6 +168,8 @@
     %% Backpressure tuning (from quic_dist_config or defaults)
     max_pull = ?DEFAULT_MAX_PULL_PER_NOTIFICATION :: pos_integer(),
     backpressure_retry = ?DEFAULT_BACKPRESSURE_RETRY_MS :: pos_integer(),
+    %% The check_queue timer, armed while send_queues holds data.
+    queue_check :: reference() | undefined,
 
     %% Pending tick flag - set when tick send fails due to backpressure
     pending_tick = false :: boolean(),
@@ -856,7 +858,7 @@ connected(cast, tick, State) ->
 connected(
     info,
     dist_data,
-    #state{dhandle = DHandle, conn = Conn, backpressure_retry = RetryMs} = State
+    #state{dhandle = DHandle, conn = Conn} = State
 ) when
     DHandle =/= undefined
 ->
@@ -868,8 +870,7 @@ connected(
         {ok, #{congested := true}} ->
             %% Queue is congested - don't pull more data
             %% Re-check after a delay
-            erlang:send_after(RetryMs, self(), check_queue),
-            {keep_state, State2};
+            {keep_state, arm_queue_check(State2)};
         {ok, #{congested := false}} ->
             %% Queue has room - pull and send limited amount of data
             State3 = send_dist_data_limited(State2),
@@ -886,12 +887,12 @@ connected(
 connected(
     info,
     check_queue,
-    #state{dhandle = DHandle, conn = Conn, backpressure_retry = RetryMs} = State
+    #state{dhandle = DHandle, conn = Conn} = State
 ) when
     DHandle =/= undefined
 ->
     %% First drain any pending send queue
-    State1 = drain_send_queues(State),
+    State1 = drain_send_queues(State#state{queue_check = undefined}),
     %% Also retry pending tick if any
     State2 = maybe_retry_pending_tick(State1),
     case quic:get_send_queue_info(Conn) of
@@ -899,12 +900,14 @@ connected(
             %% Queue has room - pull and send data
             State3 = send_dist_data_limited(State2),
             erlang:dist_ctrl_get_data_notification(DHandle),
-            {keep_state, State3};
+            {keep_state, check_queue_while_pending(State3)};
         _ ->
             %% Still congested or error - retry later
-            erlang:send_after(RetryMs, self(), check_queue),
-            {keep_state, State2}
+            {keep_state, arm_queue_check(State2)}
     end;
+connected(info, check_queue, State) ->
+    State1 = drain_send_queues(State#state{queue_check = undefined}),
+    {keep_state, check_queue_while_pending(State1)};
 %% Handle connection migration notification
 connected(info, {quic, _Conn, {path_changed, OldPath, NewPath}}, State) ->
     ?LOG_INFO(
@@ -1543,7 +1546,19 @@ has_pending(StreamId, #state{send_queues = Qs}) ->
 %% @private
 enqueue(StreamId, Data, #state{send_queues = Qs} = State) ->
     Q = maps:get(StreamId, Qs, queue:new()),
-    State#state{send_queues = maps:put(StreamId, queue:in(Data, Q), Qs)}.
+    arm_queue_check(State#state{send_queues = maps:put(StreamId, queue:in(Data, Q), Qs)}).
+
+%% Queued data is retried on a timer: the VM announces only new data, so
+%% nothing else would send what waits here once it has none.
+arm_queue_check(#state{queue_check = undefined, backpressure_retry = RetryMs} = State) ->
+    State#state{queue_check = erlang:send_after(RetryMs, self(), check_queue)};
+arm_queue_check(State) ->
+    State.
+
+check_queue_while_pending(#state{send_queues = Qs} = State) when map_size(Qs) > 0 ->
+    arm_queue_check(State);
+check_queue_while_pending(State) ->
+    State.
 
 %% @private
 %% Drain every per-stream queue, head-first. A blocked head leaves
