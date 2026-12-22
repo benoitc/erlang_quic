@@ -15177,11 +15177,16 @@ send_app_probe([], [], State) ->
 send_app_probe(Oldest, Held, State) ->
     Budget = get_current_mtu(State) - ?RETRANSMIT_OVERHEAD,
     {Probes, Left} = probe_packets(Oldest, Held, Budget),
-    hold_frames(Left, lists:foldl(fun send_retransmit_packet/2, State, Probes)).
+    case lists:foldl(fun send_retransmit_packet/2, State, Probes) of
+        #state{close_reason = undefined, ctrl_queue = {N, Q}} = State1 ->
+            State1#state{ctrl_queue = {N + length(Left), queue:join(Q, queue:from_list(Left))}};
+        State1 ->
+            State1
+    end.
 
-probe_packets([], Held, Budget) ->
-    [First | Rest] = pack_frames(Held, Budget),
-    {[First], lists:append(Rest)};
+probe_packets([], [First | Held], Budget) ->
+    {Fit, Left} = take_fitting(Held, Budget - frames_size([First]), []),
+    {[[First | Fit]], Left};
 probe_packets(Oldest, Held, Budget) ->
     Packets = fit_to_mtu(Oldest, Budget),
     {Init, [Last]} = lists:split(length(Packets) - 1, Packets),
