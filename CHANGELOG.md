@@ -205,6 +205,9 @@ All notable changes to this project will be documented in this file.
   used to pack all of them.
 - A PATH_RESPONSE that has to wait for the congestion window no longer
   walks the waiting control frames, and it goes out before them.
+- When 16384 control frames wait, the ones a newer frame has replaced
+  are dropped first, and the connection is closed only if more than
+  12288 are left.
 
 ## [3.4.0] - 2026-12-13
 

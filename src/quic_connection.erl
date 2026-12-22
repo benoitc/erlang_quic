@@ -4463,13 +4463,12 @@ hold_frame(Frame, #state{ctrl_queue = {_, Q}} = State) when
 %% Only the two latest are held, at the head of the queue.
 hold_frame({path_response, _} = Frame, #state{ctrl_queue = {Held, Q}} = State) ->
     case queue:out(Q) of
-        {{value, {path_response, _} = First}, Q1} ->
+        {{value, {path_response, _}}, Q1} ->
             case queue:out(Q1) of
                 {{value, {path_response, _} = Second}, Q2} ->
                     State#state{ctrl_queue = {Held, queue:in_r(Second, queue:in_r(Frame, Q2))}};
                 _ ->
-                    In = fun(F, _) -> queue:in_r(First, queue:in_r(F, Q1)) end,
-                    enqueue_ctrl(Frame, In, State)
+                    enqueue_ctrl(Frame, fun in_second/2, State)
             end;
         _ ->
             enqueue_ctrl(Frame, fun queue:in_r/2, State)
@@ -4485,7 +4484,24 @@ enqueue_ctrl(Frame, State) ->
 
 enqueue_ctrl(_Frame, _In, #state{close_reason = Reason} = State) when Reason =/= undefined ->
     State;
-enqueue_ctrl(_Frame, _In, #state{ctrl_queue = {Held, _}} = State) when Held >= ?MAX_CTRL_QUEUE ->
+%% A full queue closes the connection only if dropping the superseded
+%% frames (RFC 9000 Section 13.3) does not free a quarter of it.
+enqueue_ctrl(Frame, In, #state{ctrl_queue = {Held, Q}} = State) when Held >= ?MAX_CTRL_QUEUE ->
+    Kept = [F || F <- queue:to_list(Q), is_current_limit(F, State)],
+    case length(Kept) of
+        N when N =< ?MAX_CTRL_QUEUE - ?MAX_CTRL_QUEUE div 4 ->
+            enqueue_ctrl(Frame, In, State#state{ctrl_queue = {N, queue:from_list(Kept)}});
+        _ ->
+            ctrl_queue_overflow(State)
+    end;
+enqueue_ctrl(Frame, In, #state{ctrl_queue = {Held, Q}} = State) ->
+    State#state{ctrl_queue = {Held + 1, In(Frame, Q)}}.
+
+in_second(Frame, Q) ->
+    {{value, First}, Q1} = queue:out(Q),
+    queue:in_r(First, queue:in_r(Frame, Q1)).
+
+ctrl_queue_overflow(#state{ctrl_queue = {Held, _}} = State) ->
     ?LOG_ERROR(#{what => control_queue_overflow, frames => Held}, ?QUIC_LOG_META),
     close_with_error(
         app,
@@ -4494,9 +4510,7 @@ enqueue_ctrl(_Frame, _In, #state{ctrl_queue = {Held, _}} = State) when Held >= ?
         0,
         <<"control frame queue overflow">>,
         State#state{ctrl_queue = {0, queue:new()}}
-    );
-enqueue_ctrl(Frame, In, #state{ctrl_queue = {Held, Q}} = State) ->
-    State#state{ctrl_queue = {Held + 1, In(Frame, Q)}}.
+    ).
 
 %% Send the held control frames, oldest first, stopping at the first packet
 %% the window refuses; it and everything behind it stay held, in order.
