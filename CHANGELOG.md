@@ -23,6 +23,12 @@ All notable changes to this project will be documented in this file.
   request. They are now cancelled.
 - A stream claimed by a `stream_type_handler` stayed in the connection's
   tables after both sides had ended it. It is now forgotten.
+- With a `stream_type_handler`, a bidirectional stream that ended before
+  its stream type had arrived was kept until the connection closed. A
+  server now treats it as it does without one: an empty stream is an
+  incomplete request (RFC 9114 Section 4.1), and one that ends inside its
+  first varint closes the connection with H3_FRAME_ERROR (Section 7.1).
+  A client resets its half of such a stream.
 
 ## [3.4.0] - 2026-12-13
 

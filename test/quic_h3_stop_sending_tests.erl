@@ -11,6 +11,8 @@
 
 -define(REQUEST_CANCELLED, 16#010c).
 -define(NO_ERROR, 16#0100).
+-define(FRAME_ERROR, 16#0106).
+-define(STREAM_CREATION_ERROR, 16#0103).
 
 with_meck(Fun) ->
     {setup,
@@ -357,6 +359,48 @@ stop_before_the_claim_is_passed_on_test_() ->
         ?assertEqual({stream_type_open, bidi, 0, 16#41}, event(Conn)),
         ?assertEqual({stream_type_stop_sending, bidi, 0, 7}, event(Conn)),
         ?assertEqual({stream_type_data, bidi, 0, <<"x">>, false}, event(Conn)),
+        stop(Conn, Fake)
+    end).
+
+%% RFC 9114 Section 7.1: a stream that ends inside a frame, here in its
+%% type, closes the connection, as it does with no stream type handler.
+half_a_stream_type_closes_the_connection_test_() ->
+    with_meck(fun() ->
+        {Fake, Conn} = start_server(#{stream_type_handler => fun(_, _, _) -> claim end}),
+        Conn ! {quic, Fake, {stream_data, 0, <<16#40>>, true}},
+        ?assertMatch({error, ?FRAME_ERROR, _}, event(Conn)),
+        stop(Conn, Fake)
+    end).
+
+stream_ending_in_its_type_is_forgotten_test_() ->
+    with_meck(fun() ->
+        {Fake, Conn} = start_server(#{stream_type_handler => fun(_, _, _) -> claim end}),
+        Conn ! {quic, Fake, {stream_opened, 0}},
+        Conn ! {quic, Fake, {stream_data, 0, <<>>, true}},
+        assert_nothing_left(Conn),
+        ?assertEqual(#{}, state(Conn, fun quic_h3_connection:test_bidi_type_buffers/1)),
+        stop(Conn, Fake)
+    end).
+
+%% A client ends its half too, which gives the server its stream back.
+client_resets_a_stream_ending_in_its_type_test_() ->
+    with_meck(fun() ->
+        meck:expect(quic, has_early_keys, fun(_) -> false end),
+        Fake = spawn(fun fake_quic_loop/0),
+        Opts = #{stream_type_handler => fun(_, _, _) -> claim end},
+        {ok, Conn} = gen_statem:start(
+            quic_h3_connection, {client, Fake, <<"example.com">>, 443, Opts, self()}, []
+        ),
+        ok = quic_h3_connection:prime(Conn),
+        Conn ! {quic, Fake, {connected, #{}}},
+        Type = quic_h3_frame:encode_stream_type(control),
+        Settings = quic_h3_frame:encode_settings(#{}),
+        Conn ! {quic, Fake, {stream_data, 3, <<Type/binary, Settings/binary>>, false}},
+        Conn ! {quic, Fake, {stream_opened, 1}},
+        Conn ! {quic, Fake, {stream_data, 1, <<16#40>>, true}},
+        ?assertEqual(#{}, state(Conn, fun quic_h3_connection:test_bidi_type_buffers/1)),
+        ?assertEqual(#{}, state(Conn, fun quic_h3_connection:test_unread_streams/1)),
+        ?assert(meck:called(quic, reset_stream, ['_', 1, ?STREAM_CREATION_ERROR])),
         stop(Conn, Fake)
     end).
 

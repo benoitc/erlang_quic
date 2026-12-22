@@ -169,6 +169,7 @@
     test_streams/1,
     test_unread_streams/1,
     test_claimed_streams/1,
+    test_bidi_type_buffers/1,
     test_blocked_streams/1,
     test_pending_response_headers/1
 ]).
@@ -1943,6 +1944,13 @@ handle_bidi_stream_type(StreamId, Data, Fin, State) ->
     Buffer = maps:get(StreamId, Buffers, <<>>),
     Combined = <<Buffer/binary, Data/binary>>,
     case quic_h3_frame:decode_stream_type(Combined) of
+        {more, _} when Fin, State#state.role =:= server ->
+            fall_back_to_request_stream(StreamId, Combined, Fin, State);
+        {more, _} when Fin ->
+            %% Ended here as well, or the server never gets the stream back.
+            _ = quic:reset_stream(State#state.quic_conn, StreamId, ?H3_STREAM_CREATION_ERROR),
+            {_Stopped, State1} = take_unread(StreamId, State),
+            {ok, State1#state{bidi_type_buffers = maps:remove(StreamId, Buffers)}};
         {more, _} ->
             {ok, State#state{bidi_type_buffers = Buffers#{StreamId => Combined}}};
         {ok, Decoded, Rest} ->
@@ -4647,6 +4655,9 @@ test_unread_streams(#state{unread_streams = Unread}) ->
 
 test_claimed_streams(#state{claimed_uni_streams = Uni, claimed_bidi_streams = Bidi}) ->
     maps:merge(Uni, Bidi).
+
+test_bidi_type_buffers(#state{bidi_type_buffers = Buffers}) ->
+    Buffers.
 
 test_blocked_streams(#state{blocked_streams = Blocked}) ->
     Blocked.
