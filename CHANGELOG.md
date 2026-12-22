@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- An HTTP/3 request whose response the client stopped with STOP_SENDING
+  (RFC 9114 Section 4.1.1) was kept, with any body no handler had read,
+  until the connection closed, although the stream was over. The kept
+  bodies counted against `max_buffered_body`, so later requests on the
+  connection were reset. The request is now dropped once its body has
+  arrived. If the client is still sending, a process registered for the
+  stream goes on receiving, and response calls return
+  `{error, stream_closed}`.
+- A request handler was started for a request whose STOP_SENDING arrived
+  before the request was dispatched, and was not stopped. No handler is
+  started for such a request now, also when it waited for SETTINGS or for
+  the QPACK encoder stream.
+- When a server stopped reading a request body while the request's trailers
+  waited for the QPACK encoder stream, no Stream Cancellation was sent
+  (RFC 9204 Section 2.2.2.2), and the trailers were later read as a new
+  request. They are now cancelled.
+
 ## [3.4.0] - 2026-12-13
 
 ### Added

@@ -181,7 +181,11 @@
     flow = auto :: auto | manual | held | abandoned,
     received = 0 :: non_neg_integer(),
     unconsumed = 0 :: non_neg_integer(),
-    consumed_sent = 0 :: non_neg_integer()
+    consumed_sent = 0 :: non_neg_integer(),
+
+    %% The code of the peer's STOP_SENDING, which QUIC answered with a
+    %% reset: nothing more can be sent on the stream.
+    stopped :: non_neg_integer() | undefined
 }).
 
 %%====================================================================
