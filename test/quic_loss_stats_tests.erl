@@ -24,6 +24,7 @@
 -define(S, quic_connection_test_support).
 -define(CWND, 100000).
 -define(TRANSFER, 400000).
+-define(WINDOW, 65536).
 -define(DROPS, 3).
 
 bytes_sent_adds_up_the_packets_sent_test() ->
@@ -160,6 +161,11 @@ with_forwarder(Fun) ->
         cert => Cert,
         key => Key,
         alpn => [<<"sink">>],
+        %% Less in flight than the forwarder's receive buffer holds, or the
+        %% kernel drops datagrams the forwarder never counts.
+        max_data => ?WINDOW,
+        max_stream_data_uni => ?WINDOW,
+        max_receive_window => ?WINDOW,
         connection_handler => fun(Conn, _Ref) ->
             Test ! {server_conn, Conn},
             {ok, spawn(fun() -> sink(Test, 0) end)}
@@ -210,7 +216,9 @@ sink(Test, Total) ->
 %% bytes each side sent. {drop_large_from_client, N} drops the next N
 %% datagrams of over 1000 bytes the client sends.
 forwarder(ServerPort, Parent) ->
-    {ok, Socket} = gen_udp:open(0, [binary, {active, true}, {ip, {127, 0, 0, 1}}]),
+    {ok, Socket} = gen_udp:open(0, [
+        binary, {active, true}, {ip, {127, 0, 0, 1}}, {recbuf, 212992}
+    ]),
     {ok, Port} = inet:port(Socket),
     Parent ! {self(), port, Port},
     forwarder_loop(Socket, ServerPort, undefined, 0, #{from_client => 0, from_server => 0}).
