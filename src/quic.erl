@@ -907,7 +907,8 @@ get_mtu(Conn) when is_pid(Conn) ->
 %% (e.g., checking for `reset_stream_at' transport parameter).
 %%
 %% Returns `{ok, TransportParams}' where TransportParams is a map of
-%% the peer's advertised transport parameters. Before the handshake
+%% the peer's advertised transport parameters, without those this library
+%% does not know (RFC 9000 Section 7.4.2). Before the handshake
 %% completes it holds what is known so far: for a client sending 0-RTT,
 %% the parameters remembered with the session ticket.
 -spec get_peer_transport_params(Conn) -> {ok, map()} | {error, term()} when

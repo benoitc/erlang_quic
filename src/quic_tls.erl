@@ -839,7 +839,7 @@ encode_tp(Id, Value) ->
 -spec decode_transport_params(binary()) -> {ok, map()} | {error, term()}.
 decode_transport_params(Data) ->
     try
-        case decode_transport_params_loop(Data, #{}) of
+        case decode_transport_params_loop(Data, #{}, #{}) of
             {ok, Params} -> validate_transport_params(merge_reset_stream_at(Params));
             Error -> Error
         end
@@ -847,20 +847,23 @@ decode_transport_params(Data) ->
         error:_ -> {error, invalid_transport_params}
     end.
 
-decode_transport_params_loop(<<>>, Acc) ->
+%% Unknown ids are ignored (RFC 9000 Section 7.4.2), apart from being
+%% remembered here to find one sent twice.
+decode_transport_params_loop(<<>>, Acc, _Unknown) ->
     {ok, Acc};
-decode_transport_params_loop(Data, Acc) ->
+decode_transport_params_loop(Data, Acc, Unknown) ->
     {Id, Rest1} = quic_varint:decode(Data),
     {Len, Rest2} = quic_varint:decode(Rest1),
     <<Value:Len/binary, Rest3/binary>> = Rest2,
     Key = tp_id_to_key(Id),
     %% RFC 9000 Section 7.4: Duplicate transport parameters MUST be treated as error
-    case maps:is_key(Key, Acc) of
-        true ->
+    case {Key, is_map_key(Key, Acc) orelse is_map_key(Key, Unknown)} of
+        {_, true} ->
             {error, {transport_parameter_error, duplicate_parameter, Key}};
-        false ->
-            DecodedValue = decode_tp_value(Id, Value),
-            decode_transport_params_loop(Rest3, maps:put(Key, DecodedValue, Acc))
+        {{unknown, _}, false} ->
+            decode_transport_params_loop(Rest3, Acc, Unknown#{Key => []});
+        {_, false} ->
+            decode_transport_params_loop(Rest3, Acc#{Key => decode_tp_value(Id, Value)}, Unknown)
     end.
 
 %% Either reset_stream_at id, or both, enables it; each must be empty, so both agree.
@@ -1025,11 +1028,7 @@ decode_tp_value(Id, Value) when
 ->
     %% Known integer parameters are varints, filling the value exactly
     {Int, <<>>} = quic_varint:decode(Value),
-    Int;
-decode_tp_value(_Id, Value) ->
-    %% RFC 9000 Section 18: Unknown transport parameters MUST be ignored.
-    %% Store raw value to avoid decode errors on unknown/extension parameters.
-    Value.
+    Int.
 
 %% @doc Decode preferred_address transport parameter (RFC 9000 Section 18.2).
 %% Format:
