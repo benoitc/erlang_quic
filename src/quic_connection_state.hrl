@@ -519,6 +519,9 @@
     credit_timer :: reference() | undefined,
     %% `auto' streams whose MAX_STREAM_DATA is waiting on credit_timer
     credit_withheld = sets:new([{version, 2}]) :: sets:set(non_neg_integer()),
+    %% Set while the owner holds all credit back (the hold_credit option):
+    %% the connection limit to grant when it lets go.
+    credit_hold :: non_neg_integer() | undefined,
     %% Cached max stream recv window (avoids O(n) scan for connection flow control)
     fc_max_stream_recv_window = ?DEFAULT_INITIAL_MAX_STREAM_DATA :: non_neg_integer(),
 

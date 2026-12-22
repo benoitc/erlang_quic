@@ -114,6 +114,7 @@
     send_data_async/4,
     set_stream_flow_control/3,
     hold_peer_streams/1,
+    release_credit/1,
     stream_consumed/3,
     stream_flow_control/3,
     consume/3,
@@ -415,6 +416,16 @@ set_stream_flow_control(Conn, StreamId, Mode) ->
 -spec hold_peer_streams(pid()) -> ok.
 hold_peer_streams(Conn) ->
     gen_statem:cast(Conn, hold_peer_streams).
+
+%% @private End the hold a client asked for with the `hold_credit' option
+%% and grant what waited. Under the hold nothing the peer sends earns it
+%% credit: no MAX_DATA, no MAX_STREAMS, and no MAX_STREAM_DATA for an
+%% `auto' stream. The option's value is the connection window advertised
+%% in the handshake; `max_data' is granted at the release. A release
+%% before the connection is up takes effect when it is. Used by quic_dist.
+-spec release_credit(pid()) -> ok.
+release_credit(Conn) ->
+    gen_statem:cast(Conn, release_credit).
 
 %% @private After a send_queue_full refusal: send the owner
 %% `{quic, Conn, send_ready}' once, when the send queue is below half its
@@ -1377,6 +1388,8 @@ init_client_state(Host, Opts, Owner, SCID, DCID, RemoteAddr, Sock, LocalAddr) ->
             empty -> <<>>
         end,
 
+    {MaxDataLocal, CreditHold} = held_window(Opts),
+
     %% Initialize state
     State = #state{
         %% Sequence 0 is the handshake CID; see the server init path.
@@ -1393,7 +1406,8 @@ init_client_state(Host, Opts, Owner, SCID, DCID, RemoteAddr, Sock, LocalAddr) ->
         %% not stop a different owner's death from propagating through the link.
         owner_mon = maybe_monitor_owner(Opts, Owner, false),
         pn_app = PNSpace,
-        max_data_local = maps:get(max_data, Opts, ?DEFAULT_INITIAL_MAX_DATA),
+        max_data_local = MaxDataLocal,
+        credit_hold = CreditHold,
         max_data_remote = ?DEFAULT_INITIAL_MAX_DATA,
         fc_last_stream_update = undefined,
         fc_last_conn_update = undefined,
@@ -2552,6 +2566,17 @@ handle_common_event(cast, notify_send_ready, _StateName, State) ->
     {keep_state, maybe_send_ready(State#state{send_ready_wanted = true})};
 handle_common_event(cast, hold_peer_streams, _StateName, State) ->
     {keep_state, State#state{hold_peer_streams = true}};
+handle_common_event(cast, release_credit, connected, #state{credit_hold = MaxData} = State) when
+    MaxData =/= undefined
+->
+    State1 = raise_max_data(MaxData, State#state{credit_hold = undefined}),
+    {keep_state, flush_after_grant(connected, release_withheld_credit(State1))};
+handle_common_event(cast, release_credit, _StateName, #state{credit_hold = Hold}) when
+    Hold =/= undefined
+->
+    {keep_state_and_data, postpone};
+handle_common_event(cast, release_credit, _StateName, _State) ->
+    keep_state_and_data;
 handle_common_event(cast, {set_stream_flow_control, StreamId, Mode}, StateName, State) ->
     {keep_state, flush_after_grant(StateName, set_recv_flow(StreamId, Mode, StateName, State))};
 handle_common_event(cast, {stream_consumed, StreamId, Offset}, StateName, State) ->
@@ -10272,7 +10297,10 @@ send_auto_stream_credit(
     send_frame({max_stream_data, StreamId, NewMaxStreamData}, State1).
 
 %% Credit waits while the owner is behind on its mailbox: what the peer
-%% sends next would only pile up there. A timer re-checks.
+%% sends next would only pile up there. A timer re-checks. It also waits
+%% while the owner holds it (release_credit/1).
+credit_allowed(#state{credit_hold = Hold} = State) when Hold =/= undefined ->
+    {false, State};
 credit_allowed(#state{credit_timer = Ref} = State) when Ref =/= undefined ->
     {false, State};
 credit_allowed(State) ->
@@ -10354,6 +10382,25 @@ send_conn_credit(#state{max_data_local = MaxDataLocal, data_received = Received}
         _ ->
             State1
     end.
+
+%% The connection window to advertise, and the one to grant when a hold
+%% ends (release_credit/1).
+held_window(Opts) ->
+    MaxData = maps:get(max_data, Opts, ?DEFAULT_INITIAL_MAX_DATA),
+    case maps:get(hold_credit, Opts, undefined) of
+        undefined -> {MaxData, undefined};
+        Held -> {min(Held, MaxData), MaxData}
+    end.
+
+%% What a client's receiver queue is sized from: under a hold, the window
+%% the release will grant.
+recv_queue_window(#state{credit_hold = undefined, max_data_local = MaxData}) -> MaxData;
+recv_queue_window(#state{credit_hold = MaxData}) -> MaxData.
+
+raise_max_data(MaxData, #state{max_data_local = Local} = State) when MaxData > Local ->
+    send_frame({max_data, MaxData}, State#state{max_data_local = MaxData});
+raise_max_data(_MaxData, State) ->
+    State.
 
 %% Bytes manual streams have delivered but not had consumed, dropping ids
 %% whose stream is gone.
@@ -16765,8 +16812,7 @@ rebind_client_socket_otp(
     #state{
         remote_addr = {RemoteIP, _},
         socket_state = OldSocketState,
-        client_receiver = OldReceiver,
-        max_data_local = MaxData
+        client_receiver = OldReceiver
     } = State
 ) ->
     OpenOpts = #{backend => socket},
@@ -16774,7 +16820,7 @@ rebind_client_socket_otp(
         {ok, NewSocketState} ->
             case
                 quic_socket:start_client_receiver(
-                    NewSocketState, self(), quic_socket:recv_queue_max(MaxData)
+                    NewSocketState, self(), quic_socket:recv_queue_max(recv_queue_window(State))
                 )
             of
                 {ok, NewReceiver} ->

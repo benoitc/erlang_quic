@@ -243,6 +243,13 @@ All notable changes to this project will be documented in this file.
 - A distribution connection could hold back messages the connection had
   no room for until the node had something new to send to the same
   peer. They are now sent as soon as there is room.
+- A node that dials another over distribution kept up to its whole
+  connection window, 256 MiB, of what the other side sent before the
+  distribution handshake had checked that side's cookie, instead of
+  64 KiB. A dial now advertises a connection window of 64 KiB and grants
+  nothing more until its handshake completes; the configured window
+  applies from then on. An accepting node with an `auth_callback` that
+  names the peer now keeps its 64 KiB limit until the cookie check too.
 
 ## [3.4.0] - 2026-12-13
 
