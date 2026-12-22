@@ -321,6 +321,44 @@ full_queue_drops_superseded_frames_test_() ->
         ?_assertMatch({transport, ?QUIC_INTERNAL_ERROR, _}, close_error(Full(4095)))
     ].
 
+%% An ACK frame that acknowledges nothing new opens no room, so the held
+%% packet the window refused is not built again for it.
+repeated_ack_does_not_build_the_held_packet_test() ->
+    Ack = {ack, [{0, 0}], 0, undefined},
+    Repeat = fun(N) ->
+        S0 = holding(N, with_room(in_flight(?FLIGHT), 600)),
+        S1 = quic_connection:process_frame(app, Ack, S0),
+        {Cost, S2} = reductions(fun() ->
+            lists:foldl(
+                fun(_, S) -> quic_connection:process_frame(app, Ack, S) end,
+                S1,
+                lists:seq(1, 50)
+            )
+        end),
+        ?assertEqual(next_pn(S1), next_pn(S2)),
+        ?assertEqual(held(S1), held(S2)),
+        {Cost, S1}
+    end,
+    {Long, Sent} = Repeat(4000),
+    ?assert(next_pn(Sent) > ?FLIGHT),
+    ?assert(quic_cc:can_send(cc(Sent), 51)),
+    ?assertNotEqual([], held(Sent)),
+    {Base, _} = Repeat(0),
+    ?assert(Long =< Base + 100000).
+
+%% A late ACK that shows a loss was spurious undoes the window cut. It
+%% acknowledges nothing new and the lost PINGs needed no repair, yet it
+%% opens room, so the held frames are tried.
+spurious_loss_ack_sends_what_is_held_test() ->
+    S0 = holding(3000, in_flight(?FLIGHT)),
+    S1 = quic_connection:process_frame(app, {ack, [{9, 0}], 0, undefined}, S0),
+    ?assert(quic_cc:cwnd(cc(S1)) < ?CWND),
+    ?assertNotEqual([], held(S1)),
+    S2 = quic_connection:process_frame(app, {ack, [{9, 0}, {1, 6}], 0, undefined}, S1),
+    ?assertEqual(?CWND, quic_cc:cwnd(cc(S2))),
+    ?assert(next_pn(S2) > next_pn(S1)),
+    ?assertEqual([], held(S2)).
+
 %% A loss the timer declares opens the window: what is held goes out
 %% then, and a superseded frame at the head does not keep the
 %% retransmission waiting.
