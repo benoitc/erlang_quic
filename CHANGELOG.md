@@ -31,6 +31,12 @@ All notable changes to this project will be documented in this file.
   the error log. It is logged at debug level.
 - A listener refuses a new connection when the node is at its process
   limit. It used to crash, which closed all of its connections.
+- A certificate chain of more than 32 certificates is refused, by both
+  sides, and the search for a trust anchor in a shorter one decodes each
+  certificate once. The length was limited only by the size of the
+  handshake, and checking a very long chain against many trust anchors
+  took seconds of CPU. Extra certificates above the path, which some
+  servers send, are still skipped.
 
 ## [3.4.0] - 2026-12-13
 

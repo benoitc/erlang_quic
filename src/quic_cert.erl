@@ -19,6 +19,14 @@
 
 -define(MAX_PATH_LENGTH, 10).
 
+%% Certificates taken from the peer. More than a path can hold, since
+%% servers send certificates above it.
+-define(MAX_CHAIN_LENGTH, 32).
+
+%% Paths validated before giving up. Each can cost a signature check per
+%% certificate.
+-define(MAX_VALIDATIONS, 32).
+
 %% @doc Validate a server's certificate chain and identity.
 %%
 %% `Leaf' is the server's end-entity certificate (DER). `Intermediates'
@@ -145,12 +153,12 @@ certificates(Pem) ->
 %% Chain validation
 %%====================================================================
 
-%% Trust anchors as DER. `cacerts_get/0' returns `#cert{}' records on
-%% recent OTP and bare DER on older ones; normalise both.
+%% Trust anchors as `#cert{}' records, decoded once. `cacerts_get/0'
+%% returns those already; one that does not decode anchors nothing.
 trust_anchors(undefined) ->
-    [normalize_anchor(C) || C <- safe_cacerts_get()];
+    lists:flatmap(fun decoded_cert/1, safe_cacerts_get());
 trust_anchors(CaCerts) when is_list(CaCerts) ->
-    [normalize_anchor(C) || C <- CaCerts].
+    lists:flatmap(fun decoded_cert/1, CaCerts).
 
 safe_cacerts_get() ->
     try
@@ -159,21 +167,35 @@ safe_cacerts_get() ->
         _:_ -> []
     end.
 
-normalize_anchor(#cert{der = Der}) -> Der;
-normalize_anchor(Der) when is_binary(Der) -> Der.
+decoded_cert(#cert{} = Cert) ->
+    [Cert];
+decoded_cert(Der) when is_binary(Der) ->
+    try
+        [#cert{der = Der, otp = public_key:pkix_decode_cert(Der, otp)}]
+    catch
+        _:_ -> []
+    end.
 
 verify_chain(_Leaf, _Intermediates, []) ->
     {error, no_trust_anchors};
+verify_chain(_Leaf, Intermediates, _Anchors) when length(Intermediates) >= ?MAX_CHAIN_LENGTH ->
+    {error, {bad_cert, max_path_length_reached}};
 verify_chain(Leaf, Intermediates, Anchors) ->
     %% `pkix_path_validation/3' wants the path ordered from the cert
     %% issued by the anchor down to the leaf; the wire order is the
     %% reverse (leaf first).
-    Path = lists:reverse([Leaf | Intermediates]),
+    Path = lists:reverse([path_cert(C) || C <- [Leaf | Intermediates]]),
     case candidate_anchorings(Path, Anchors) of
-        [] ->
-            {error, unknown_ca};
-        [Primary | Alternatives] ->
-            validate_anchored(Primary, Alternatives)
+        [] -> {error, unknown_ca};
+        Candidates -> try_anchorings(lists:sublist(Candidates, ?MAX_VALIDATIONS), undefined)
+    end.
+
+%% A certificate that does not decode stays in the path as sent: it has
+%% no issuer, and fails the validation of any path it is part of.
+path_cert(Der) ->
+    case decoded_cert(Der) of
+        [Cert] -> Cert;
+        [] -> Der
     end.
 
 %% Every `{Anchor, SubPath}' pairing, highest anchorable cert first. The
@@ -187,51 +209,39 @@ candidate_anchorings([Cert | Rest] = SubPath, Anchors) ->
     [{Anchor, SubPath} || Anchor <- Anchors, is_issuer(Cert, Anchor)] ++
         candidate_anchorings(Rest, Anchors).
 
-%% Validate the primary anchoring; on an expired-cert failure, recover by
-%% trying the alternatives. Mirrors OTP's
+%% The first anchoring that validates wins. An expired cert sends the
+%% search on to the next one, mirroring OTP's
 %% `ssl_certificate:find_cross_sign_root_paths/4': an expired cross-signed
 %% root (e.g. Let's Encrypt ISRG Root X2 cross-signed by the expired X1)
 %% is dropped for a still-valid trust anchor with the same key, reached
 %% lower in the chain. Recovery only moves the anchor; an expired leaf or
 %% intermediate stays in every remaining sub-path, so it still fails as
 %% `cert_expired'.
-validate_anchored(Primary, Alternatives) ->
-    case validate_path(Primary) of
+%%
+%% Failed is the failure to report when none validates; an expiry stands.
+try_anchorings([], Failed) ->
+    {error, {bad_cert, Failed}};
+try_anchorings([Candidate | Rest], Failed0) ->
+    case validate_path(Candidate) of
         ok ->
             ok;
-        {error, {bad_cert, Reason}} = Error ->
-            case is_expiry(Reason) of
-                true ->
-                    case try_anchorings(Alternatives) of
-                        ok -> ok;
-                        error -> {error, {bad_cert, cert_expired}}
-                    end;
-                false ->
-                    Error
+        {error, Reason} ->
+            case Failed0 =:= cert_expired orelse is_expiry(Reason) of
+                true -> try_anchorings(Rest, cert_expired);
+                false -> {error, {bad_cert, Reason}}
             end
     end.
 
-%% First anchoring that validates wins. Returns a bare `error' on
-%% exhaustion, discarding each alternative's reason, so a failing
-%% alternative never replaces the caller's expiry outcome.
-try_anchorings([]) ->
-    error;
-try_anchorings([Candidate | Rest]) ->
-    case validate_path(Candidate) of
-        ok -> ok;
-        {error, _} -> try_anchorings(Rest)
-    end.
-
-validate_path({Anchor, SubPath}) ->
+validate_path({#cert{der = Anchor}, SubPath}) ->
     try
         public_key:pkix_path_validation(
             Anchor, SubPath, [{max_path_length, ?MAX_PATH_LENGTH}]
         )
     of
         {ok, _} -> ok;
-        {error, {bad_cert, Reason}} -> {error, {bad_cert, Reason}}
+        {error, {bad_cert, Reason}} -> {error, Reason}
     catch
-        _:_ -> {error, {bad_cert, validation_failed}}
+        _:_ -> {error, validation_failed}
     end.
 
 is_expiry(cert_expired) -> true;
@@ -240,12 +250,14 @@ is_expiry(_) -> false.
 
 %% A self-signed cert is its own issuer, which covers self-signed leaves
 %% supplied as anchors.
-is_issuer(Cert, Anchor) ->
+is_issuer(#cert{otp = Cert}, #cert{otp = Anchor}) ->
     try
         public_key:pkix_is_issuer(Cert, Anchor)
     catch
         _:_ -> false
-    end.
+    end;
+is_issuer(_Undecodable, _Anchor) ->
+    false.
 
 %%====================================================================
 %% Key usage
@@ -257,7 +269,7 @@ is_issuer(Cert, Anchor) ->
 %% listed among the trust anchors was trusted as it is, so is taken as
 %% configured.
 verify_usage(Leaf, Role, Anchors) ->
-    case lists:member(Leaf, Anchors) of
+    case lists:keymember(Leaf, #cert.der, Anchors) of
         true -> ok;
         false -> verify_usage(Role, leaf_extensions(Leaf))
     end.
