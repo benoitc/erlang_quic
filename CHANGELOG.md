@@ -10,6 +10,11 @@ All notable changes to this project will be documented in this file.
   many such packets delayed those of its live connections. A listener
   that has just started may send about 30000 more, so the clients of a
   restarted server still learn of it at once (RFC 9000 Section 10.3.3).
+- `max_connections` counts connections. It used to count their connection
+  IDs and take two for a connection, but a connection has more once its
+  handshake is done: a server refused clients at two thirds of the limit,
+  and earlier with clients that take more connection IDs. This also held
+  for the limit of 1024 on a distribution listener.
 
 ## [3.4.0] - 2026-12-13
 

@@ -199,9 +199,10 @@
     %% Pid -> Connection ID, for the connections this listener started,
     %% so an exit deletes by key instead of scanning `connections'
     cid_index :: ets:tid(),
-    %% The connections this listener started whose client address is not
-    %% yet validated
-    unvalidated :: ets:tid(),
+    %% The server's connections whose client address is not yet validated,
+    %% and the others, one row each: `connections' has a row per
+    %% connection ID
+    counted :: {Unvalidated :: ets:tid(), Validated :: ets:tid()},
     max_unvalidated = ?DEFAULT_MAX_UNVALIDATED_CONNECTIONS :: non_neg_integer() | infinity,
     tickets_table :: ets:tid(),
     %% Whether this listener owns the ETS tables (false in pool mode)
@@ -464,7 +465,7 @@ handle_continue(discover_manager, {Socket, SocketState, Backend, Opts, Preferred
     ALPNList = maps:get(alpn, Opts, [<<"h3">>]),
     ConnHandler = maps:get(connection_handler, Opts, undefined),
 
-    {ConnTab, TicketTab, Unvalidated, IndexOpts, OwnsTables} = get_tables(Opts),
+    {ConnTab, TicketTab, Counted, IndexOpts, OwnsTables} = get_tables(Opts),
 
     %% Get actual port and bound address
     ActualPort = get_socket_port(Socket, SocketState, Backend),
@@ -499,7 +500,7 @@ handle_continue(discover_manager, {Socket, SocketState, Backend, Opts, Preferred
         },
         connections = ConnTab,
         cid_index = ets:new(quic_cid_index, [bag, private | IndexOpts]),
-        unvalidated = Unvalidated,
+        counted = Counted,
         max_unvalidated = maps:get(
             max_unvalidated_connections, Opts, ?DEFAULT_MAX_UNVALIDATED_CONNECTIONS
         ),
@@ -683,8 +684,11 @@ handle_cast({retire_cid, CID}, #listener_state{connections = Conns, cid_index = 
         [] -> ok
     end,
     {noreply, State};
-handle_cast({address_validated, ConnPid}, #listener_state{unvalidated = Unvalidated} = State) ->
-    ets:delete(Unvalidated, ConnPid),
+handle_cast(
+    {address_validated, ConnPid},
+    #listener_state{counted = {Unvalidated, ValidatedTab}} = State
+) ->
+    ets:insert(ValidatedTab, ets:take(Unvalidated, ConnPid)),
     {noreply, State};
 handle_cast(_Msg, State) ->
     {noreply, State}.
@@ -1029,7 +1033,7 @@ recv_drops() ->
 terminate(_Reason, #listener_state{
     connections = ConnTab,
     cid_index = Index,
-    unvalidated = Unvalidated,
+    counted = Counted,
     tickets_table = TicketTab,
     owns_tables = OwnsTables,
     socket_state = SocketState,
@@ -1052,7 +1056,7 @@ terminate(_Reason, #listener_state{
             safe_delete_table(ConnTab),
             safe_delete_table(TicketTab);
         false ->
-            quic_listener_manager:delete_routes(Index, ConnTab, Unvalidated)
+            quic_listener_manager:delete_routes(Index, ConnTab, Counted)
     end,
     ok;
 terminate(_Reason, _) ->
@@ -1167,33 +1171,37 @@ add_cid(CID, ConnPid, #listener_state{connections = Conns, cid_index = Index}) -
 
 %% Remove all CIDs associated with this connection
 cleanup_connection(Pid, #listener_state{
-    connections = Conns, cid_index = Index, unvalidated = Unvalidated
+    connections = Conns,
+    cid_index = Index,
+    counted = {Unvalidated, ValidatedTab}
 }) ->
     ets:delete(Unvalidated, Pid),
+    ets:delete(ValidatedTab, Pid),
     lists:foreach(fun({_, CID}) -> ets:delete_object(Conns, {CID, Pid}) end, ets:take(Index, Pid)).
 
 %% Use provided ETS table or create new one for connection tracking
 %% When using pool mode, the supervisor is in the options, query it for the
 %% table manager and get the table from it.
-%% Returns {ConnTab, TicketTab, Unvalidated, IndexOpts, OwnsTable} where
-%% OwnsTable indicates if this listener should delete the tables on
-%% terminate. In pool mode the listeners share the unvalidated count, as
-%% they share the routing table max_connections is read from.
+%% Returns {ConnTab, TicketTab, {Unvalidated, Validated}, IndexOpts,
+%% OwnsTable} where OwnsTable indicates if this listener should delete the
+%% tables on terminate. In pool mode the listeners share the connection
+%% counts, so the limits hold for the whole server.
 %% In pool mode the manager inherits the listener's CID index, so it can
 %% remove the listener's routes when the listener is killed.
 get_tables(#{supervisor := SupPid}) ->
     Children = supervisor:which_children(SupPid),
     {quic_listener_manager, ManagerPid, _, _} = lists:keyfind(quic_listener_manager, 1, Children),
-    {ok, {ConnTab, TicketTab, Unvalidated}} = quic_listener_manager:get_tables(ManagerPid),
+    {ok, {ConnTab, TicketTab, Counted}} = quic_listener_manager:get_tables(ManagerPid),
     % Pool mode - don't own tables
-    {ConnTab, TicketTab, Unvalidated, [quic_listener_manager:cid_index_heir(ManagerPid)], false};
+    {ConnTab, TicketTab, Counted, [quic_listener_manager:cid_index_heir(ManagerPid)], false};
 get_tables(_) ->
     ConnTab = ets:new(quic_connections, [set, protected]),
     %% Public: the connections store the tickets they issue here.
     TicketTab = ets:new(quic_tickets, [set, public]),
     Unvalidated = ets:new(quic_unvalidated, [set, private]),
+    Validated = ets:new(quic_validated, [set, private]),
     % Standalone mode - own tables
-    {ConnTab, TicketTab, Unvalidated, [], true}.
+    {ConnTab, TicketTab, {Unvalidated, Validated}, [], true}.
 
 handle_packet(Packet, RemoteAddr, #listener_state{dcid_len = DCIDLen} = State) ->
     case parse_packet_header(Packet, DCIDLen) of
@@ -1409,26 +1417,24 @@ spawn_with_limit(Validated, OrigDCID, RetrySCID, Packet, DCID, Version, RemoteAd
     end.
 
 %% Optional cap on concurrent connections (`max_connections' option,
-%% default `infinity'). The routing table holds the DCID + server CID
-%% pair per connection, so size div 2 approximates the connection count.
-%% A client with a validated address competes only with the other
+%% default `infinity'). A client with a validated address competes only with the other
 %% validated connections, so connections that never validate cannot
 %% hold the cap.
 connection_limit_reached(Validated, #listener_state{
-    connections = Conns, unvalidated = Unvalidated, opts = Opts
+    counted = {Unvalidated, ValidatedTab}, opts = Opts
 }) ->
     case maps:get(max_connections, Opts, infinity) of
         infinity ->
             false;
         Max when is_integer(Max), Validated ->
-            (ets:info(Conns, size) div 2) - ets:info(Unvalidated, size) >= Max;
+            ets:info(ValidatedTab, size) >= Max;
         Max when is_integer(Max) ->
-            (ets:info(Conns, size) div 2) >= Max
+            ets:info(ValidatedTab, size) + ets:info(Unvalidated, size) >= Max
     end.
 
 unvalidated_limit_reached(#listener_state{max_unvalidated = infinity}) ->
     false;
-unvalidated_limit_reached(#listener_state{unvalidated = Unvalidated, max_unvalidated = Max}) ->
+unvalidated_limit_reached(#listener_state{counted = {Unvalidated, _}, max_unvalidated = Max}) ->
     ets:info(Unvalidated, size) >= Max.
 
 create_connection_unconditional(
@@ -1525,10 +1531,13 @@ create_connection_unconditional(
             %% Register connection ID
             add_cid(DCID, ConnPid, State),
             add_cid(ServerCID, ConnPid, State),
-            case Validated of
-                true -> ok;
-                false -> ets:insert(State#listener_state.unvalidated, {ConnPid})
-            end,
+            {Unvalidated, ValidatedTab} = State#listener_state.counted,
+            CountTab =
+                case Validated of
+                    true -> ValidatedTab;
+                    false -> Unvalidated
+                end,
+            ets:insert(CountTab, {ConnPid}),
 
             %% The handler runs before the connection sees the packet, so
             %% ownership has moved before the handshake can complete.
