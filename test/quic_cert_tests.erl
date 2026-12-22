@@ -198,6 +198,49 @@ cross_signed_expired_root_test_() ->
             )}
     ].
 
+%% The certificates a peer sends are searched for one an anchor issued.
+%% More than a chain can hold is allowed, since servers send extra ones
+%% above it, but not any number of them.
+long_chain_test_() ->
+    Kroot = gen_key(),
+    Kleaf = gen_key(),
+    Root = mint("Root", "Root", Kroot, Kroot, valid, ca),
+    Leaf = mint("leaf.test", "Root", Kleaf, Kroot, valid, leaf),
+    Extra = fun(N) -> [mint("Extra", "Extra", Kleaf, Kleaf, valid, ca) || _ <- lists:seq(1, N)] end,
+    TooLong = {error, {bad_cert, max_path_length_reached}},
+    [
+        {"31 unrelated certificates above the leaf are skipped", [
+            ?_assertEqual(ok, quic_cert:validate_server(Leaf, Extra(31), [Root], undefined)),
+            ?_assertEqual(ok, quic_cert:validate_client(Leaf, Extra(31), [Root]))
+        ]},
+        {"one more is refused", [
+            ?_assertEqual(TooLong, quic_cert:validate_server(Leaf, Extra(32), [Root], undefined)),
+            ?_assertEqual(TooLong, quic_cert:validate_client(Leaf, Extra(32), [Root]))
+        ]}
+    ].
+
+%% Every certificate here is expired and names both anchors as its issuer.
+validated_paths_are_bounded_test() ->
+    K = gen_key(),
+    Root = fun() -> mint("Root", "Root", K, K, valid, ca) end,
+    [Top | Rest] = [mint("Root", "Root", K, K, expired, ca) || _ <- lists:seq(1, 32)],
+    ?assertEqual(
+        {{error, {bad_cert, cert_expired}}, 32},
+        counting_validations(fun() -> quic_cert:validate_client(Top, Rest, [Root(), Root()]) end)
+    ).
+
+counting_validations(Fun) ->
+    MFA = {public_key, pkix_path_validation, 3},
+    {module, public_key} = code:ensure_loaded(public_key),
+    1 = erlang:trace_pattern(MFA, true, [call_count]),
+    try
+        Result = Fun(),
+        {call_count, N} = erlang:trace_info(MFA, call_count),
+        {Result, N}
+    after
+        erlang:trace_pattern(MFA, false, [call_count])
+    end.
+
 %%====================================================================
 %% End-to-end client behaviour
 %%====================================================================
