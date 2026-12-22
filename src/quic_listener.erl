@@ -349,26 +349,19 @@ init({Port, Opts}) ->
     %% Default: gen_udp for backwards compatibility
     Backend = maps:get(socket_backend, Opts, gen_udp),
 
-    case
-        {
-            validate_reset_secret(Opts),
-            validate_lb_config(Opts),
-            validate_address_validation(Opts),
-            validate_datagram_filter(Opts),
-            Backend
-        }
-    of
-        {{error, Reason}, _, _, _, _} ->
+    Checks = [
+        quic_cert:check_client_auth(Opts),
+        validate_reset_secret(Opts),
+        validate_lb_config(Opts),
+        validate_address_validation(Opts),
+        validate_datagram_filter(Opts)
+    ],
+    case {[Reason || {error, Reason} <- Checks], Backend} of
+        {[Reason | _], _} ->
             {stop, Reason};
-        {ok, {error, Reason}, _, _, _} ->
-            {stop, Reason};
-        {ok, ok, {error, Reason}, _, _} ->
-            {stop, Reason};
-        {ok, ok, ok, {error, Reason}, _} ->
-            {stop, Reason};
-        {ok, ok, ok, ok, socket} ->
+        {[], socket} ->
             report_port(init_socket_backend(Port, Opts), Opts);
-        {ok, ok, ok, ok, gen_udp} ->
+        {[], gen_udp} ->
             report_port(init_genudp_backend(Port, Opts), Opts)
     end.
 

@@ -232,6 +232,14 @@ All notable changes to this project will be documented in this file.
   set, and `keyCertSign` when it has a Key Usage. A pinned end-entity
   certificate authenticates itself only (RFC 5280 Sections 4.2.1.3
   and 4.2.1.9).
+- A server refuses to start with a `verify` other than `true`, `false`,
+  `verify_peer`, `verify_none` or `none`, with
+  `{error, {bad_option, verify}}`.
+  A misspelled value counted as `false`, so the server asked clients for
+  no certificate. It also refuses `fail_if_no_peer_cert`, the name `ssl`
+  has for `require_client_cert`, which it used to ignore. A listener
+  started without `quic:start_server/3` now has its client certificate
+  options checked too.
 
 ## [3.4.0] - 2026-12-13
 

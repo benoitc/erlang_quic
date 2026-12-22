@@ -86,10 +86,13 @@ requests_client_cert(Opts) ->
         {Verify, _} -> lists:member(Verify, [true, verify_peer])
     end.
 
-%% @doc Check, where a server starts, that a listener asking for client
-%% certificates has trust anchors to check them against. Without
-%% `cacerts' or `cacertfile' every client certificate would be checked
-%% against the OS store, so any publicly issued one would authenticate.
+%% @doc Check, where a server starts, the options that decide about client
+%% certificates. A value that is not one of those documented would ask for
+%% none, and so would `fail_if_no_peer_cert', which is `ssl''s name for
+%% `require_client_cert'. A listener asking for client certificates also
+%% needs trust anchors to check them against: without `cacerts' or
+%% `cacertfile' every client certificate would be checked against the OS
+%% store, so any publicly issued one would authenticate.
 -spec check_client_auth(map()) -> ok | {error, term()}.
 check_client_auth(Opts) ->
     Anchors =
@@ -97,10 +100,21 @@ check_client_auth(Opts) ->
             [_ | _] -> true;
             _ -> maps:get(cacertfile, Opts, undefined) =/= undefined
         end,
-    case {maps:get(require_client_cert, Opts, false), requests_client_cert(Opts), Anchors} of
-        {Require, _, _} when not is_boolean(Require) -> {error, {bad_option, require_client_cert}};
-        {_, true, false} -> {error, client_auth_needs_cacerts};
-        _ -> ok
+    Known = lists:member(
+        maps:get(verify, Opts, false), [true, false, verify_peer, verify_none, none]
+    ),
+    case {Opts, maps:get(fail_if_no_peer_cert, Opts, false)} of
+        {#{verify := _}, _} when not Known ->
+            {error, {bad_option, verify}};
+        {#{require_client_cert := Require}, _} when not is_boolean(Require) ->
+            {error, {bad_option, require_client_cert}};
+        {_, false} ->
+            case requests_client_cert(Opts) andalso not Anchors of
+                true -> {error, client_auth_needs_cacerts};
+                false -> ok
+            end;
+        {_, _} ->
+            {error, {bad_option, {fail_if_no_peer_cert, use_require_client_cert}}}
     end.
 
 %% @doc Turn a `cacertfile' option into the DER `cacerts' the rest of the

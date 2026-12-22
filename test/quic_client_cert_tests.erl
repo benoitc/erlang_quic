@@ -611,6 +611,55 @@ client_auth_without_cacerts_fails_at_start_test() ->
         quic:start_server(no_cacerts_server, 0, Base#{require_client_cert => yes, cacerts => [Cert]})
     ).
 
+%% An option that would leave client certificates unchecked is refused
+%% whichever way the server is started.
+unusable_client_auth_options_fail_at_start_test_() ->
+    ensure_started(),
+    {Cert, Key} = quic_test_echo_server:cert_and_key(),
+    Base = #{cert => Cert, key => Key, cacerts => [Cert], alpn => [<<"h3">>]},
+    BadVerify = {bad_option, verify},
+    BadFail = {bad_option, {fail_if_no_peer_cert, use_require_client_cert}},
+    [
+        {lists:flatten(io_lib:format("~p", [Extra])), fun() ->
+            Opts = maps:merge(Base, Extra),
+            Name = bad_client_auth_server,
+            ?assertEqual({error, Reason}, quic:start_server(Name, 0, Opts)),
+            ?assertEqual({error, Reason}, quic:start_server(Name, 0, Opts#{pool_size => 2})),
+            ?assertEqual({error, Reason}, quic_h3:start_server(Name, 0, #{quic_opts => Opts})),
+            ?assertEqual({error, Reason}, quic_listener:start(0, Opts)),
+            ?assertError(Reason, quic:server_spec(Name, 0, Opts))
+        end}
+     || {Extra, Reason} <- [
+            {#{verify => peer}, BadVerify},
+            {#{verify => "verify_peer"}, BadVerify},
+            {#{verify => undefined}, BadVerify},
+            {#{verify => peer, require_client_cert => true}, BadVerify},
+            {#{fail_if_no_peer_cert => true}, BadFail},
+            {#{verify => verify_peer, fail_if_no_peer_cert => true}, BadFail}
+        ]
+    ].
+
+usable_client_auth_options_start_test_() ->
+    ensure_started(),
+    {Cert, Key} = quic_test_echo_server:cert_and_key(),
+    Base = #{cert => Cert, key => Key, cacerts => [Cert], alpn => [<<"h3">>]},
+    [
+        {lists:flatten(io_lib:format("~p", [Extra])), fun() ->
+            Name = client_auth_server,
+            {ok, _} = quic:start_server(Name, 0, maps:merge(Base, Extra)),
+            ?assertEqual(ok, quic:stop_server(Name))
+        end}
+     || Extra <- [
+            #{},
+            #{verify => true},
+            #{verify => false},
+            #{verify => verify_peer},
+            #{verify => verify_none},
+            #{verify => none},
+            #{fail_if_no_peer_cert => false}
+        ]
+    ].
+
 %% A resumed connection skips the certificate exchange: with a ticket
 %% from an authenticated connection, a client without a certificate
 %% comes up, where a full handshake without one is refused.
