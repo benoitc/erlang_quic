@@ -225,6 +225,29 @@ bound_cid_can_be_retired_test() ->
     {ok, Pool2, CID, _Seq} = quic_cid:bind_peer_cid(Pool1, path_a, ?PEER_SCID),
     ?assertEqual({ok, 1}, drop_pool(quic_cid:retire_peer(Pool2, CID))).
 
+%% RFC 9000 Section 5.1.2: with twice the limit of retirements still
+%% unacknowledged no path is given a CID, and one more acknowledgement
+%% makes room. A retired current CID is replaced all the same.
+no_binding_at_the_retire_limit_test() ->
+    {ok, P1, []} = quic_cid:add_peer_cid(peer_pool(), 1, 0, <<1:64>>, undefined),
+    P2 = lists:foldl(
+        fun(Seq, P) ->
+            {ok, PA, []} = quic_cid:add_peer_cid(P, Seq, 0, <<Seq:64>>, undefined),
+            {ok, PB, CID, Seq} = quic_cid:bind_peer_cid(PA, {path, Seq}, <<1:64>>),
+            {ok, PC, Seq} = quic_cid:retire_peer(PB, CID),
+            PC
+        end,
+        element(2, quic_cid:retire_peer(P1, ?PEER_SCID)),
+        [2, 3, 4]
+    ),
+    {ok, P3, []} = quic_cid:add_peer_cid(P2, 5, 0, <<5:64>>, undefined),
+    ?assertEqual(none, quic_cid:bind_peer_cid(P3, path_a, <<1:64>>)),
+    ?assertEqual(not_found, quic_cid:fresh_dcid(P3, <<1:64>>)),
+    ?assertEqual({ok, <<5:64>>}, quic_cid:replacement_for_retired_dcid(P3, ?PEER_SCID)),
+    P4 = quic_cid:prune_retired_peer(P3, [2]),
+    ?assertEqual({ok, <<5:64>>}, quic_cid:fresh_dcid(P4, <<1:64>>)),
+    ?assertMatch({ok, _, <<5:64>>, 5}, quic_cid:bind_peer_cid(P4, path_a, <<1:64>>)).
+
 %%====================================================================
 %% Choosing a destination CID
 %%====================================================================
