@@ -265,8 +265,15 @@ unproxy(_Source, _Datagram) -> drop.
 per_backend(Test) ->
     [
         {atom_to_list(Backend), {timeout, 30, fun() -> Test(Backend) end}}
-     || Backend <- [gen_udp, socket]
+     || Backend <- backends()
     ].
+
+%% A listener on the socket backend needs Linux.
+backends() ->
+    case os:type() of
+        {unix, linux} -> [gen_udp, socket];
+        _ -> [gen_udp]
+    end.
 
 with_server(Backend, Extra, Fun) ->
     {ok, _} = application:ensure_all_started(quic),
