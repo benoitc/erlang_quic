@@ -367,7 +367,23 @@ probe_leaves_what_does_not_fit_held_test() ->
     ?assertNotEqual([], held(S2)),
     ?assertEqual(Frames, Sent ++ held(S2)).
 
-%% A limit a newer one replaced is not what the probe resends.
+%% The probe takes what fits from the head of the held frames. The rest
+%% is checked for superseded limits, about 10 reductions a frame, and is
+%% neither packed into packets nor held again frame by frame, about 75.
+probe_does_not_pack_every_held_frame_test() ->
+    Probe = fun(N) ->
+        S = holding(N, in_flight(?FLIGHT)),
+        {Cost, S1} = reductions(fun() ->
+            quic_connection:handle_pto_timeout(S#state{pto_space = app})
+        end),
+        [Sent, [ping]] = [strip_immediate_ack(Fs) || Fs <- sent_frames(S1)],
+        ?assertNotEqual([], held(S1)),
+        ?assertEqual(held(S), Sent ++ held(S1)),
+        Cost
+    end,
+    Short = Probe(2000),
+    ?assert(Probe(16000) - Short =< 14000 * 30).
+
 probe_does_not_resend_a_superseded_limit_test() ->
     Old = 1000,
     S0 = in_flight(?FLIGHT, [{max_data, Old}]),

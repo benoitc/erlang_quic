@@ -35,6 +35,8 @@ All notable changes to this project will be documented in this file.
   used to take all of them out, pack them into packets and put them
   back when the window had no room, so a packet of ACK frames could
   keep a connection with many frames waiting busy for a second.
+- A PTO probe takes only the waiting control frames that fit it. It
+  used to pack all of them.
 
 ## [3.5.0] - 2026-12-29
 
