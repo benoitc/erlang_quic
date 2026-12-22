@@ -29,6 +29,8 @@ All notable changes to this project will be documented in this file.
 - A handshake refused because of what the peer sent, such as an ALPN
   protocol the server does not serve, no longer writes crash reports to
   the error log. It is logged at debug level.
+- A listener refuses a new connection when the node is at its process
+  limit. It used to crash, which closed all of its connections.
 
 ## [3.4.0] - 2026-12-13
 

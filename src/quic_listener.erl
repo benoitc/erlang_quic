@@ -1535,7 +1535,7 @@ create_connection_unconditional(
     },
 
     ?LOG_DEBUG(#{what => creating_connection, dcid => DCID}, ?QUIC_LOG_META),
-    case quic_connection:start_server(maps:merge(Opts, ConnOpts)) of
+    case start_connection(maps:merge(Opts, ConnOpts)) of
         {ok, ConnPid} ->
             ?LOG_DEBUG(#{what => connection_created, conn_pid => ConnPid}, ?QUIC_LOG_META),
 
@@ -1583,10 +1583,23 @@ create_connection_unconditional(
                     send_refusal(?QUIC_INTERNAL_ERROR, Packet, DCID, Version, RemoteAddr, State),
                     {error, connection_handler_error}
             end;
+        {error, system_limit} ->
+            ?LOG_DEBUG(#{what => process_limit_reached}, ?QUIC_LOG_META),
+            send_refusal(?QUIC_CONNECTION_REFUSED, Packet, DCID, Version, RemoteAddr, State),
+            {error, system_limit};
         {error, Reason} ->
             ?LOG_WARNING(#{what => start_connection_failed, reason => Reason}, ?QUIC_LOG_META),
             send_refusal(?QUIC_INTERNAL_ERROR, Packet, DCID, Version, RemoteAddr, State),
             {error, Reason}
+    end.
+
+%% At the process limit the spawn raises instead of returning an error.
+%% The listener carries every connection it started, so it must not crash.
+start_connection(Opts) ->
+    try
+        quic_connection:start_server(Opts)
+    catch
+        error:system_limit -> {error, system_limit}
     end.
 
 assign_owner(undefined, _ConnPid, _DCID) ->
