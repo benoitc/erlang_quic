@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- A listener refuses a new connection when the node is at its process
+  limit. It used to crash, which closed all of its connections.
+
 ## [3.4.0] - 2026-12-13
 
 ### Added
