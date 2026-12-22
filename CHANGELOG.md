@@ -82,6 +82,10 @@ All notable changes to this project will be documented in this file.
   incomplete request (RFC 9114 Section 4.1), and one that ends inside its
   first varint closes the connection with H3_FRAME_ERROR (Section 7.1).
   A client resets its half of such a stream.
+- An HTTP/3 connection process crashed on a priority, in a `priority`
+  header field or a PRIORITY_UPDATE frame (RFC 9218 Section 4), that was
+  not valid UTF-8. A member that is not understood is now skipped whatever
+  its bytes, and the other members of the priority still apply.
 
 ## [3.4.0] - 2026-12-13
 
