@@ -241,6 +241,56 @@ counting_validations(Fun) ->
         erlang:trace_pattern(MFA, false, [call_count])
     end.
 
+%% A CA that changes its key keeps its name, and `cacerts' then holds
+%% both certificates. The one listed first must not decide for the other.
+same_name_anchors_test_() ->
+    Ec = {namedCurve, secp256r1},
+    Rsa = {rsa, 2048, 65537},
+    [
+        {lists:flatten(io_lib:format("~p and ~p", [KeyA, KeyB])), same_name_anchors(KeyA, KeyB)}
+     || {KeyA, KeyB} <- [{Ec, Ec}, {Rsa, Rsa}, {Ec, Rsa}]
+    ].
+
+same_name_anchors(KeyA, KeyB) ->
+    [A, B] = [public_key:pkix_test_root_cert("Site CA", [{key, K}]) || K <- [KeyA, KeyB]],
+    #{cert := DerA} = A,
+    #{cert := DerB} = B,
+    [
+        [
+            ?_assertEqual(ok, quic_cert:validate_client(Leaf, Chain, Anchors)),
+            ?_assertEqual(ok, quic_cert:validate_server(Leaf, Chain, Anchors, undefined))
+        ]
+     || Root <- [A, B],
+        Anchors <- [[DerA, DerB], [DerB, DerA]],
+        {Leaf, Chain} <- issued_by(Root)
+    ].
+
+%% A leaf the root issued, sent alone, with the root, and one under an
+%% intermediate.
+issued_by(#{cert := RootDer} = Root) ->
+    Key = {key, {namedCurve, secp256r1}},
+    Direct = public_key:pkix_test_data(#{root => Root, intermediates => [], peer => [Key]}),
+    Below = public_key:pkix_test_data(#{root => Root, intermediates => [[Key]], peer => [Key]}),
+    Leaf = proplists:get_value(cert, Direct),
+    Intermediates = proplists:get_value(cacerts, Below) -- [RootDer],
+    [{Leaf, []}, {Leaf, [RootDer]}, {proplists:get_value(cert, Below), Intermediates}].
+
+same_name_anchors_reason_test_() ->
+    [K1, K2, K3, Kleaf] = [gen_key() || _ <- lists:seq(1, 4)],
+    [R1, R2] = [mint("Root", "Root", K, K, valid, ca) || K <- [K1, K2]],
+    Validate = fun(Leaf, Anchors) -> quic_cert:validate_client(Leaf, [], Anchors) end,
+    Forged = mint("leaf.test", "Root", Kleaf, K3, valid, leaf),
+    Expired = mint("leaf.test", "Root", Kleaf, K2, expired, leaf),
+    R1expired = mint("Root", "Root", K1, K1, expired, ca),
+    Good = mint("leaf.test", "Root", Kleaf, K2, valid, leaf),
+    [
+        {"no anchor's key made the signature",
+            ?_assertEqual({error, {bad_cert, invalid_signature}}, Validate(Forged, [R1, R2]))},
+        {"an expired leaf is reported as expired",
+            ?_assertEqual({error, {bad_cert, cert_expired}}, Validate(Expired, [R1, R2]))},
+        {"the old anchor has expired", ?_assertEqual(ok, Validate(Good, [R1expired, R2]))}
+    ].
+
 %%====================================================================
 %% End-to-end client behaviour
 %%====================================================================

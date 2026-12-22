@@ -37,6 +37,10 @@ All notable changes to this project will be documented in this file.
   handshake, and checking a very long chain against many trust anchors
   took seconds of CPU. Extra certificates above the path, which some
   servers send, are still skipped.
+- Two trust anchors with the same name both work. A CA that changes its
+  key keeps its name, and during the change `cacerts` holds both of its
+  certificates; only the one listed first was tried, so peers with a
+  certificate from the other were refused.
 
 ## [3.4.0] - 2026-12-13
 
