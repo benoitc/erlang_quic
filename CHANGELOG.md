@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Transport parameters this library does not know are ignored, as
+  RFC 9000 Section 7.4.2 asks. They were kept for as long as the
+  connection lived, which for a peer that sent thousands of them came to
+  about 1 MB. `quic:get_peer_transport_params/1` and the
+  `transport_params` of the `connected` event no longer hold
+  `{unknown, Id}` keys. One sent twice still closes the connection.
+
 ## [3.4.0] - 2026-12-13
 
 ### Added
