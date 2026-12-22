@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- A connection whose handshake fails with a TLS alert this side sends
+  exits with `{shutdown, {tls_alert, Reason}}` instead of
+  `{tls_alert, Reason}`. This only concerns a process that monitors the
+  connection, or is linked to it and traps exits: the owner still gets
+  `{closed, {tls_alert, Reason}}`. An internal error keeps the old form.
+
 ### Fixed
 - A listener limits how many stateless resets it sends, to 5000 a second.
   It used to answer every packet for a connection it does not know, and
@@ -19,6 +26,9 @@ All notable changes to this project will be documented in this file.
   The server used to accept it for any number of connections during its
   lifetime. A client that sends one again gets a Retry, as one without a
   token does (RFC 9000 Section 8.1.4).
+- A handshake refused because of what the peer sent, such as an ALPN
+  protocol the server does not serve, no longer writes crash reports to
+  the error log. It is logged at debug level.
 
 ## [3.4.0] - 2026-12-13
 

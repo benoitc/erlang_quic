@@ -70,7 +70,7 @@ connect_and_await_close(Alpn) ->
         {ok, Conn} = quic:connect(<<"127.0.0.1">>, maps:get(port, Server), Opts, self()),
         receive
             {quic, Conn, {closed, Reason}} -> Reason;
-            {'EXIT', Conn, {tls_alert, _} = Reason} -> Reason
+            {'EXIT', Conn, {shutdown, {tls_alert, _} = Reason}} -> Reason
         after ?WAIT_MS -> timeout
         end
     after

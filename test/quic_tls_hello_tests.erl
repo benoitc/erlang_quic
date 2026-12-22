@@ -266,7 +266,7 @@ bad_binder_keeps_ticket_test() ->
         Size = byte_size(CH) - 1,
         <<Head:Size/binary, Last>> = CH,
         Bad = <<Head/binary, (Last bxor 1)>>,
-        ?assertExit({tls_alert, decrypt_error}, server_after(Bad, Tab)),
+        ?assertExit({shutdown, {tls_alert, decrypt_error}}, server_after(Bad, Tab)),
         ?assertMatch({ok, _}, quic_ticket:lookup_issued(Tab, Id)),
         S = server_after(CH, Tab),
         ?assertMatch(#{identity := Id}, (S#state.hs)#hs.selected_psk),

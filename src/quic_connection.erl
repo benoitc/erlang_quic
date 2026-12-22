@@ -14200,7 +14200,16 @@ alert_and_exit(AlertCode, State, Reason) ->
     _ = flush_socket_batch(Sent),
     %% The owner need not be linked to or monitoring this process.
     notify_owner({closed, {tls_alert, Reason}}, State),
-    exit({tls_alert, Reason}).
+    ?LOG_DEBUG(
+        #{what => tls_alert_sent, reason => Reason, role => (State#state.cfg)#conn_cfg.role},
+        ?QUIC_LOG_META
+    ),
+    exit(alert_exit_reason(AlertCode, Reason)).
+
+%% The peer's input caused every alert but internal_error, so OTP logs
+%% no crash report for it.
+alert_exit_reason(?TLS_ALERT_INTERNAL_ERROR, Reason) -> {tls_alert, Reason};
+alert_exit_reason(_AlertCode, Reason) -> {shutdown, {tls_alert, Reason}}.
 
 %% verify_data is exactly the handshake hash length (RFC 9846 Section 4.5.3).
 finished_verify_data(Body, Cipher) ->
