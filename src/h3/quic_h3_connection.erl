@@ -347,11 +347,11 @@
     defer_requests = false :: boolean(),
     deferred_requests = [] :: [{stream_id(), binary(), binary(), quic_qpack:headers()}],
     %% Same option: bytes of streams a stream_type_handler would see,
-    %% held until SETTINGS and replayed in arrival order. held_streams
-    %% names them, held_data is newest first, held_bytes bounds it by
-    %% max_buffered_body.
-    held_streams = #{} :: #{stream_id() => true},
-    held_data = [] :: [{stream_id(), binary(), boolean()}],
+    %% held until SETTINGS and replayed in arrival order. held_streams has
+    %% each stream's pieces, newest first, numbered from held_seq across
+    %% the streams; held_bytes bounds them by max_buffered_body.
+    held_streams = #{} :: #{stream_id() => [{pos_integer(), binary(), boolean()}]},
+    held_seq = 0 :: non_neg_integer(),
     held_bytes = 0 :: non_neg_integer(),
     %% Option stream_reset_final_size: a claimed stream's reset reaches the
     %% owner with its final size.
@@ -3650,7 +3650,7 @@ replay_held_pushes(PushId, #state{held_streams = Held} = State) when map_size(He
         Buffer =:= Pending,
         is_map_key(Id, Held)
     ],
-    Data = lists:reverse([E || {Id, _, _} = E <- State#state.held_data, lists:member(Id, Ids)]),
+    Data = in_arrival_order(maps:with(Ids, Held)),
     replay_held(Data, lists:foldl(fun drop_held_stream/2, State, Ids));
 replay_held_pushes(_PushId, State) ->
     {ok, State}.
@@ -3881,25 +3881,28 @@ live_requests(Q, #state{streams = Streams}) ->
 %% WebTransport draft-17 §7.1: stream headers depend on the draft the
 %% client's SETTINGS select, so the streams wait for them. A push stream
 %% waits the same way for its PUSH_PROMISE.
-hold_stream_data(StreamId, Data, Fin, #state{held_bytes = Bytes} = State) ->
+hold_stream_data(StreamId, Data, Fin, State) ->
+    #state{held_streams = Held, held_seq = Last, held_bytes = Bytes} = State,
     case Bytes + charge(Data) > State#state.max_buffered_body of
         true ->
             {error, {connection_error, ?H3_EXCESSIVE_LOAD, <<"held stream data over the limit">>},
                 State};
         false ->
+            Seq = Last + 1,
+            Chunks = [{Seq, Data, Fin} | maps:get(StreamId, Held, [])],
             {ok, State#state{
-                held_streams = (State#state.held_streams)#{StreamId => true},
-                held_data = [{StreamId, Data, Fin} | State#state.held_data],
+                held_streams = Held#{StreamId => Chunks},
+                held_seq = Seq,
                 held_bytes = Bytes + charge(Data)
             }}
     end.
 
-replay_held_streams(#state{held_data = []} = State) ->
-    {ok, State};
-replay_held_streams(#state{held_data = Held} = State) ->
-    replay_held(lists:reverse(Held), State#state{
-        held_streams = #{}, held_data = [], held_bytes = 0
-    }).
+replay_held_streams(#state{held_streams = Held} = State) ->
+    replay_held(in_arrival_order(Held), State#state{held_streams = #{}, held_bytes = 0}).
+
+in_arrival_order(Held) ->
+    Chunks = [{Seq, Id, Data, Fin} || {Id, L} <- maps:to_list(Held), {Seq, Data, Fin} <- L],
+    [{Id, Data, Fin} || {_Seq, Id, Data, Fin} <- lists:keysort(1, Chunks)].
 
 replay_held([], State) ->
     {ok, State};
@@ -3910,15 +3913,14 @@ replay_held([{StreamId, Data, Fin} | Rest], State) ->
     end.
 
 %% A held stream the peer resets is dropped before anyone saw it.
-drop_held_stream(StreamId, #state{held_streams = Held} = State) when is_map_key(StreamId, Held) ->
-    Kept = [E || {Id, _, _} = E <- State#state.held_data, Id =/= StreamId],
-    State#state{
-        held_streams = maps:remove(StreamId, Held),
-        held_data = Kept,
-        held_bytes = lists:sum([charge(D) || {_, D, _} <- Kept])
-    };
-drop_held_stream(_StreamId, State) ->
-    State.
+drop_held_stream(StreamId, #state{held_streams = Held, held_bytes = Bytes} = State) ->
+    case maps:take(StreamId, Held) of
+        {Chunks, Rest} ->
+            Dropped = lists:sum([charge(Data) || {_Seq, Data, _Fin} <- Chunks]),
+            State#state{held_streams = Rest, held_bytes = Bytes - Dropped};
+        error ->
+            State
+    end.
 
 %% HEADERS carrying the FIN end the body as well (a GET, HEAD, 204 or
 %% 304), so the reader gets the same empty fin-marked delivery a bare FIN
@@ -6151,7 +6153,6 @@ close_with(Reason, State) ->
         close_reason = Reason,
         deferred_requests = [],
         held_streams = #{},
-        held_data = [],
         held_bytes = 0
     }}.
 
