@@ -281,6 +281,52 @@ data_stream_buffered_once_named_test() ->
     gen_statem:stop(Ctrl),
     Conn ! stop.
 
+%% A peer has 16 data streams. Before its cookie is checked a 17th
+%% stream closes the connection, whatever it carries: each stream costs
+%% an entry, and one that ends hands its stream credit back.
+early_streams_over_bound_stop_test_() ->
+    [?_test(early_streams_over_bound_stop(Data)) || Data <- [<<1>>, <<>>]].
+
+early_streams_over_bound_stop(Data) ->
+    {Conn, Ctrl} = handshaking_controller(),
+    MRef = erlang:monitor(process, Ctrl),
+    early_streams(Ctrl, Conn, ?QUIC_DIST_DATA_STREAMS, Data),
+    ?assertEqual(handshaking, current_state(Ctrl)),
+    Ctrl ! {quic, Conn, {stream_data, 2 + 4 * ?QUIC_DIST_DATA_STREAMS, Data, true}},
+    ?assertEqual(normal, down_reason(MRef)),
+    Conn ! stop.
+
+%% More data on a stream already seen is not another stream.
+early_streams_at_bound_take_more_data_test() ->
+    {Conn, Ctrl} = handshaking_controller(),
+    early_streams(Ctrl, Conn, ?QUIC_DIST_DATA_STREAMS, <<1>>),
+    early_streams(Ctrl, Conn, ?QUIC_DIST_DATA_STREAMS, <<1>>),
+    ?assertEqual(handshaking, current_state(Ctrl)),
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
+early_streams_are_not_counted_after_cookie_check_test() ->
+    {Conn, Ctrl} = handshaking_controller(),
+    {ok, _} = quic_dist_controller:get_address(Ctrl, 'b@host'),
+    early_streams(Ctrl, Conn, 4 * ?QUIC_DIST_DATA_STREAMS, <<1>>),
+    ?assertEqual(handshaking, current_state(Ctrl)),
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
+%% A dialing controller does not count them: its connection grants the
+%% peer no further streams until the handshake completes.
+dialing_early_streams_are_not_counted_test() ->
+    {Conn, Ctrl} = dialing_controller(),
+    early_streams(Ctrl, Conn, 4 * ?QUIC_DIST_DATA_STREAMS, <<1>>),
+    ?assertEqual(handshaking, current_state(Ctrl)),
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
+%% N unidirectional streams of the peer, each with Data and FIN.
+early_streams(Ctrl, Conn, N, Data) ->
+    [Ctrl ! {quic, Conn, {stream_data, 2 + 4 * I, Data, true}} || I <- lists:seq(0, N - 1)],
+    ok.
+
 %% An `auth_callback' names the peer at its name message, before its
 %% cookie is checked: the bound holds until dist_util asks for the address.
 data_stream_over_bound_after_claim_stops_test() ->

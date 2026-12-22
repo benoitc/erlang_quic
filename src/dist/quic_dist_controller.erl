@@ -1917,18 +1917,23 @@ handle_stream_data(StreamId, Data, _StateName, State) ->
     buffer_stream_data(StreamId, Data, State).
 
 %% Until dist_util has checked the peer's cookie the accepting side
-%% buffers at most 64 KiB and closes past it. The dialing side never
-%% closes: its legitimate peer may send as soon as it is up. Its bound is
-%% the connection window, which the dial holds at 64 KiB until the
-%% handshake completes (hold_credit in quic_dist:connect_to_node/8).
+%% buffers at most 64 KiB, on at most as many streams as a peer has data
+%% streams, and closes past either. The dialing side never closes: its
+%% legitimate peer may send as soon as it is up. Its bound is the
+%% connection window, which the dial holds at 64 KiB until the handshake
+%% completes (hold_credit in quic_dist:connect_to_node/8).
 early_stream_data(StreamId, Data, #state{pending_data_buffers = Buffers} = State) ->
-    case
-        before_cookie_check(State) andalso
-            buffered_bytes(Buffers) + byte_size(Data) > ?QUIC_DIST_HANDSHAKE_BUFFER_MAX
-    of
+    case before_cookie_check(State) andalso over_handshake_bound(StreamId, Data, Buffers) of
         true -> handshake_buffer_exceeded(State);
         false -> buffer_stream_data(StreamId, Data, State)
     end.
+
+over_handshake_bound(StreamId, _Data, Buffers) when
+    not is_map_key(StreamId, Buffers), map_size(Buffers) >= ?QUIC_DIST_DATA_STREAMS
+->
+    true;
+over_handshake_bound(_StreamId, Data, Buffers) ->
+    buffered_bytes(Buffers) + byte_size(Data) > ?QUIC_DIST_HANDSHAKE_BUFFER_MAX.
 
 release_handshake_credit(#state{role = client, conn = Conn}) ->
     quic_connection:release_credit(Conn);

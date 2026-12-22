@@ -250,6 +250,10 @@ All notable changes to this project will be documented in this file.
   nothing more until its handshake completes; the configured window
   applies from then on. An accepting node with an `auth_callback` that
   names the peer now keeps its 64 KiB limit until the cookie check too.
+- An accepting distribution node set no limit on the number of streams
+  a peer could send on before its cookie had been checked, only on their
+  bytes. It now closes the connection when data arrives on more than the
+  16 data streams a node uses.
 
 ## [3.4.0] - 2026-12-13
 
