@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- An HTTP/3 request was accepted with a `:method` that is not a token
+  (RFC 9110 Section 9.1), with a space or a tab in `:path`, `:authority`
+  or `host`, or with several `host` fields of different values (RFC 9114
+  Section 4.3.1). It is now malformed, as Section 4.1.2 requires: a server
+  resets the stream with H3_MESSAGE_ERROR, and `quic_h3:request/2,3`
+  returns `{error, {invalid_field, Name, Value}}` without sending it. The
+  `:authority` and `host` of a CONNECT request are checked like those of
+  any other. So is the request in a PUSH_PROMISE a client receives: it
+  closes the connection with H3_MESSAGE_ERROR on a malformed one.
+
 ## [3.4.0] - 2026-12-13
 
 ### Added
