@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- A ClientHello whose `pre_shared_key` extension does not have one
+  binder for each identity is refused with `illegal_parameter`
+  (RFC 9846 Section 4.3.11). The counts were not compared.
+
 ## [3.4.0] - 2026-12-13
 
 ### Added

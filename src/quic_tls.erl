@@ -1458,8 +1458,13 @@ parse_pre_shared_key_ext(
         BindersData:BindersLen/binary>>
 ) ->
     case {parse_psk_identities(IdentitiesData, []), parse_psk_binders(BindersData, [])} of
-        {{ok, [_ | _] = Identities}, {ok, [_ | _] = Binders}} ->
+        {{ok, [_ | _] = Identities}, {ok, [_ | _] = Binders}} when
+            length(Identities) =:= length(Binders)
+        ->
             {ok, #{identities => Identities, binders => Binders}};
+        {{ok, [_ | _]}, {ok, [_ | _]}} ->
+            %% There is one binder for each identity.
+            {error, illegal_parameter};
         _ ->
             error
     end;
@@ -1568,6 +1573,7 @@ decode_extensions([{Key, Type, Parse, Default} | Rest], ExtMap, Acc) ->
         {ok, Data} ->
             case Parse(Data) of
                 {ok, Value} -> decode_extensions(Rest, ExtMap, Acc#{Key => Value});
+                {error, _} = Error -> Error;
                 error -> {error, decode_error}
             end
     end.

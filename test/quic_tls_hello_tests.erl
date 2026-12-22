@@ -381,6 +381,26 @@ client_hello_pre_shared_key_not_last_test() ->
         server_close(map_exts(fun(Exts) -> [lists:last(Exts) | lists:droplast(Exts)] end, CH))
     ).
 
+%% RFC 9846 Section 4.3.11: one binder for each identity.
+client_hello_psk_binder_count_test_() ->
+    Psks = fun(Identities, Binders) ->
+        Ids = iolist_to_binary([<<2:16, "id", 0:32>> || _ <- lists:seq(1, Identities)]),
+        Bs = iolist_to_binary([<<32, 0:256>> || _ <- lists:seq(1, Binders)]),
+        Data = <<(byte_size(Ids)):16, Ids/binary, (byte_size(Bs)):16, Bs/binary>>,
+        CH = client_hello(#{external_psk => {<<"id">>, <<"this-is-a-32-byte-test-secret!!!">>}}),
+        set_ext(?EXT_PRE_SHARED_KEY, Data, CH)
+    end,
+    Refused = {tls_alert, ?TLS_ALERT_ILLEGAL_PARAMETER},
+    <<_Type, _Len:24, TwoOfEach/binary>> = Psks(2, 2),
+    [
+        ?_assertEqual(Refused, server_close(Psks(2, 1))),
+        ?_assertEqual(Refused, server_close(Psks(1, 2))),
+        ?_assertMatch(
+            {ok, #{pre_shared_key := #{identities := [_, _], binders := [_, _]}}},
+            quic_tls:parse_client_hello(TwoOfEach)
+        )
+    ].
+
 server_hello_malformed_extension_test_() ->
     Malformed = [
         {server_hello(), fun(M) -> append_to_ext(?EXT_KEY_SHARE, <<0>>, M) end},
