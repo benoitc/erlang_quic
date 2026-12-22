@@ -407,9 +407,13 @@ Start an HTTP/3 server.
 |--------|------|----------|-------------|
 | `cert` | binary | Yes | DER-encoded certificate |
 | `key` | term | Yes | Private key |
+| `verify` | atom or boolean | No | `verify_peer` or `true` asks the client for a certificate and validates one it sends; a client without one is still accepted. Needs `cacerts` or `cacertfile`, or the start fails with `client_auth_needs_cacerts`. Default `false` |
+| `require_client_cert` | boolean | No | Ask for a client certificate and refuse a client that sends none. Needs `cacerts` or `cacertfile` too. Default `false` |
+| `cacerts` | [binary()] | No | CA certificates (DER) to check client certificates against |
+| `cacertfile` | file path | No | PEM file holding those CA certificates, read once at start |
 | `handler` | fun/5 or module | No | Request handler |
 | `settings` | map | No | HTTP/3 settings |
-| `quic_opts` | map | No | Additional QUIC options |
+| `quic_opts` | map | No | Additional QUIC options; an option given here wins over the same one above |
 | `defer_requests_until_settings` | boolean | No | Hold each request, and each stream a `stream_type_handler` would see, until the client's SETTINGS arrive, so `get_peer_settings/1` is a map in the handler. What is held counts against `max_buffered_body`. WebTransport draft-17 requires it. Default `false` |
 
 The handler can be:

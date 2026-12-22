@@ -255,6 +255,14 @@ All notable changes to this project will be documented in this file.
 - `quic:peercert/1` returns the client's certificate on a resumed
   connection. It returned `{error, no_peercert}`, so a server could not
   tell who the client was.
+- `quic_h3:start_server/3` ignored `verify` and `require_client_cert` given
+  next to `cert`, `key` and `cacerts`, and started without asking clients
+  for a certificate. A server configured that way accepted every client.
+  Both options now take effect, as they already did inside `quic_opts`,
+  which still wins when an option is given in both places. A server that
+  sets either without `cacerts` or `cacertfile` no longer starts and
+  returns `{error, client_auth_needs_cacerts}`.
+  `fail_if_no_peer_cert` there is refused, as in `quic:start_server/3`.
 
 ## [3.4.0] - 2026-12-13
 
