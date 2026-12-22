@@ -687,6 +687,9 @@
     %% Both connection ID pools and both active_connection_id_limits
     %% (RFC 9000 Section 5.1), owned by quic_cid.
     cid_pool_state = #cid_pool_state{} :: quic_cid:pool(),
+    %% Replacements issued for retired CIDs since cid_reissue_timer was armed
+    cid_reissued = 0 :: non_neg_integer(),
+    cid_reissue_timer :: reference() | undefined,
 
     %% PMTU Discovery (RFC 8899)
     pmtu_state :: #pmtu_state{} | undefined,

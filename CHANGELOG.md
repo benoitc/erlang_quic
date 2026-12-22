@@ -179,6 +179,13 @@ All notable changes to this project will be documented in this file.
   stream was open. A long-lived connection was in the end closed with
   FLOW_CONTROL_ERROR "recv buffer overflow" while it buffered nothing.
   The data is now dropped and no longer counted.
+- A peer that retired each new connection ID as soon as it was issued
+  got a replacement for every RETIRE_CONNECTION_ID frame, hundreds from
+  one packet, each sent in a packet of its own. A connection now
+  replaces at most 32 retired connection IDs per second and issues the
+  rest when the second is over (RFC 9000 Section 5.1.1). A peer that
+  retires all eight of its connection IDs at once still gets eight new
+  ones at once.
 
 ## [3.4.0] - 2026-12-13
 

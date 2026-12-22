@@ -73,6 +73,11 @@
 %% past this many the rest go unanswered.
 -define(MAX_PATH_RESPONSES, 64).
 
+%% Replacements issued for retired connection IDs per interval: four full
+%% rotations of what the peer may hold.
+-define(CID_REISSUE_BURST, 32).
+-define(CID_REISSUE_INTERVAL_MS, 1000).
+
 %% Delay from connected to the one-off fullsweep of the handshake garbage.
 -define(SETTLE_GC_MS, 5000).
 
@@ -2660,6 +2665,16 @@ handle_common_event(
         _ -> {keep_state, State1}
     end;
 handle_common_event(info, {timeout, _StaleRef, credit_retry}, _StateName, State) ->
+    {keep_state, State};
+handle_common_event(
+    info, {timeout, Ref, cid_reissue}, StateName, #state{cid_reissue_timer = Ref} = State
+) ->
+    State1 = State#state{cid_reissue_timer = undefined, cid_reissued = 0},
+    case StateName of
+        connected -> {keep_state, flush_event(replace_retired_cids(State1), event)};
+        _ -> {keep_state, State1}
+    end;
+handle_common_event(info, {timeout, _StaleRef, cid_reissue}, _StateName, State) ->
     {keep_state, State};
 handle_common_event(info, {timeout, _StaleRef, disconnect_check}, _StateName, State) ->
     %% Stale disconnect timer (ref doesn't match or wrong state)
@@ -17751,6 +17766,22 @@ send_retire_connection_ids(SeqNums, State) ->
 issue_new_connection_ids(#state{cid_pool_state = Pool} = State) ->
     issue_cids(quic_cid:replenish_needed(Pool), State).
 
+%% Replace retired CIDs (RFC 9000 Section 5.1.1), at most ?CID_REISSUE_BURST
+%% per ?CID_REISSUE_INTERVAL_MS. The timer issues what was held back.
+replace_retired_cids(#state{cid_pool_state = Pool, cid_reissued = Used} = State) ->
+    case quic_cid:replenish_needed(Pool) of
+        0 ->
+            State;
+        Needed ->
+            N = min(Needed, max(0, ?CID_REISSUE_BURST - Used)),
+            arm_cid_reissue_timer(issue_cids(N, State#state{cid_reissued = Used + N}))
+    end.
+
+arm_cid_reissue_timer(#state{cid_reissue_timer = undefined} = State) ->
+    State#state{cid_reissue_timer = start_timer(?CID_REISSUE_INTERVAL_MS, cid_reissue)};
+arm_cid_reissue_timer(State) ->
+    State.
+
 %% Issue N CIDs, then register each with the listener before advertising it,
 %% so the peer can use one as a Destination CID the moment the frame lands.
 %% Reversed, routing would not recognise it yet.
@@ -18206,8 +18237,7 @@ handle_retire_connection_id(SeqNum, #state{cid_pool_state = Pool} = State) ->
                     undefined -> ok;
                     _ -> maybe_retire_cid(RetiredCID, State)
                 end,
-            %% Replenish the peer's usable CID supply after a retirement.
-            issue_new_connection_ids(State#state{cid_pool_state = NewPool})
+            replace_retired_cids(State#state{cid_pool_state = NewPool})
     end.
 
 %%====================================================================
