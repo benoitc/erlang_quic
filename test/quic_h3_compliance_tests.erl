@@ -2688,6 +2688,51 @@ raw_frame(Type, Payload) ->
 %% Theme G: PRIORITY_UPDATE strict frame parsing (RFC 9218 §7)
 %%====================================================================
 
+%% A member that is not understood is skipped, whatever its bytes.
+priority_that_is_not_utf8_is_ignored_test() ->
+    Values = [
+        {<<"a ", 204, 130, 226>>, {3, false}},
+        {<<" ", 255, 254, " ">>, {3, false}},
+        {<<"u=5, ", 255, ", i">>, {5, true}},
+        {<<"\tu=5 , i\t">>, {5, true}},
+        {<<" , ">>, {3, false}}
+    ],
+    [
+        begin
+            State = make_test_state(#{
+                role => server, quic_conn => fake_quic_conn(), streams => #{0 => #h3_stream{id = 0}}
+            }),
+            {ok, State1} = quic_h3_connection:handle_priority_update_frame(
+                <<0, Value/binary>>, State
+            ),
+            #h3_stream{urgency = U, incremental = I} = quic_h3_connection:test_stream(0, State1),
+            ?assertEqual({Value, Expected}, {Value, {U, I}})
+        end
+     || {Value, Expected} <- Values
+    ].
+
+priority_header_that_is_not_utf8_is_ignored_test_() ->
+    [
+        ?_assertMatch(
+            {ok, #h3_stream{urgency = 3, incremental = false}},
+            quic_h3_connection:update_stream_with_headers(
+                First ++ [{<<"priority">>, <<"a ", 204, 130, 226>>}],
+                #h3_stream{id = 0},
+                Role,
+                make_test_state(#{role => Role})
+            )
+        )
+     || {Role, First} <- [
+            {server, [
+                {<<":method">>, <<"GET">>},
+                {<<":scheme">>, <<"https">>},
+                {<<":authority">>, <<"a">>},
+                {<<":path">>, <<"/">>}
+            ]},
+            {client, [{<<":status">>, <<"200">>}]}
+        ]
+    ].
+
 %% Empty PRIORITY_UPDATE payload (no varint) is a frame-level error.
 priority_update_empty_payload_rejected_test() ->
     State = make_test_state(#{role => server}),

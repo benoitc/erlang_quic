@@ -4404,8 +4404,7 @@ parse_priority_header(Value) ->
 parse_priority_params([], Urgency, Incremental) ->
     {Urgency, Incremental};
 parse_priority_params([Param | Rest], Urgency, Incremental) ->
-    Trimmed = string:trim(Param),
-    case Trimmed of
+    case trim_ows(Param) of
         <<"u=", UBin/binary>> ->
             try binary_to_integer(UBin) of
                 U when is_integer(U), U >= 0, U =< 7 ->
@@ -4428,6 +4427,21 @@ parse_priority_params([Param | Rest], Urgency, Incremental) ->
             %% Unknown parameter - ignore per RFC 9218
             parse_priority_params(Rest, Urgency, Incremental)
     end.
+
+%% RFC 9110 Section 5.6.3 whitespace. The peer's bytes need not be UTF-8,
+%% which string:trim/1 fails on.
+trim_ows(<<C, Rest/binary>>) when C =:= $\s; C =:= $\t ->
+    trim_ows(Rest);
+trim_ows(Bin) ->
+    trim_trailing_ows(Bin, byte_size(Bin)).
+
+trim_trailing_ows(Bin, Size) when Size > 0 ->
+    case binary:at(Bin, Size - 1) of
+        C when C =:= $\s; C =:= $\t -> trim_trailing_ows(Bin, Size - 1);
+        _ -> binary:part(Bin, 0, Size)
+    end;
+trim_trailing_ows(_Bin, 0) ->
+    <<>>.
 
 -ifdef(TEST).
 %% Legacy test entry point; production code always has the error code.
