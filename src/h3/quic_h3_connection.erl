@@ -2748,10 +2748,23 @@ validate_and_deliver_push_response(StreamId, PushId, Decoded, Fin, Owner, Receiv
     Headers = plain_fields(Decoded),
     case validate_push_response_headers(Headers) of
         {ok, Status} ->
-            Owner ! {quic_h3, self(), {push_response, PushId, Status, Decoded}},
-            deliver_push_response_finalize(
-                StreamId, PushId, Status, Headers, Fin, Owner, Received, State
-            );
+            Stream = push_stream_with_state(StreamId, Received, PushId, expecting_headers),
+            case count_interim(Headers, Stream#h3_stream{status = Status}, State) of
+                {ok, Stream1} ->
+                    Owner ! {quic_h3, self(), {push_response, PushId, Status, Decoded}},
+                    deliver_push_response_finalize(
+                        StreamId,
+                        PushId,
+                        Status,
+                        Headers,
+                        Fin,
+                        Owner,
+                        Received#{PushId => Stream1},
+                        State
+                    );
+                too_large ->
+                    fail_push(StreamId, PushId, ?H3_EXCESSIVE_LOAD, State)
+            end;
         {error, _Reason} ->
             fail_push(StreamId, PushId, ?H3_MESSAGE_ERROR, State)
     end.
@@ -3768,11 +3781,18 @@ process_decoded_headers(StreamId, Decoded, Fin, Stream, Owner, Role, State1) ->
     Headers = plain_fields(Decoded),
     case headers_with_content(update_stream_with_headers(Headers, Stream, Role, State1), Fin) of
         {ok, Stream1} ->
-            %% Apply RFC 9218 priority to underlying QUIC stream
-            apply_stream_priority(StreamId, Stream1, State1),
-            Stream2 = finalize_stream_state(Stream1, Fin, Role),
-            State2 = notify_headers_received(StreamId, Decoded, Stream2, Owner, Role, State1),
-            end_body_with_headers(StreamId, Fin, Stream2, State2);
+            case count_interim(Headers, Stream1, State1) of
+                {ok, Stream2} ->
+                    %% Apply RFC 9218 priority to underlying QUIC stream
+                    apply_stream_priority(StreamId, Stream2, State1),
+                    Stream3 = finalize_stream_state(Stream2, Fin, Role),
+                    State2 = notify_headers_received(
+                        StreamId, Decoded, Stream3, Owner, Role, State1
+                    ),
+                    end_body_with_headers(StreamId, Fin, Stream3, State2);
+                too_large ->
+                    {error, {stream_reset, StreamId, ?H3_EXCESSIVE_LOAD}}
+            end;
         {error, {invalid_field, _Field, _Value}} ->
             %% Malformed header field - stream reset (RFC 9114 Section 4.1.2)
             {error, {stream_reset, StreamId, ?H3_MESSAGE_ERROR}};
@@ -3780,6 +3800,20 @@ process_decoded_headers(StreamId, Decoded, Fin, Stream, Owner, Role, State1) ->
             %% Other header validation error - stream reset
             {error, {stream_reset, StreamId, ?H3_MESSAGE_ERROR}}
     end.
+
+%% Interim responses carry no body to earn flow control credit with, so
+%% what one request may bring of them is bounded on its own. One response
+%% within our field section limit always fits.
+count_interim(Headers, #h3_stream{status = Status, interim_size = Size0} = Stream, State) when
+    is_integer(Status), Status < 200
+->
+    Size = Size0 + calculate_field_section_size(Headers),
+    case Size =< max(?H3_MAX_INTERIM_SIZE, State#state.local_max_field_section_size) of
+        true -> {ok, Stream#h3_stream{interim_size = Size}};
+        false -> too_large
+    end;
+count_interim(_Headers, Stream, _State) ->
+    {ok, Stream}.
 
 %% HEADERS that end the stream leave no room for the content a
 %% Content-Length promised.

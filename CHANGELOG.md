@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- An HTTP/3 client took any number of interim (1xx) responses for one
+  request, each delivered to the connection owner, also with
+  `flow_control => manual`, which holds back only the body. It now takes
+  up to 1 MiB of them per request, sized as in RFC 9114 Section 4.2.2, or
+  `max_field_section_size` when that is larger. That is some 25,000
+  responses with a status alone. Past it the request is reset with
+  H3_EXCESSIVE_LOAD, and a pushed response is cancelled.
+
 ## [3.4.0] - 2026-12-13
 
 ### Added
