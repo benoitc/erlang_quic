@@ -185,7 +185,9 @@ make_state(Overrides) ->
         request_handlers => #{},
         unread_streams => #{},
         ending_claims => #{},
-        sweep_claims_at => 128
+        sweep_claims_at => 128,
+        control_await => 0,
+        encoder_await => 0
     },
     Merged = maps:merge(Default, Overrides),
     %% Build the state tuple in the same order as the record definition
@@ -228,4 +230,5 @@ make_state(Overrides) ->
         maps:get(streams_wanted, Merged), maps:get(no_content_ended, Merged),
         maps:get(answered_unread, Merged), maps:get(request_handlers, Merged),
         maps:get(unread_streams, Merged), maps:get(ending_claims, Merged),
-        maps:get(sweep_claims_at, Merged)}.
+        maps:get(sweep_claims_at, Merged), maps:get(control_await, Merged),
+        maps:get(encoder_await, Merged)}.

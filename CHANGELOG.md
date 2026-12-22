@@ -89,12 +89,18 @@ All notable changes to this project will be documented in this file.
 - With `defer_requests_until_settings`, and on a client waiting for a
   PUSH_PROMISE, a reset of one held stream took time in proportion to
   everything the connection held. It now depends on that stream alone.
+- An HTTP/3 frame, or a QPACK encoder stream instruction, that arrived in
+  many small pieces was copied and parsed again for each of them, so its
+  cost grew with the square of its size. It is now parsed when complete:
+  how a stream is cut into STREAM frames carries no meaning (RFC 9000
+  Section 2.2).
 - A HEADERS frame that arrived in several pieces counted against
   `max_buffered_body` until it was complete, so with a small limit, or
   with request bodies filling it, a request was reset or accepted
-  depending on how its packets were cut. On the control stream the
-  connection was closed. Partial frames now have room of their own, as
-  much as `max_field_section_size`, and count only past it.
+  depending on how its packets were cut (RFC 9000 Section 2.2). On the
+  control stream the connection was closed. Partial frames now have room
+  of their own, as much as `max_field_section_size`, and count only past
+  it.
 
 ## [3.4.0] - 2026-12-13
 

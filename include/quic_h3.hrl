@@ -185,7 +185,11 @@
 
     %% The code of the peer's STOP_SENDING, which QUIC answered with a
     %% reset: nothing more can be sent on the stream.
-    stopped :: non_neg_integer() | undefined
+    stopped :: non_neg_integer() | undefined,
+
+    %% Bytes the partial frame kept for the stream is complete at, 0 when
+    %% there is none or its length is not in yet.
+    frame_await = 0 :: non_neg_integer()
 }).
 
 %%====================================================================

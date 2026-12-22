@@ -546,8 +546,8 @@ no_content_ended_streams_are_remembered_and_bounded_test() ->
         {error, unknown_stream},
         quic_h3_connection:do_send_trailers(1000, [{<<"x">>, <<"1">>}], State1)
     ),
-    %% no_content_ended, five #state fields before the last
-    {Ended, Order} = element(tuple_size(State1) - 5, State1),
+    %% no_content_ended, seven #state fields before the last
+    {Ended, Order} = element(tuple_size(State1) - 7, State1),
     ?assertEqual({128, 128}, {sets:size(Ended), queue:len(Order)}).
 
 %% A cancelled stream is unknown again, though its response ended it.
@@ -4001,7 +4001,9 @@ make_test_state(Overrides) ->
         request_handlers => #{},
         unread_streams => #{},
         ending_claims => #{},
-        sweep_claims_at => 128
+        sweep_claims_at => 128,
+        control_await => 0,
+        encoder_await => 0
     },
     Merged = maps:merge(Default, Overrides),
     %% Build the state tuple in the same order as the record definition
@@ -4042,7 +4044,8 @@ make_test_state(Overrides) ->
         maps:get(streams_wanted, Merged), maps:get(no_content_ended, Merged),
         maps:get(answered_unread, Merged), maps:get(request_handlers, Merged),
         maps:get(unread_streams, Merged), maps:get(ending_claims, Merged),
-        maps:get(sweep_claims_at, Merged)}.
+        maps:get(sweep_claims_at, Merged), maps:get(control_await, Merged),
+        maps:get(encoder_await, Merged)}.
 
 %%====================================================================
 %% WT_STREAM placement (draft-ietf-webtrans-http3-17 §4.3)
@@ -4481,6 +4484,150 @@ blocked_request(RIC) ->
 %% Insert With Literal Name, value "v".
 insert_literal(Name) ->
     <<2#010:3, (byte_size(Name)):5, Name/binary, 1, $v>>.
+
+%%====================================================================
+%% A frame or instruction that arrives in many pieces
+%%====================================================================
+
+%% Each is looked at when its length is known and when it is complete, not
+%% for every piece.
+frame_in_many_pieces_is_parsed_when_complete_test_() ->
+    Value = binary:copy(<<"~">>, 3000),
+    Response = response_frame(200, [{<<"x">>, Value}]),
+    Push = #h3_stream{id = 3, type = push, state = open},
+    [
+        {"request", fun() ->
+            Frame = request_frame(<<"GET">>, <<"/">>, [{<<"x">>, Value}]),
+            flush_owner_events(),
+            State0 = make_test_state(#{role => server, quic_conn => fake_quic_conn()}),
+            {Parsed, State} = in_pieces({quic_h3_frame, decode_streaming, 2}, 0, Frame, State0),
+            ?assertMatch([{request, 0, <<"GET">>, _, _}], owner_events()),
+            ?assert(Parsed < 10),
+            ?assertEqual(#{}, stream_buffers(State))
+        end},
+        {"push", fun() ->
+            State0 = make_test_state(#{
+                role => client, quic_conn => fake_quic_conn(), received_pushes => #{0 => Push}
+            }),
+            flush_owner_events(),
+            {Parsed, State} = in_pieces({quic_h3_frame, decode_streaming, 2}, 3, Response, State0),
+            ?assertMatch([{push_response, 0, 200, _}], owner_events()),
+            ?assert(Parsed < 10),
+            ?assertEqual(#{}, stream_buffers(State))
+        end},
+        {"control", fun() ->
+            %% a reserved frame type, then MAX_PUSH_ID 7
+            Unknown = <<16#21, (quic_varint:encode(3000))/binary, Value/binary>>,
+            Frames = <<Unknown/binary, (quic_h3_frame:encode_max_push_id(7))/binary>>,
+            State0 = make_test_state(#{
+                role => server,
+                quic_conn => self(),
+                peer_control_stream => 2,
+                peer_settings => #{},
+                settings_received => true
+            }),
+            {Parsed, State} = in_pieces({quic_h3_frame, decode, 1}, 2, Frames, State0),
+            ?assert(Parsed < 15),
+            ?assertEqual(#{2 => <<>>}, stream_buffers(State))
+        end},
+        {"encoder stream", fun() ->
+            Insert = <<2#010:3, 1:5, "x", 127, (qpack_int(3000 - 127))/binary, Value/binary>>,
+            {Parsed, State} = in_pieces(
+                {quic_qpack, process_encoder_instructions, 2}, 2, Insert, blocking_state(#{})
+            ),
+            ?assert(Parsed < 10),
+            {ok, _} = quic_h3_connection:handle_stream_data(0, blocked_request(1), true, State),
+            ?assertMatch([{request, 0, <<"GET">>, _, _}], owner_events())
+        end}
+    ].
+
+%% HEADERS that came in pieces and then block: what is behind them is read
+%% once they decode, though it is shorter than they were.
+short_data_behind_blocked_headers_in_pieces_test() ->
+    Data = quic_h3_frame:encode_data(<<"a">>),
+    lists:foreach(
+        fun({State0, Encoder, StreamId, Frames, Expected}) ->
+            {_, State1} = in_pieces({quic_h3_frame, decode_streaming, 2}, StreamId, Frames, State0),
+            flush_owner_events(),
+            {ok, _} = quic_h3_connection:handle_stream_data(
+                Encoder, insert_literal(<<"x-a">>), false, State1
+            ),
+            ?assertEqual(Expected, lists:last(owner_events()))
+        end,
+        [
+            {
+                push_blocking_state(#{}),
+                7,
+                11,
+                <<1, 5, (blocked_response(1))/binary, Data/binary>>,
+                {push_data, 5, <<"a">>, false}
+            },
+            {
+                blocking_state(#{
+                    local_max_blocked_streams => 1,
+                    quic_conn => fake_quic_conn(),
+                    stream_handlers => #{0 => {self(), make_ref()}}
+                }),
+                2,
+                0,
+                <<(blocked_request(1))/binary, Data/binary>>,
+                {data, 0, <<"a">>, false}
+            }
+        ]
+    ).
+
+%% The start of a frame at the end of a large delivery is kept without the
+%% rest of it.
+kept_rest_does_not_hold_its_delivery_test() ->
+    Large = <<16#21, (quic_varint:encode(100000))/binary, 0:800000>>,
+    Rest = <<16#21, (quic_varint:encode(1000))/binary, 0:4000>>,
+    Delivery = <<Large/binary, Rest/binary>>,
+    Server = #{
+        role => server,
+        quic_conn => fake_quic_conn(),
+        peer_control_stream => 2,
+        peer_settings => #{},
+        settings_received => true
+    },
+    Client = #{
+        role => client,
+        quic_conn => fake_quic_conn(),
+        received_pushes => #{0 => #h3_stream{id = 3, type = push, state = open}}
+    },
+    [
+        begin
+            {ok, State} = quic_h3_connection:handle_stream_data(
+                StreamId, Delivery, false, make_test_state(Overrides)
+            ),
+            #{StreamId := Kept} = stream_buffers(State),
+            ?assertEqual({StreamId, Rest}, {StreamId, Kept}),
+            ?assertEqual({StreamId, byte_size(Rest)}, {StreamId, binary:referenced_byte_size(Kept)})
+        end
+     || {StreamId, Overrides} <- [{0, Server}, {2, Server}, {3, Client}]
+    ].
+
+%% Feeds Data byte by byte; returns how often MFA was called meanwhile.
+in_pieces({Mod, _, _} = MFA, StreamId, Data, State0) ->
+    {module, Mod} = code:ensure_loaded(Mod),
+    1 = erlang:trace_pattern(MFA, true, [call_count]),
+    State = lists:foldl(
+        fun(Byte, S) ->
+            {ok, S1} = quic_h3_connection:handle_stream_data(StreamId, <<Byte>>, false, S),
+            S1
+        end,
+        State0,
+        binary_to_list(Data)
+    ),
+    {call_count, Count} = erlang:trace_info(MFA, call_count),
+    1 = erlang:trace_pattern(MFA, false, [call_count]),
+    {Count, State}.
+
+stream_buffers(State) ->
+    quic_h3_connection:test_stream_buffers(State).
+
+%% The continuation bytes of a QPACK prefixed integer.
+qpack_int(N) when N < 128 -> <<N>>;
+qpack_int(N) -> <<1:1, (N rem 128):7, (qpack_int(N div 128))/binary>>.
 
 %%====================================================================
 %% Frames behind blocked HEADERS (RFC 9204 §2.1.2)
