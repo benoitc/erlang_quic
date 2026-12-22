@@ -133,6 +133,7 @@
     validate_request_headers/2,
     calculate_field_section_size/1,
     validate_outbound_headers/2,
+    validate_outbound_request_headers/2,
     cleanup_blocked_streams_on_goaway/2,
     process_push_stream_id/5,
     update_stream_with_headers/4,
@@ -4297,6 +4298,7 @@ do_update_stream_with_headers([], Stream, _SeenRegular) ->
 do_update_stream_with_headers([{<<$:, _/binary>>, _} | _], _Stream, true) ->
     throw({header_error, pseudo_header_after_regular});
 do_update_stream_with_headers([{<<":method">>, Value} | Rest], Stream, _SeenRegular) ->
+    validate_method_value(Value),
     IsConnect = (Value =:= <<"CONNECT">>),
     do_update_stream_with_headers(
         Rest, Stream#h3_stream{method = Value, is_connect = IsConnect}, false
@@ -4376,6 +4378,7 @@ validate_request_headers(
         {_, _, undefined} ->
             throw({header_error, {missing_pseudo_header, <<":authority">>}});
         _ ->
+            check_no_whitespace(<<":path">>, Path),
             validate_authority_and_host(Stream),
             ok
     end;
@@ -4393,9 +4396,8 @@ validate_request_headers(
     #h3_stream{method = <<"CONNECT">>, authority = undefined}, _ConnectEnabled
 ) ->
     throw({header_error, {missing_pseudo_header, <<":authority">>}});
-validate_request_headers(#h3_stream{method = <<"CONNECT">>}, _ConnectEnabled) ->
-    %% CONNECT request is valid
-    ok;
+validate_request_headers(#h3_stream{method = <<"CONNECT">>} = Stream, _ConnectEnabled) ->
+    validate_authority_and_host(Stream);
 %% Non-CONNECT must not carry :protocol (RFC 9220).
 validate_request_headers(#h3_stream{protocol = Protocol}, _ConnectEnabled) when
     Protocol =/= undefined
@@ -4420,6 +4422,40 @@ validate_request_headers(#h3_stream{method = Method} = Stream, _ConnectEnabled) 
     ok;
 validate_request_headers(_, _ConnectEnabled) ->
     ok.
+
+%% RFC 9110 §9.1: method = token.
+validate_method_value(Method) ->
+    case token_chars_ok(Method) of
+        true when Method =/= <<>> -> ok;
+        _ -> throw({header_error, {invalid_field, <<":method">>, Method}})
+    end.
+
+token_chars_ok(<<C, Rest/binary>>) when
+    C >= $A, C =< $Z;
+    C >= $a, C =< $z;
+    C >= $0, C =< $9;
+    C >= $#, C =< $';
+    C >= $^, C =< $`;
+    C =:= $!;
+    C =:= $*;
+    C =:= $+;
+    C =:= $-;
+    C =:= $.;
+    C =:= $|;
+    C =:= $~
+->
+    token_chars_ok(Rest);
+token_chars_ok(Rest) ->
+    Rest =:= <<>>.
+
+%% A space or a tab in one of these would split a request line. The rest of
+%% the RFC 3986 syntax is not checked. Other control characters are not
+%% valid in any field value and are refused already.
+check_no_whitespace(Name, Value) ->
+    case binary:match(Value, [<<" ">>, <<"\t">>]) of
+        nomatch -> ok;
+        _ -> throw({header_error, {invalid_field, Name, Value}})
+    end.
 
 %% RFC 9110 §4.2 / RFC 3986 §3.1: scheme must be ALPHA *(ALPHA / DIGIT / "+" /
 %% "-" / "."), HTTP/3 mandates lowercase. We require at least one lowercase
@@ -4451,26 +4487,30 @@ scheme_chars_ok(_) ->
 %% Caller has already ensured Path is a non-undefined, non-empty binary.
 validate_path_form(<<"OPTIONS">>, <<"*">>) ->
     ok;
-validate_path_form(_Method, <<$/, _/binary>>) ->
-    ok;
+validate_path_form(_Method, <<$/, _/binary>> = Path) ->
+    check_no_whitespace(<<":path">>, Path);
 validate_path_form(_Method, Path) ->
     throw({header_error, {invalid_field, <<":path">>, Path}}).
 
 validate_authority_and_host(#h3_stream{authority = Authority, headers = Headers}) ->
-    Host = lookup_host_header(Headers),
+    Hosts = [Value || {<<"host">>, Value} <- Headers],
     check_authority_value(Authority),
-    check_host_value(Host),
-    case {Authority, Host} of
-        {undefined, undefined} ->
+    lists:foreach(fun check_host_value/1, Hosts),
+    case {Authority, Hosts} of
+        {undefined, []} ->
             throw({header_error, {missing_pseudo_header, <<":authority">>}});
-        {undefined, _} ->
-            ok;
-        {_, undefined} ->
-            ok;
-        {Same, Same} ->
-            ok;
+        {undefined, [Host | Rest]} ->
+            check_same_host(Host, Rest);
         {_, _} ->
-            throw({header_error, {invalid_field, <<"host">>, Host}})
+            check_same_host(Authority, Hosts)
+    end.
+
+%% RFC 9114 §4.3.1: :authority and Host MUST contain the same value, which
+%% several Host fields cannot do unless they are equal too.
+check_same_host(Host, Hosts) ->
+    case [Other || Other <- Hosts, Other =/= Host] of
+        [] -> ok;
+        [Other | _] -> throw({header_error, {invalid_field, <<"host">>, Other}})
     end.
 
 %% RFC 9114 §4.3.1 / RFC 9110 §7.2: :authority, when present, MUST NOT be empty
@@ -4481,23 +4521,14 @@ check_authority_value(<<>>) ->
     throw({header_error, {invalid_field, <<":authority">>, <<>>}});
 check_authority_value(Value) ->
     case binary:match(Value, <<"@">>) of
-        nomatch -> ok;
+        nomatch -> check_no_whitespace(<<":authority">>, Value);
         _ -> throw({header_error, {invalid_field, <<":authority">>, Value}})
     end.
 
-check_host_value(undefined) ->
-    ok;
 check_host_value(<<>>) ->
     throw({header_error, {invalid_field, <<"host">>, <<>>}});
-check_host_value(_Value) ->
-    ok.
-
-lookup_host_header([]) ->
-    undefined;
-lookup_host_header([{<<"host">>, Value} | _]) ->
-    Value;
-lookup_host_header([_ | Rest]) ->
-    lookup_host_header(Rest).
+check_host_value(Value) ->
+    check_no_whitespace(<<"host">>, Value).
 
 %% Validate response pseudo-headers (client receiving responses - RFC 9114 §4.3.2).
 %% Rejects request pseudo-headers in responses, requires :status in 100..599.

@@ -2006,6 +2006,101 @@ host_matching_authority_accepted_test() ->
     ),
     ?assertMatch({ok, _}, Result).
 
+%% RFC 9110 Section 9.1, RFC 3986 Section 2 and RFC 9114 Section 4.3.1: what
+%% a request's pseudo-header fields and Host may hold, received or sent.
+request_pseudo_header_syntax_test_() ->
+    Get = #{<<":method">> => <<"GET">>, <<":authority">> => <<"a">>, <<":path">> => <<"/">>},
+    Valid = [
+        {#{<<":method">> => <<"M-SEARCH">>}, []},
+        {#{<<":method">> => <<"get!#$%&'*+-.^_`|~09">>}, []},
+        {#{<<":method">> => <<"OPTIONS">>, <<":path">> => <<"*">>}, []},
+        {#{<<":path">> => <<"/a%20b?q=[1]|\"c\"">>}, []},
+        {#{<<":path">> => <<"/", 16#C3, 16#A5>>}, []},
+        {#{<<":authority">> => <<"[::1]:443">>}, []},
+        {#{}, [<<"a">>]},
+        {#{}, [<<"a">>, <<"a">>]}
+    ],
+    Malformed = [
+        {<<":method">>, #{<<":method">> => <<"GET /x">>}, []},
+        {<<":method">>, #{<<":method">> => <<"GE\tT">>}, []},
+        {<<":method">>, #{<<":method">> => <<>>}, []},
+        {<<":method">>, #{<<":method">> => <<"G(T">>}, []},
+        {<<":method">>, #{<<":method">> => <<"G", 16#C3, "T">>}, []},
+        {<<":path">>, #{<<":path">> => <<"/a b">>}, []},
+        {<<":path">>, #{<<":path">> => <<"/a\tb">>}, []},
+        {<<":authority">>, #{<<":authority">> => <<"a b">>}, []},
+        {<<"host">>, #{}, [<<"a">>, <<"b">>]}
+    ],
+    [
+        ?_assertEqual({Pseudo, Hosts, ok, ok}, {
+            Pseudo, Hosts, received(Fields), sent(Fields)
+        })
+     || {Pseudo, Hosts} <- Valid, Fields <- [request_fields(maps:merge(Get, Pseudo), Hosts)]
+    ] ++
+        [
+            ?_assertMatch(
+                {{error, {invalid_field, Name, _}}, {error, {invalid_field, Name, _}}},
+                {received(Fields), sent(Fields)}
+            )
+         || {Name, Pseudo, Hosts} <- Malformed,
+            Fields <- [request_fields(maps:merge(Get, Pseudo), Hosts)]
+        ].
+
+%% Host fields that differ are refused without an :authority too.
+differing_host_fields_rejected_test() ->
+    Fields = [{<<":method">>, <<"GET">>}, {<<":scheme">>, <<"https">>}, {<<":path">>, <<"/">>}],
+    Hosts = fun(Values) -> Fields ++ [{<<"host">>, V} || V <- Values] end,
+    ?assertEqual(ok, received(Hosts([<<"a">>]))),
+    ?assertMatch({error, {invalid_field, <<"host">>, _}}, received(Hosts([<<"a">>, <<"b">>]))),
+    ?assertMatch({error, {invalid_field, <<"host">>, _}}, received(Hosts([<<"a b">>]))).
+
+connect_authority_syntax_test() ->
+    Connect = fun(Authority, More) ->
+        received([{<<":method">>, <<"CONNECT">>}, {<<":authority">>, Authority} | More])
+    end,
+    Extended = fun(Path) ->
+        [{<<":protocol">>, <<"websocket">>}, {<<":scheme">>, <<"https">>}, {<<":path">>, Path}]
+    end,
+    ?assertEqual(ok, Connect(<<"a:443">>, [])),
+    ?assertEqual(ok, Connect(<<"a">>, Extended(<<"/chat">>))),
+    ?assertEqual(ok, Connect(<<"a:443">>, [{<<"host">>, <<"a:443">>}])),
+    [
+        ?assertMatch(
+            {error, {invalid_field, <<"host">>, Host}},
+            Connect(<<"a:443">>, [{<<"host">>, Host}])
+        )
+     || Host <- [<<"b">>, <<"c d">>, <<>>]
+    ],
+    ?assertMatch({error, {invalid_field, <<":authority">>, _}}, Connect(<<"a b:443">>, [])),
+    ?assertMatch(
+        {error, {invalid_field, <<":path">>, _}}, Connect(<<"a">>, Extended(<<"/chat x">>))
+    ).
+
+promised_request_syntax_test() ->
+    Promised = fun(Path) ->
+        quic_h3_connection:validate_promised_request_headers(
+            request_fields(
+                #{<<":method">> => <<"GET">>, <<":authority">> => <<"a">>, <<":path">> => Path}, []
+            ),
+            make_test_state(#{role => client})
+        )
+    end,
+    ?assertEqual(ok, Promised(<<"/a">>)),
+    ?assertMatch({error, _}, Promised(<<"/a b">>)).
+
+request_fields(Pseudo, Hosts) ->
+    [{<<":scheme">>, <<"https">>} | maps:to_list(Pseudo)] ++ [{<<"host">>, H} || H <- Hosts].
+
+received(Fields) ->
+    State = make_test_state(#{role => server, local_connect_enabled => true}),
+    case quic_h3_connection:update_stream_with_headers(Fields, #h3_stream{id = 0}, server, State) of
+        {ok, _} -> ok;
+        {error, _} = Error -> Error
+    end.
+
+sent(Fields) ->
+    quic_h3_connection:validate_outbound_request_headers(Fields, make_test_state(#{})).
+
 host_mismatching_authority_rejected_test() ->
     Headers = [
         {<<":method">>, <<"GET">>},
