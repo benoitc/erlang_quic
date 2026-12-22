@@ -14,6 +14,7 @@
 
 -include_lib("public_key/include/public_key.hrl").
 
+-export([verify_hostname/2]).
 -export([validate_server/4, validate_client/3, cacerts_from_file/1, resolve_cacerts/1]).
 -export([not_after/1, requests_client_cert/1, check_client_auth/1, host_address/1, dns_name/1]).
 
@@ -408,6 +409,10 @@ extension(Id, Extensions) ->
 %% Hostname validation
 %%====================================================================
 
+%% @doc Whether a certificate names a host (binary hostname or IP
+%% literal) in its subjectAltName, by the rules of RFC 9525.
+-spec verify_hostname(binary(), binary() | undefined) ->
+    ok | {error, {hostname_mismatch, binary()}}.
 verify_hostname(_Leaf, undefined) ->
     ok;
 verify_hostname(Leaf, ServerName) when is_binary(ServerName) ->

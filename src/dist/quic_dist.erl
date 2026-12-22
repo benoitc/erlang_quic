@@ -756,6 +756,7 @@ start_quic_server(Name, Port, Config, _ExtraOpts) ->
     case load_credentials(Config) of
         {ok, Cert, Key, CACert} ->
             CongestionThreshold = Config#quic_dist_config.congestion_threshold,
+            VerifyHost = verifies_client_cert(Config, Cert),
             BaseOpts0 = #{
                 alpn => [?QUIC_DIST_ALPN],
                 idle_timeout => ?QUIC_DIST_IDLE_TIMEOUT,
@@ -786,7 +787,7 @@ start_quic_server(Name, Port, Config, _ExtraOpts) ->
                 pmtu_enabled => false,
                 max_connections => Config#quic_dist_config.max_connections,
                 connection_handler => fun(Conn) ->
-                    handle_new_connection(Conn)
+                    handle_new_connection(Conn, VerifyHost)
                 end
             },
             %% Add cert/key when present (PSK-only listeners omit them).
@@ -877,7 +878,11 @@ get_creation(Name) ->
 %% @private
 %% Load TLS credentials from files or config.
 %% With verify_peer the listener asks every node for a certificate and
-%% checks it against the configured CA; without, it asks for none.
+%% checks it against the configured CA; without, it asks for none. The
+%% controller checks it against the host part of the node name.
+verifies_client_cert(#quic_dist_config{verify = verify_peer}, Cert) -> Cert =/= undefined;
+verifies_client_cert(_Config, _Cert) -> false.
+
 server_verify_opts(#quic_dist_config{verify = verify_peer}, CACert, Opts) ->
     with_cacerts(CACert, Opts#{verify => true, require_client_cert => true});
 server_verify_opts(_Config, _CACert, Opts) ->
@@ -1008,19 +1013,19 @@ resolve_psk_callback(_) ->
 %% callback configured the controller holds the connection in `init_state'
 %% until the callback admits the peer, and notifies the acceptor itself;
 %% without one there is nothing to wait for and we notify here.
-handle_new_connection(Conn) ->
+handle_new_connection(Conn, VerifyHost) ->
     case read_config() of
-        {ok, Config} -> start_server_controller(Conn, Config);
+        {ok, Config} -> start_server_controller(Conn, Config, VerifyHost);
         {error, _} = Error -> Error
     end.
 
-start_server_controller(Conn, Config) ->
+start_server_controller(Conn, Config, VerifyHost) ->
     Auth =
         case Config#quic_dist_config.auth_callback of
             undefined -> undefined;
             Callback -> {Callback, Config#quic_dist_config.auth_handshake_timeout}
         end,
-    case quic_dist_controller:start_link(Conn, server, Auth) of
+    case quic_dist_controller:start_link(Conn, server, Auth, VerifyHost) of
         {ok, ControllerPid} ->
             case Auth of
                 undefined -> notify_acceptor(ControllerPid);

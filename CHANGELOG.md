@@ -171,6 +171,21 @@ All notable changes to this project will be documented in this file.
   allows. Both are exempt from the congestion window (Section 7.5) and
   count as one expiration for the backoff. With nothing to send again,
   the probe is still a single PING.
+- With `verify_peer`, a distribution node that accepts a connection
+  checks the dialing node's certificate against the host part of the
+  node name it announces, as the dialing node already did for the node
+  it dialed and as the documentation said of both. It used to check the
+  certificate against the CA only, so a node with any certificate from
+  the CA, and the cookie, could connect under any node name. A dialing
+  node whose certificate has no subjectAltName entry for the host in its
+  node name is now refused. So is one asking for a dynamic node name on
+  a host its certificate does not name: `-name undefined`, and
+  `erl -remsh` without a name flag, now need a certificate for the host
+  they run on. On a listener with a certificate, `verify_peer` and PSKs,
+  a node dialing with a PSK is refused too, since it presents no
+  certificate; it used to be admitted. Not checked against the host: a
+  node an `auth_callback` named with `{authenticated_node, Node}`, which
+  is held to that name instead.
 
 ### Security
 - A key log created through `SSLKEYLOGFILE` got the permissions the
