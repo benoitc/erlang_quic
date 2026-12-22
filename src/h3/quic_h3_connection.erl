@@ -99,6 +99,9 @@
 %% How many streams and pushes ended by a HEAD, 204 or 304 response are remembered.
 -define(NO_CONTENT_ENDED_MAX, 128).
 
+%% Ended claims kept before QUIC is asked which streams are gone.
+-define(SWEEP_CLAIMS_MIN, 128).
+
 %% QUIC's events about a stream, which keep their order when they wait.
 -define(IS_STREAM_EVENT(E),
     (is_tuple(E) andalso
@@ -165,6 +168,7 @@
     test_stream_handlers/1,
     test_streams/1,
     test_unread_streams/1,
+    test_claimed_streams/1,
     test_blocked_streams/1,
     test_pending_response_headers/1
 ]).
@@ -384,7 +388,12 @@
     %% claimed, with the code of a STOP_SENDING that came first. An entry
     %% goes with the stream's first use or its reset, so QUIC's stream
     %% limit bounds them.
-    unread_streams = #{} :: #{stream_id() => open | {stopped, error_code()}}
+    unread_streams = #{} :: #{stream_id() => open | {stopped, error_code()}},
+    %% Claimed streams that may be over: only QUIC knows when what the
+    %% owner writes on them is. Checked against QUIC every time there are
+    %% sweep_claims_at of them.
+    ending_claims = #{} :: #{stream_id() => true},
+    sweep_claims_at = ?SWEEP_CLAIMS_MIN :: pos_integer()
 }).
 
 %%====================================================================
@@ -925,6 +934,8 @@ early_data(
     end;
 early_data(info, {quic, QC, {stream_opened, StreamId}}, #state{quic_conn = QC} = State) ->
     {keep_state, stream_opened(StreamId, State)};
+early_data(info, {forget_claims, Gone}, State) ->
+    {keep_state, forget_claims(Gone, State)};
 early_data(
     info,
     {quic, QuicConn, {stream_reset, StreamId, ErrorCode}},
@@ -1107,6 +1118,8 @@ h3_connecting(
     end;
 h3_connecting(info, {quic, QC, {stream_opened, StreamId}}, #state{quic_conn = QC} = State) ->
     {keep_state, stream_opened(StreamId, State)};
+h3_connecting(info, {forget_claims, Gone}, State) ->
+    {keep_state, forget_claims(Gone, State)};
 h3_connecting(
     info,
     {quic, QuicConn, {stream_reset, StreamId, ErrorCode}},
@@ -1291,6 +1304,8 @@ goaway_received(EventType, Event, State) ->
 %% the same way in all three states. Only new requests differ.
 live_event(info, {quic, QC, {stream_opened, StreamId}}, #state{quic_conn = QC} = State) ->
     {keep_state, stream_opened(StreamId, State)};
+live_event(info, {forget_claims, Gone}, State) ->
+    {keep_state, forget_claims(Gone, State)};
 live_event(
     info,
     {quic, QuicConn, {stream_reset, StreamId, ErrorCode}},
@@ -1724,8 +1739,7 @@ dispatch_stream_data(StreamId, Data, Fin, State) ->
         {bidi, pending_type} ->
             handle_bidi_stream_type(StreamId, Data, Fin, State);
         {bidi, {claimed, _Type}} ->
-            forward_claimed_bidi_data(StreamId, Data, Fin, State),
-            {ok, State};
+            {ok, forward_claimed_bidi_data(StreamId, Data, Fin, State)};
         {bidi, request} ->
             handle_request_stream_data(StreamId, Data, Fin, State);
         unknown ->
@@ -1937,8 +1951,7 @@ handle_bidi_stream_type(StreamId, Data, Fin, State) ->
                 {claim, Flow} ->
                     TypeLen = byte_size(Combined) - byte_size(Rest),
                     State1 = claim_bidi_stream(StreamId, VarintType, {Flow, TypeLen}, State),
-                    forward_claimed_bidi_data(StreamId, Rest, Fin, State1),
-                    {ok, State1};
+                    {ok, forward_claimed_bidi_data(StreamId, Rest, Fin, State1)};
                 ignore ->
                     fall_back_to_request_stream(StreamId, Combined, Fin, State)
             end
@@ -2026,11 +2039,12 @@ do_open_uni_stream(StreamType, #state{quic_conn = QuicConn, owner = Owner} = Sta
             case quic:send_data(QuicConn, StreamId, quic_varint:encode(StreamType), false) of
                 ok ->
                     Owner ! {quic_h3, self(), {stream_type_open, uni, StreamId, StreamType}},
-                    {ok, StreamId, State#state{
-                        claimed_uni_streams = maps:put(
-                            StreamId, StreamType, State#state.claimed_uni_streams
-                        )
-                    }};
+                    {ok, StreamId,
+                        claim_ending(StreamId, State#state{
+                            claimed_uni_streams = maps:put(
+                                StreamId, StreamType, State#state.claimed_uni_streams
+                            )
+                        })};
                 {error, _} = Err ->
                     Err
             end;
@@ -2052,11 +2066,47 @@ pre_claim_bidi_stream(StreamId, Type, #state{owner = Owner} = State) when
         )
     }.
 
-forward_claimed_bidi_data(_StreamId, <<>>, false, _State) ->
-    ok;
-forward_claimed_bidi_data(StreamId, Data, Fin, #state{owner = Owner}) ->
+forward_claimed_bidi_data(_StreamId, <<>>, false, State) ->
+    State;
+forward_claimed_bidi_data(StreamId, Data, Fin, #state{owner = Owner} = State) ->
     Owner ! {quic_h3, self(), {stream_type_data, bidi, StreamId, Data, Fin}},
-    ok.
+    case Fin of
+        true -> claim_ending(StreamId, State);
+        false -> State
+    end.
+
+%% The peer has ended its half of a claimed stream, or has none. The claim
+%% routes a STOP_SENDING and consume/3 until QUIC has dropped the stream,
+%% which it does not report.
+claim_ending(StreamId, #state{ending_claims = Ending, sweep_claims_at = Limit} = State) ->
+    Ending1 = Ending#{StreamId => true},
+    State1 = State#state{ending_claims = Ending1},
+    case map_size(Ending1) >= Limit of
+        true -> sweep_claims(State1);
+        false -> State1
+    end.
+
+%% Asking again only once the number left has doubled keeps this to a few
+%% calls per stream. The claims go when the message comes back, after what
+%% QUIC sent about the streams before it answered.
+sweep_claims(#state{ending_claims = Ending, quic_conn = QuicConn} = State) ->
+    Gone = [
+        Id
+     || Id <- maps:keys(Ending),
+        quic_connection:consume(QuicConn, Id, 0) =:= {error, unknown_stream}
+    ],
+    self() ! {forget_claims, Gone},
+    Left = maps:without(Gone, Ending),
+    State#state{
+        ending_claims = Left,
+        sweep_claims_at = max(?SWEEP_CLAIMS_MIN, 2 * map_size(Left))
+    }.
+
+forget_claims(Gone, #state{claimed_uni_streams = Uni, claimed_bidi_streams = Bidi} = State) ->
+    State#state{
+        claimed_uni_streams = maps:without(Gone, Uni),
+        claimed_bidi_streams = maps:without(Gone, Bidi)
+    }.
 
 %% Handler said `ignore' on the first varint. Promote the pending bidi
 %% to a normal H3 request stream and replay every byte we'd buffered,
@@ -4536,7 +4586,8 @@ handle_stream_closed(
                 claimed_uni_streams = maps:remove(StreamId, ClaimedUni),
                 claimed_bidi_streams = maps:remove(StreamId, ClaimedBidi),
                 bidi_type_buffers = maps:remove(StreamId, BidiBuffers),
-                unread_streams = maps:remove(StreamId, State2#state.unread_streams)
+                unread_streams = maps:remove(StreamId, State2#state.unread_streams),
+                ending_claims = maps:remove(StreamId, State2#state.ending_claims)
             }}
     end.
 
@@ -4593,6 +4644,9 @@ test_streams(#state{streams = Streams}) ->
 
 test_unread_streams(#state{unread_streams = Unread}) ->
     Unread.
+
+test_claimed_streams(#state{claimed_uni_streams = Uni, claimed_bidi_streams = Bidi}) ->
+    maps:merge(Uni, Bidi).
 
 test_blocked_streams(#state{blocked_streams = Blocked}) ->
     Blocked.
