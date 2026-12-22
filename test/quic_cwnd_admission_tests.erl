@@ -153,6 +153,31 @@ path_responses_held_are_the_two_latest_test() ->
     ),
     ?assertEqual([{path_response, <<4:64>>}, {path_response, <<5:64>>}], held(S1)).
 
+%% Holding the answers to a packet of 64 challenges costs the same
+%% whatever else is held.
+held_path_responses_do_not_walk_the_queue_test() ->
+    Datas = [<<I:64>> || I <- lists:seq(1, 64)],
+    Hold = fun(N) ->
+        S = holding(N, on_current_path(in_flight(?FLIGHT))),
+        {Cost, S1} = reductions(fun() -> challenges(Datas, S) end),
+        ?assertEqual(N + 2, length(held(S1))),
+        ?assertEqual(
+            [{path_response, <<63:64>>}, {path_response, <<64:64>>}],
+            [F || {path_response, _} = F <- held(S1)]
+        ),
+        Cost
+    end,
+    Short = Hold(16),
+    ?assert(Hold(16000) =< Short + 100000).
+
+%% Held PATH_RESPONSE frames go before the other held frames.
+held_path_responses_go_first_test() ->
+    S0 = holding(3, on_current_path(in_flight(?FLIGHT))),
+    S1 = challenges([<<I:64>> || I <- [1, 2, 3]], S0),
+    Responses = [{path_response, <<2:64>>}, {path_response, <<3:64>>}],
+    ?assertEqual(Responses ++ held(S0), held(S1)),
+    ?assertEqual([Responses ++ held(S0)], sent_frames(ack_all(S1))).
+
 path_response_on_the_current_path_counts_as_in_flight_test() ->
     S0 = on_current_path(with_room(app_state(), ?CWND)),
     Data = <<1, 2, 3, 4, 5, 6, 7, 8>>,
@@ -504,6 +529,16 @@ in_flight_with(N, FramesOf) ->
 %% A received packet that carries one PATH_CHALLENGE.
 challenge(Data, S) ->
     quic_connection:packet_done(quic_connection:process_frame(app, {path_challenge, Data}, S)).
+
+%% A received packet that carries one PATH_CHALLENGE for each of Datas.
+challenges(Datas, S0) ->
+    quic_connection:packet_done(
+        lists:foldl(
+            fun(Data, S) -> quic_connection:process_frame(app, {path_challenge, Data}, S) end,
+            S0,
+            Datas
+        )
+    ).
 
 %% Acknowledge every packet sent so far, as the peer would.
 ack_all(#state{pn_app = #pn_space{next_pn = Next}} = S) ->
