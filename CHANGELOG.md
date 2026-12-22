@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- `max_connections` counts connections. It used to count their connection
+  IDs and take two for a connection, but a connection has more once its
+  handshake is done: a server refused clients at two thirds of the limit,
+  and earlier with clients that take more connection IDs. This also held
+  for the limit of 1024 on a distribution listener.
+
 ## [3.4.0] - 2026-12-13
 
 ### Added
