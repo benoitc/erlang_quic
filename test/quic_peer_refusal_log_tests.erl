@@ -76,6 +76,36 @@ a_client_refuses_an_untrusted_server_quietly_test_() ->
     end}.
 
 %%====================================================================
+%% A server that has pre-shared keys and no certificate
+%%====================================================================
+
+a_client_without_a_known_psk_is_refused_quietly_test_() ->
+    Secret = <<"this-is-a-32-byte-test-secret!!!">>,
+    [
+        {Name,
+            {timeout, 30, fun() ->
+                #{server := Server} = start_server(#{psks => #{<<"known">> => Secret}}),
+                try
+                    {Closed, Events} = captured(fun() ->
+                        client_closed(maps:get(port, Server), Offer)
+                    end),
+                    ?assertMatch(
+                        {peer_closed, transport, Code, _, _} when Code =:= 16#100 + Alert, Closed
+                    ),
+                    ?assertEqual([], loud(Events)),
+                    ?assertMatch([_], reports(no_psk_selected, Events))
+                after
+                    stop_server(Server)
+                end
+            end}}
+     || {Name, Offer, Alert} <- [
+            {"no PSK", #{}, ?TLS_ALERT_HANDSHAKE_FAILURE},
+            {"an unknown PSK", #{external_psk => {<<"other">>, Secret}},
+                ?TLS_ALERT_UNKNOWN_PSK_IDENTITY}
+        ]
+    ].
+
+%%====================================================================
 %% The application refuses
 %%====================================================================
 
@@ -224,9 +254,12 @@ start_server(Cfg) ->
             false -> fun(_Conn) -> {ok, Owner} end
         end,
     Name = list_to_atom("refusal_" ++ integer_to_list(erlang:unique_integer([positive]))),
-    Opts0 = #{
-        cert => proplists:get_value(cert, S),
-        key => decode_key(S),
+    Auth =
+        case Cfg of
+            #{psks := Psks} -> #{psks => Psks};
+            _ -> #{cert => proplists:get_value(cert, S), key => decode_key(S)}
+        end,
+    Opts0 = Auth#{
         cacerts => proplists:get_value(cacerts, S),
         alpn => [?ALPN],
         connection_handler => Handler

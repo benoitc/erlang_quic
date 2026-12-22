@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- A server with pre-shared keys and no certificate refuses a client that
+  offers no key it knows with `handshake_failure`, or
+  `unknown_psk_identity` when the client offered one (RFC 9846
+  Sections 4.2.1 and 6.2). It failed with `internal_error` and logged an
+  error with a stack trace for every such client.
+
 ## [3.4.0] - 2026-12-13
 
 ### Added
