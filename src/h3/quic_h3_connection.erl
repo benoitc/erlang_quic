@@ -2081,7 +2081,7 @@ handle_control_stream_data(StreamId, Data, #state{stream_buffers = Buffers} = St
             {error, Reason, State}
     end.
 
-%% A partial frame on the control stream counts against max_buffered_body.
+%% A partial frame on the control stream is bounded like any other.
 keep_control_rest(StreamId, Rest, Result, State1, State) ->
     case partial_frame_fits(StreamId, Rest, State1) of
         true ->
@@ -2534,7 +2534,7 @@ read_push_stream(StreamId, PushId, Combined, Fin, #state{stream_buffers = Buffer
             {error, Reason, State}
     end.
 
-%% A partial frame left on a push stream counts against max_buffered_body.
+%% A partial frame left on a push stream is bounded like any other.
 keep_push_rest(StreamId, PushId, Rest, Fin, Buffers, State) ->
     case partial_frame_fits(StreamId, Rest, State) of
         true ->
@@ -2553,7 +2553,7 @@ keep_push_rest(StreamId, PushId, Rest, Fin, Buffers, State) ->
 %% counts against max_buffered_body. Over it, the push is given up.
 hold_push_behind_blocked(StreamId, PushId, Held, Fin, State) ->
     #state{blocked_streams = Blocked, stream_buffers = Buffers} = State,
-    case partial_frame_fits(StreamId, Held, State) of
+    case blocked_bytes_fit(StreamId, Held, State) of
         false ->
             fail_push(StreamId, PushId, ?H3_EXCESSIVE_LOAD, State);
         true ->
@@ -3125,7 +3125,7 @@ handle_request_stream_data(
 %% count against max_buffered_body.
 hold_behind_blocked(StreamId, Held, Fin, Stream, State) ->
     #state{blocked_streams = Blocked, stream_buffers = Buffers} = State,
-    case partial_frame_fits(StreamId, Held, State) of
+    case blocked_bytes_fit(StreamId, Held, State) of
         false ->
             {Closed, State1} = fail_request_stream(
                 StreamId, ?H3_EXCESSIVE_LOAD, Fin, Stream, State
@@ -3150,22 +3150,50 @@ hold_behind_blocked(StreamId, Held, Fin, Stream, State) ->
 
 %% Keeping Held on StreamId leaves what the connection holds within
 %% max_buffered_body: the other streams' partial frames and bytes behind
-%% blocked HEADERS, and the bodies waiting for a handler.
+%% blocked HEADERS, and the bodies waiting for a handler. Partial frames
+%% count only for what they come to past frame_allowance/1. HEADERS within
+%% max_field_section_size are so taken in pieces, however little
+%% max_buffered_body leaves, when no other stream holds a partial frame.
+%% Several at once, or a longer frame of an unknown type, can still be
+%% refused where the same bytes in whole frames would not.
 partial_frame_fits(_StreamId, <<>>, _State) ->
     true;
 partial_frame_fits(StreamId, Held, State) ->
+    {Frames, Blocked} = kept_elsewhere(StreamId, State),
+    case Frames + byte_size(Held) - frame_allowance(State) of
+        Over when Over =< 0 -> true;
+        Over -> State#state.buffered_bytes + Blocked + Over =< State#state.max_buffered_body
+    end.
+
+%% The same for bytes kept behind a blocked field section.
+blocked_bytes_fit(_StreamId, <<>>, _State) ->
+    true;
+blocked_bytes_fit(StreamId, Held, State) ->
     Total = State#state.buffered_bytes + buffered_elsewhere(StreamId, State) + byte_size(Held),
     Total =< State#state.max_buffered_body.
 
-%% Bytes streams other than StreamId keep of a partial frame or behind
-%% blocked HEADERS.
-buffered_elsewhere(StreamId, #state{stream_buffers = Buffers}) ->
+%% What streams other than StreamId keep and max_buffered_body counts.
+buffered_elsewhere(StreamId, State) ->
+    {Frames, Blocked} = kept_elsewhere(StreamId, State),
+    Blocked + max(0, Frames - frame_allowance(State)).
+
+%% Room for the largest HEADERS we said we take.
+frame_allowance(#state{local_max_field_section_size = Max}) ->
+    min(Max, ?H3_MAX_FRAME_SIZE).
+
+%% Bytes streams other than StreamId keep of partial frames, and behind
+%% blocked field sections.
+kept_elsewhere(StreamId, #state{stream_buffers = Buffers, blocked_streams = BlockedStreams}) ->
     maps:fold(
         fun
-            (Id, _Buffer, Sum) when Id =:= StreamId -> Sum;
-            (_Id, Buffer, Sum) -> Sum + byte_size(Buffer)
+            (Id, _Buffer, Kept) when Id =:= StreamId ->
+                Kept;
+            (Id, Buffer, {Frames, Blocked}) when is_map_key(Id, BlockedStreams) ->
+                {Frames, Blocked + byte_size(Buffer)};
+            (_Id, Buffer, {Frames, Blocked}) ->
+                {Frames + byte_size(Buffer), Blocked}
         end,
-        0,
+        {0, 0},
         Buffers
     ).
 
