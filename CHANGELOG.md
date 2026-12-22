@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+- A connection whose handshake fails with a TLS alert this side sends
+  exits with `{shutdown, {tls_alert, Reason}}` instead of
+  `{tls_alert, Reason}`. This only concerns a process that monitors the
+  connection, or is linked to it and traps exits: the owner still gets
+  `{closed, {tls_alert, Reason}}`. An internal error keeps the old form.
+
+### Fixed
+- A handshake refused because of what the peer sent, such as an ALPN
+  protocol the server does not serve, no longer writes crash reports to
+  the error log. It is logged at debug level.
+
 ## [3.4.0] - 2026-12-13
 
 ### Added
