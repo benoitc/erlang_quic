@@ -52,6 +52,9 @@ All notable changes to this project will be documented in this file.
   `unknown_psk_identity` when the client offered one (RFC 9846
   Sections 4.2.1 and 6.2). It failed with `internal_error` and logged an
   error with a stack trace for every such client.
+- A ClientHello whose `pre_shared_key` extension does not have one
+  binder for each identity is refused with `illegal_parameter`
+  (RFC 9846 Section 4.3.11). The counts were not compared.
 
 ## [3.4.0] - 2026-12-13
 
