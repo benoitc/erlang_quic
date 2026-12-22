@@ -201,6 +201,8 @@
     %% The connections this listener started whose client address is not
     %% yet validated
     unvalidated :: ets:tid(),
+    %% NEW_TOKEN tokens already used
+    used_tokens :: ets:tid(),
     max_unvalidated = ?DEFAULT_MAX_UNVALIDATED_CONNECTIONS :: non_neg_integer() | infinity,
     tickets_table :: ets:tid(),
     %% Whether this listener owns the ETS tables (false in pool mode)
@@ -463,7 +465,7 @@ handle_continue(discover_manager, {Socket, SocketState, Backend, Opts, Preferred
     ALPNList = maps:get(alpn, Opts, [<<"h3">>]),
     ConnHandler = maps:get(connection_handler, Opts, undefined),
 
-    {ConnTab, TicketTab, Unvalidated, IndexOpts, OwnsTables} = get_tables(Opts),
+    {ConnTab, TicketTab, Unvalidated, UsedTokens, IndexOpts, OwnsTables} = get_tables(Opts),
 
     %% Get actual port and bound address
     ActualPort = get_socket_port(Socket, SocketState, Backend),
@@ -499,6 +501,7 @@ handle_continue(discover_manager, {Socket, SocketState, Backend, Opts, Preferred
         connections = ConnTab,
         cid_index = ets:new(quic_cid_index, [bag, private | IndexOpts]),
         unvalidated = Unvalidated,
+        used_tokens = UsedTokens,
         max_unvalidated = maps:get(
             max_unvalidated_connections, Opts, ?DEFAULT_MAX_UNVALIDATED_CONNECTIONS
         ),
@@ -1167,25 +1170,29 @@ cleanup_connection(Pid, #listener_state{
 %% Use provided ETS table or create new one for connection tracking
 %% When using pool mode, the supervisor is in the options, query it for the
 %% table manager and get the table from it.
-%% Returns {ConnTab, TicketTab, Unvalidated, IndexOpts, OwnsTable} where
-%% OwnsTable indicates if this listener should delete the tables on
-%% terminate. In pool mode the listeners share the unvalidated count, as
-%% they share the routing table max_connections is read from.
+%% Returns {ConnTab, TicketTab, Unvalidated, UsedTokens, IndexOpts,
+%% OwnsTable} where OwnsTable indicates if this listener should delete the
+%% tables on terminate. In pool mode the listeners share the unvalidated
+%% count, as they share the routing table max_connections is read from, and
+%% the used tokens, as any of them may get the next Initial with a token.
 %% In pool mode the manager inherits the listener's CID index, so it can
 %% remove the listener's routes when the listener is killed.
 get_tables(#{supervisor := SupPid}) ->
     Children = supervisor:which_children(SupPid),
     {quic_listener_manager, ManagerPid, _, _} = lists:keyfind(quic_listener_manager, 1, Children),
-    {ok, {ConnTab, TicketTab, Unvalidated}} = quic_listener_manager:get_tables(ManagerPid),
+    {ok, {ConnTab, TicketTab, Unvalidated, UsedTokens}} = quic_listener_manager:get_tables(
+        ManagerPid
+    ),
     % Pool mode - don't own tables
-    {ConnTab, TicketTab, Unvalidated, [quic_listener_manager:cid_index_heir(ManagerPid)], false};
+    {ConnTab, TicketTab, Unvalidated, UsedTokens,
+        [quic_listener_manager:cid_index_heir(ManagerPid)], false};
 get_tables(_) ->
     ConnTab = ets:new(quic_connections, [set, protected]),
     %% Public: the connections store the tickets they issue here.
     TicketTab = ets:new(quic_tickets, [set, public]),
     Unvalidated = ets:new(quic_unvalidated, [set, private]),
     % Standalone mode - own tables
-    {ConnTab, TicketTab, Unvalidated, [], true}.
+    {ConnTab, TicketTab, Unvalidated, quic_address_token:new_used([private]), [], true}.
 
 handle_packet(Packet, RemoteAddr, #listener_state{dcid_len = DCIDLen} = State) ->
     case parse_packet_header(Packet, DCIDLen) of
@@ -1350,7 +1357,8 @@ create_connection(
         cid_config = CIDConfig,
         reset_secret = ResetSecret,
         address_validation = Policy,
-        token_max_age_ms = MaxAge
+        token_max_age_ms = MaxAge,
+        used_tokens = UsedTokens
     } = State
 ) ->
     {IP, Port} = RemoteAddr,
@@ -1364,7 +1372,11 @@ create_connection(
             true -> always;
             false -> Policy
         end,
-    case decide_address_validation(Packet, Version, RemoteAddr, ResetSecret, Policy1, MaxAge) of
+    case
+        decide_address_validation(
+            Packet, Version, RemoteAddr, ResetSecret, Policy1, MaxAge, UsedTokens
+        )
+    of
         {send_retry, ClientSCID, RetryToken} ->
             %% Fresh server-chosen CID the client must use as DCID on
             %% its next Initial.
@@ -1702,7 +1714,7 @@ handle_unknown_packet(
 %%     ClientSCID (which we took from the Initial's SCID) carrying
 %%     Token for the client to echo back.
 %%   drop — the Token field cannot be read; no Retry, no connection.
-decide_address_validation(Packet, _Version, Addr, Secret, never, MaxAge) ->
+decide_address_validation(Packet, _Version, Addr, Secret, never, MaxAge, _UsedTokens) ->
     %% A `never' listener sends a Retry while it is busy, and the client
     %% comes back with the token after it may have stopped being busy.
     case parse_initial_token(Packet) of
@@ -1716,7 +1728,7 @@ decide_address_validation(Packet, _Version, Addr, Secret, never, MaxAge) ->
         _ ->
             spawn_unvalidated
     end;
-decide_address_validation(Packet, _Version, Addr, Secret, always, MaxAge) ->
+decide_address_validation(Packet, _Version, Addr, Secret, always, MaxAge, UsedTokens) ->
     case parse_initial_token(Packet) of
         {ok, <<>>, ClientSCID, ODCID} ->
             %% No token → mint one and require the client to echo it.
@@ -1725,7 +1737,7 @@ decide_address_validation(Packet, _Version, Addr, Secret, always, MaxAge) ->
             ),
             {send_retry, ClientSCID, Token};
         {ok, Token, ClientSCID, RetriedDCID} ->
-            case validate_initial_token(Secret, Token, Addr, MaxAge) of
+            case use_token(Secret, Token, Addr, MaxAge, UsedTokens) of
                 {ok, #{kind := retry, odcid := OrigDCID}} ->
                     %% A Retry happened: the original DCID comes from the
                     %% token (RFC 9000 §7.3), and the Initial's DCID is the
@@ -1765,6 +1777,19 @@ parse_initial_token(
     end;
 parse_initial_token(_) ->
     {error, not_initial}.
+
+%% A NEW_TOKEN token counts once: a client that sends it again is
+%% treated as one without a valid token.
+use_token(Secret, Token, Addr, MaxAge, UsedTokens) ->
+    case validate_initial_token(Secret, Token, Addr, MaxAge) of
+        {ok, #{kind := new_token} = Decoded} ->
+            case quic_address_token:first_use(UsedTokens, Token, Decoded, MaxAge) of
+                true -> {ok, Decoded};
+                false -> {error, token_used}
+            end;
+        Result ->
+            Result
+    end.
 
 validate_initial_token(Secret, Token, Addr, MaxAge) ->
     case quic_address_token:decode(Secret, Token) of

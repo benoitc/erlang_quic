@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- A token a server sent in NEW_TOKEN lets a client skip the Retry once.
+  The server used to accept it for any number of connections during its
+  lifetime. A client that sends one again gets a Retry, as one without a
+  token does (RFC 9000 Section 8.1.4).
+
 ## [3.4.0] - 2026-12-13
 
 ### Added

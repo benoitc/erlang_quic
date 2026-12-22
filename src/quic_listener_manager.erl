@@ -17,8 +17,8 @@
 -export([start_link/0, init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 %% Routing table, ticket table, and the pool's connections whose client
-%% address is not yet validated.
--type state() :: {ets:table(), ets:table(), ets:table()}.
+%% address is not yet validated, and the NEW_TOKEN tokens already used.
+-type state() :: {ets:table(), ets:table(), ets:table(), ets:table()}.
 
 -spec get_tables(pid()) -> {ok, state()}.
 get_tables(Pid) ->
@@ -63,7 +63,8 @@ init(noargs) ->
     ConnTab = ets:new(quic_pool_connections, Opts),
     TicketTab = ets:new(quic_server_tickets, Opts),
     Unvalidated = ets:new(quic_unvalidated, [set, public, {write_concurrency, auto}]),
-    {ok, {ConnTab, TicketTab, Unvalidated}}.
+    UsedTokens = quic_address_token:new_used([public, {write_concurrency, auto}]),
+    {ok, {ConnTab, TicketTab, Unvalidated, UsedTokens}}.
 
 -spec handle_call(term(), gen_server:from(), state()) ->
     {reply, {ok, state()} | not_implemented, state()}.
@@ -77,7 +78,7 @@ handle_cast(_Msg, Tabs) ->
     {noreply, Tabs}.
 
 -spec handle_info(term(), state()) -> {noreply, state()}.
-handle_info({'ETS-TRANSFER', Index, _Listener, cid_index}, {ConnTab, _, Unvalidated} = Tabs) ->
+handle_info({'ETS-TRANSFER', Index, _Listener, cid_index}, {ConnTab, _, Unvalidated, _} = Tabs) ->
     delete_routes(Index, ConnTab, Unvalidated),
     {noreply, Tabs};
 handle_info(_Msg, Tabs) ->
