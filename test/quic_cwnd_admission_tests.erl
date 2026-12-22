@@ -321,6 +321,27 @@ full_queue_drops_superseded_frames_test_() ->
         ?_assertMatch({transport, ?QUIC_INTERNAL_ERROR, _}, close_error(Full(4095)))
     ].
 
+%% A loss the timer declares opens the window: what is held goes out
+%% then, and a superseded frame at the head does not keep the
+%% retransmission waiting.
+loss_timeout_sends_what_is_held_test() ->
+    T = erlang:monotonic_time(millisecond),
+    L0 = quic_loss:on_handshake_confirmed(quic_loss:new()),
+    L1 = quic_loss:on_packet_sent(app, L0, 0, ?PKT, true, [handshake_done], T - 1000),
+    L2 = quic_loss:on_packet_sent(app, L1, 1, ?PKT, true, [ping], T - 1000),
+    {L3, [_], [], _} = quic_loss:on_ack_received(app, L2, {ack, 1, 0, 0, []}, T - 990),
+    L4 = quic_loss:on_packet_sent(app, L3, 2, ?PKT, true, [ping], T),
+    S0 = full(app_state()),
+    S1 = S0#state{
+        loss_state = L4,
+        pn_app = (S0#state.pn_app)#pn_space{next_pn = 3},
+        ctrl_queue = {1, queue:from_list([{max_data, S0#state.max_data_local - 1}])},
+        pto_space = app
+    },
+    S2 = quic_connection:handle_loss_timeout(S1),
+    ?assertEqual([], held(S2)),
+    ?assertEqual([[handshake_done]], [strip_immediate_ack(Fs) || Fs <- sent_frames_from(3, S2)]).
+
 %%====================================================================
 %% Other paths into the window
 %%====================================================================
