@@ -14965,7 +14965,7 @@ handle_pto_timeout(#state{loss_state = LossState, pto_space = Space} = State) ->
     Probing = coalescing_pass(
         fun(S) ->
             second_probe(
-                ProbeSpace, lists:foldl(fun send_probe_packet/2, S, probe_spaces(ProbeSpace, S))
+                ProbeSpace, S, lists:foldl(fun send_probe_packet/2, S, probe_spaces(ProbeSpace, S))
             )
         end,
         State1a#state{hs = (State1a#state.hs)#hs{hs_probe = true}}
@@ -14980,26 +14980,6 @@ handle_pto_timeout(#state{loss_state = LossState, pto_space = Space} = State) ->
 
     %% Set new PTO timer
     set_pto_timer(State3).
-
-%% RFC 9002 Section 6.2.4: an endpoint MAY send up to two datagrams with
-%% ack-eliciting packets on a PTO, "to avoid an expensive consecutive PTO
-%% expiration due to a single lost datagram". In the application space
-%% the second is a PING: it is a second chance at an acknowledgement, and
-%% resending the oldest frames again would send the same bytes twice. It
-%% is a probe like the first, exempt from the congestion window (Section
-%% 7.5), and the two together are one expiry for the backoff. A server
-%% that has used up its three-times budget to an unvalidated address
-%% sends no more (RFC 9000 Section 8.1). The handshake spaces keep one
-%% probe each, coalesced as below.
-second_probe(app, #state{app_keys = undefined} = State) ->
-    State;
-second_probe(app, State) ->
-    case amplification_blocked(State) of
-        true -> State;
-        false -> send_app_probe([], [], State)
-    end;
-second_probe(_Space, State) ->
-    State.
 
 %% RFC 9002 Section 6.2.4: Initial and Handshake probes are coalesced.
 %% Both spaces share one backoff, so probing only the space whose
@@ -15036,13 +15016,8 @@ probe_space(Space, State) ->
 %% packet without keys.
 send_probe_packet(app, #state{app_keys = undefined} = State) ->
     State;
-send_probe_packet(app, #state{ctrl_queue = {_, Q}} = State) ->
-    Oldest =
-        case get_oldest_unacked_frames(app, State) of
-            {ok, Frames} -> [F || F <- Frames, is_current_limit(F, State)];
-            none -> []
-        end,
-    Held = [F || F <- queue:to_list(Q), is_current_limit(F, State)],
+send_probe_packet(app, State) ->
+    {Oldest, Held} = app_probe_frames(State),
     send_app_probe(Oldest, Held, State#state{ctrl_queue = {0, queue:new()}});
 send_probe_packet(Space, State) ->
     %% A handshake probe sends the first packet the window held back at that
@@ -15059,6 +15034,37 @@ send_probe_packet(Space, State) ->
                     send_at_level(Space, ping, State)
             end
     end.
+
+%% What an application probe has to send: the oldest unacknowledged frames
+%% and the control frames the window held back.
+app_probe_frames(#state{ctrl_queue = {_, Q}} = State) ->
+    Oldest =
+        case get_oldest_unacked_frames(app, State) of
+            {ok, Frames} -> [F || F <- Frames, is_current_limit(F, State)];
+            none -> []
+        end,
+    {Oldest, [F || F <- queue:to_list(Q), is_current_limit(F, State)]}.
+
+%% RFC 9002 Section 6.2.4: an endpoint MAY send up to two datagrams on a
+%% PTO, so that one lost datagram does not cost another PTO. The second is
+%% a PING, a second chance at an acknowledgement, exempt from the congestion
+%% window like the first (Section 7.5). There is none when the first was a
+%% PING, which goes out "in a single packet", when it took two packets, or
+%% when the peer's unvalidated address has no budget left (RFC 9000
+%% Section 8.1). The handshake spaces keep one probe each, coalesced.
+second_probe(app, #state{pn_app = #pn_space{next_pn = PN}} = Before, State) ->
+    OnePacket = (State#state.pn_app)#pn_space.next_pn =:= PN + 1,
+    case OnePacket andalso app_probe_frames(Before) =/= {[], []} of
+        true ->
+            case amplification_blocked(State) of
+                true -> State;
+                false -> send_app_probe([], [], State)
+            end;
+        false ->
+            State
+    end;
+second_probe(_Space, _Before, State) ->
+    State.
 
 %% RFC 9002 Section 6.2.4: the probe carries the oldest unacknowledged
 %% frames and as many held control frames as fit beside them, or a PING

@@ -59,7 +59,8 @@ All notable changes to this project will be documented in this file.
   in flight could go many seconds without a round trip. It now sends two
   ack-eliciting packets, the second a PING, as RFC 9002 Section 6.2.4
   allows. Both are exempt from the congestion window (Section 7.5) and
-  count as one expiration for the backoff.
+  count as one expiration for the backoff. With nothing to send again,
+  the probe is still a single PING.
 
 ## [3.4.0] - 2026-12-13
 

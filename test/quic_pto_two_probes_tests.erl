@@ -62,11 +62,22 @@ the_pair_is_one_backoff_test() ->
         quic_loss:pto_count(?S:loss_state(S0)) + 1, quic_loss:pto_count(?S:loss_state(S1))
     ).
 
-%% With nothing to resend the first probe is a PING already; the second
-%% is another.
-pto_with_nothing_to_resend_sends_two_pings_test() ->
+%% With nothing to resend, Section 6.2.4 asks for a PING "in a single
+%% packet": there is no second.
+pto_with_nothing_to_resend_sends_one_ping_test() ->
     S1 = probe(in_flight(ping)),
-    ?assertEqual([[ping], [ping]], [strip(F) || {_PN, F} <- sent_since(?FLIGHT, S1)]).
+    ?assertEqual([[ping]], [strip(F) || {_PN, F} <- sent_since(?FLIGHT, S1)]).
+
+%% "Up to two" datagrams: frames that no longer fit one packet, as after
+%% the path MTU fell, take both, and no PING is added.
+split_probe_is_not_followed_by_a_ping_test() ->
+    Size = quic_connection:get_current_mtu(in_flight()) * 3 div 4,
+    Frame = fun(Offset) -> {stream, 0, Offset, binary:copy(<<"x">>, Size), false} end,
+    %% Room in the window, which the second half of a split probe waits for.
+    CC = quic_cc:new(#{algorithm => newreno, initial_window => 10 * ?FLIGHT * ?PKT}),
+    S1 = probe((in_flight([Frame(0), Frame(Size)]))#state{cc_state = CC}),
+    Sent = [strip(Fs) || {_PN, Fs} <- sent_since(?FLIGHT, S1)],
+    ?assertEqual([[Frame(0)], [Frame(Size)]], Sent).
 
 %% 0-RTT packets can leave the application space with a PTO armed before
 %% the 1-RTT keys exist. Neither probe is built then.
@@ -116,15 +127,17 @@ in_flight() ->
     in_flight(?DATA).
 
 %% ?FLIGHT packets of ?PKT bytes in flight, filling a window of that many
-%% packets; the oldest carries OldestFrame.
-in_flight(OldestFrame) ->
+%% packets; the oldest carries OldestFrames.
+in_flight(OldestFrame) when not is_list(OldestFrame) ->
+    in_flight([OldestFrame]);
+in_flight(OldestFrames) ->
     S0 = app_state(),
     Sent = erlang:monotonic_time(millisecond) - 100,
     L = lists:foldl(
         fun(PN, Acc) ->
             Frames =
                 case PN of
-                    0 -> [OldestFrame];
+                    0 -> OldestFrames;
                     _ -> [ping]
                 end,
             quic_loss:on_packet_sent(app, Acc, PN, ?PKT, true, Frames, Sent)

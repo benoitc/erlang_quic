@@ -332,7 +332,7 @@ probe_does_not_resend_a_superseded_limit_test() ->
     S0 = in_flight(?FLIGHT, [{max_data, Old}]),
     S1 = S0#state{max_data_local = Old + 1000, pto_space = app},
     S2 = quic_connection:handle_pto_timeout(S1),
-    ?assertEqual([[ping], [ping]], [strip_immediate_ack(Fs) || Fs <- sent_frames(S2)]).
+    ?assertEqual([[ping]], [strip_immediate_ack(Fs) || Fs <- sent_frames(S2)]).
 
 %% Handshake data the window held back is what the Handshake probe sends.
 handshake_probe_sends_what_the_window_held_test() ->
@@ -365,8 +365,7 @@ app_probe_is_not_stranded_behind_handshake_data_test() ->
         hs = HS#hs{pending_hs = #{initial => queue:new(), handshake => Pending}}
     },
     S2 = quic_connection:handle_pto_timeout(S1),
-    %% The two application probes, and no handshake packet.
-    ?assertEqual(next_pn(S1) + 2, next_pn(S2)).
+    ?assertEqual(next_pn(S1) + 1, next_pn(S2)).
 
 %%====================================================================
 %% Entering recovery (RFC 9002 Section 7.3.2)
