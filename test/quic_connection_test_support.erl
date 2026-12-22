@@ -70,7 +70,10 @@
     peer_cids/1,
     await_spare_cid/2,
     local_cids/1,
+    next_local_cid_seq/1,
+    cid_reissue_timer/1,
     pending_frames/1,
+    drop_pending/1,
     ack_counters/1,
     state_for_admission/4,
     send_snapshot/2,
@@ -925,9 +928,18 @@ await_spare_cid(Conn, BudgetMs) ->
 -spec pending_frames(#state{}) -> [term()].
 pending_frames(#state{pend_frames = Frames}) -> lists:reverse(Frames).
 
+-spec drop_pending(#state{}) -> #state{}.
+drop_pending(#state{} = S) -> S#state{pend_payload = [], pend_frames = [], pend_size = 0}.
+
 %% The CIDs we have issued, including sequence 0.
 -spec local_cids(#state{}) -> [#cid_entry{}].
 local_cids(#state{cid_pool_state = Pool}) -> quic_cid:local_entries(Pool).
+
+-spec next_local_cid_seq(#state{}) -> non_neg_integer().
+next_local_cid_seq(#state{cid_pool_state = #cid_pool_state{next_local_seq = Next}}) -> Next.
+
+-spec cid_reissue_timer(#state{}) -> reference() | undefined.
+cid_reissue_timer(#state{cid_reissue_timer = Ref}) -> Ref.
 
 %% ACK bookkeeping, for the functions that take and return #state{}.
 %% The timer reference comes back raw so a test can tell "still the same
