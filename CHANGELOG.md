@@ -15,6 +15,10 @@ All notable changes to this project will be documented in this file.
   handshake is done: a server refused clients at two thirds of the limit,
   and earlier with clients that take more connection IDs. This also held
   for the limit of 1024 on a distribution listener.
+- A token a server sent in NEW_TOKEN lets a client skip the Retry once.
+  The server used to accept it for any number of connections during its
+  lifetime. A client that sends one again gets a Retry, as one without a
+  token does (RFC 9000 Section 8.1.4).
 
 ## [3.4.0] - 2026-12-13
 

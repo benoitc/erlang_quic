@@ -16,10 +16,11 @@
 
 -export([start_link/0, init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
-%% Routing table, ticket table, and the pool's connections: those whose
-%% client address is not yet validated, and the others.
+%% Routing table, ticket table, the pool's connections (those whose client
+%% address is not yet validated, and the others), and the NEW_TOKEN tokens
+%% already used.
 -type counted() :: {Unvalidated :: ets:table(), Validated :: ets:table()}.
--type state() :: {ets:table(), ets:table(), counted()}.
+-type state() :: {ets:table(), ets:table(), counted(), ets:table()}.
 
 -spec get_tables(pid()) -> {ok, state()}.
 get_tables(Pid) ->
@@ -67,7 +68,8 @@ init(noargs) ->
     CountOpts = [set, public, {write_concurrency, auto}],
     Unvalidated = ets:new(quic_unvalidated, CountOpts),
     Validated = ets:new(quic_validated, CountOpts),
-    {ok, {ConnTab, TicketTab, {Unvalidated, Validated}}}.
+    UsedTokens = quic_address_token:new_used([public, {write_concurrency, auto}]),
+    {ok, {ConnTab, TicketTab, {Unvalidated, Validated}, UsedTokens}}.
 
 -spec handle_call(term(), gen_server:from(), state()) ->
     {reply, {ok, state()} | not_implemented, state()}.
@@ -81,7 +83,7 @@ handle_cast(_Msg, Tabs) ->
     {noreply, Tabs}.
 
 -spec handle_info(term(), state()) -> {noreply, state()}.
-handle_info({'ETS-TRANSFER', Index, _Listener, cid_index}, {ConnTab, _, Counted} = Tabs) ->
+handle_info({'ETS-TRANSFER', Index, _Listener, cid_index}, {ConnTab, _, Counted, _} = Tabs) ->
     delete_routes(Index, ConnTab, Counted),
     {noreply, Tabs};
 handle_info(_Msg, Tabs) ->
