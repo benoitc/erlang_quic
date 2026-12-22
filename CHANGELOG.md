@@ -215,6 +215,12 @@ All notable changes to this project will be documented in this file.
   shows no loss to have been spurious no longer tries to send the
   waiting control frames. With the window partly open, each such frame
   used to build the first waiting packet and put it back.
+- A control frame the peer never acknowledged was queued again by every
+  PTO probe and loss repair, in ever more copies, until the connection
+  closed with INTERNAL_ERROR. A packet now carries identical control
+  frames once, a lost or probed packet is repaired with each of its
+  frames once, and a full queue drops the repeats before the connection
+  is closed.
 
 ## [3.4.0] - 2026-12-13
 

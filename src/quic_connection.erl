@@ -4485,9 +4485,10 @@ enqueue_ctrl(Frame, State) ->
 enqueue_ctrl(_Frame, _In, #state{close_reason = Reason} = State) when Reason =/= undefined ->
     State;
 %% A full queue closes the connection only if dropping the superseded
-%% frames (RFC 9000 Section 13.3) does not free a quarter of it.
+%% frames (RFC 9000 Section 13.3) and the repeated ones does not free a
+%% quarter of it.
 enqueue_ctrl(Frame, In, #state{ctrl_queue = {Held, Q}} = State) when Held >= ?MAX_CTRL_QUEUE ->
-    Kept = [F || F <- queue:to_list(Q), is_current_limit(F, State)],
+    Kept = lists:uniq([F || F <- queue:to_list(Q), is_current_limit(F, State)]),
     case length(Kept) of
         N when N =< ?MAX_CTRL_QUEUE - ?MAX_CTRL_QUEUE div 4 ->
             enqueue_ctrl(Frame, In, State#state{ctrl_queue = {N, queue:from_list(Kept)}});
@@ -4549,14 +4550,14 @@ send_ctrl_packets(#state{ctrl_queue = {Held, Q}} = State0) ->
             end
     end.
 
-%% The current frames at the head of the queue that fit one packet; a frame
-%% larger than that gets a packet of its own.
+%% The current frames at the head of the queue that fit one packet, each
+%% once; a frame larger than that gets a packet of its own.
 take_ctrl_packet(Q, Held, Max, Size, Frames, Payload, State) ->
     case queue:out(Q) of
         {empty, _} ->
             {lists:reverse(Frames), lists:reverse(Payload), Size, {Held, Q}};
         {{value, F}, Q1} ->
-            case is_current_limit(F, State) of
+            case is_current_limit(F, State) andalso not lists:member(F, Frames) of
                 false ->
                     take_ctrl_packet(Q1, Held - 1, Max, Size, Frames, Payload, State);
                 true ->
@@ -14554,10 +14555,10 @@ retransmit_lost_packets([#sent_packet{frames = Frames} | Rest], State) ->
     retransmit_lost_packets(Rest, State1).
 
 %% The frames of a lost packet that are still worth sending
-%% (RFC 9000 Section 13.3).
+%% (RFC 9000 Section 13.3), identical ones once.
 repair_frames(Frames, State) ->
     Filtered = filter_reset_stream_at_data(quic_loss:retransmittable_frames(Frames), State),
-    [F || F <- Filtered, is_current_limit(F, State)].
+    lists:uniq([F || F <- Filtered, is_current_limit(F, State)]).
 
 %% Whether a lost or held frame still carries current information
 %% (RFC 9000 Section 13.3). A MAX_DATA, MAX_STREAM_DATA or MAX_STREAMS is
@@ -15176,7 +15177,7 @@ send_probe_packet(Space, State) ->
 app_probe_frames(#state{ctrl_queue = {_, Q}} = State) ->
     Oldest =
         case get_oldest_unacked_frames(app, State) of
-            {ok, Frames} -> [F || F <- Frames, is_current_limit(F, State)];
+            {ok, Frames} -> lists:uniq([F || F <- Frames, is_current_limit(F, State)]);
             none -> []
         end,
     {Oldest, [F || F <- queue:to_list(Q), is_current_limit(F, State)]}.
@@ -15219,12 +15220,12 @@ send_app_probe(Oldest, Held, State) ->
 
 probe_packets([], [First | Held], Budget) ->
     {Fit, Left} = take_fitting(Held, Budget - frames_size([First]), []),
-    {[[First | Fit]], Left};
+    {[lists:uniq([First | Fit])], Left};
 probe_packets(Oldest, Held, Budget) ->
     Packets = fit_to_mtu(Oldest, Budget),
     {Init, [Last]} = lists:split(length(Packets) - 1, Packets),
     {Fit, Left} = take_fitting(Held, Budget - frames_size(Last), []),
-    {Init ++ [Last ++ Fit], Left}.
+    {Init ++ [lists:uniq(Last ++ Fit)], Left}.
 
 %% The frames from the head of the list that fit in Room bytes, in order.
 take_fitting([F | Rest] = Frames, Room, Acc) ->
