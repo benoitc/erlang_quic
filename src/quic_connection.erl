@@ -3149,7 +3149,7 @@ connection_trust(#state{cfg = #conn_cfg{cacerts = CaCerts}}) -> trust_digest(CaC
 %% A ticket stored before the record got its last fields.
 upgrade_ticket(Ticket) when is_tuple(Ticket), element(1, Ticket) =:= session_ticket ->
     Missing = record_info(size, session_ticket) - tuple_size(Ticket),
-    case Missing =:= 1 orelse Missing =:= 2 of
+    case Missing >= 1 andalso Missing =< 4 of
         true -> list_to_tuple(tuple_to_list(Ticket) ++ lists:duplicate(Missing, undefined));
         false -> Ticket
     end;
@@ -3217,12 +3217,14 @@ resume_ticket(
     end.
 
 %% A ticket resumes in psk_dhe_ke only, so the client has to allow that
-%% mode (RFC 9846 Section 4.3.9).
+%% mode (RFC 9846 Section 4.3.9), and only while the authentication it
+%% stands in for holds (Section 4.7.1).
 ticket_matches(
-    #session_ticket{server_name = SNI, alpn = ALPN, cipher = Issued}, Cipher, Info, State
+    #session_ticket{server_name = SNI, alpn = ALPN, cipher = Issued} = Ticket, Cipher, Info, State
 ) ->
     ClientALPN = maps:get(alpn_protocols, Info, []),
-    lists:member(psk_dhe_ke, maps:get(psk_key_exchange_modes, Info, [])) andalso
+    quic_ticket:is_authenticated(Ticket) andalso
+        lists:member(psk_dhe_ke, maps:get(psk_key_exchange_modes, Info, [])) andalso
         (SNI =:= sni_or_empty(maps:get(server_name, Info, undefined))) andalso
         (ALPN =:=
             quic_tls_negotiation:negotiate_alpn(ClientALPN, (State#state.cfg)#conn_cfg.alpn_list)) andalso
@@ -3236,7 +3238,7 @@ check_resumption_binder(Identity, Ticket, Binder, Cipher, {Prefix, Msg}, Info, T
     case quic_tls:verify_resumption_binder(PSK, Cipher, Prefix, Msg, Binders, Binder) of
         true ->
             case quic_ticket:take_issued(Tab, Identity) of
-                {ok, _} -> {ok, PSK, ResumptionSecret};
+                {ok, _} -> {ok, PSK, Ticket};
                 error -> error
             end;
         false ->
@@ -3859,7 +3861,9 @@ send_new_session_ticket(
         hs = #hs{
             resumption_secret = ResumptionSecret,
             server_name = ServerName,
-            max_early_data = MaxEarlyData
+            max_early_data = MaxEarlyData,
+            peer_cert = PeerCert,
+            authenticated_until = Resumed
         }
     } = State
 ) ->
@@ -3868,7 +3872,7 @@ send_new_session_ticket(
     Cipher = ClientAppKeys#crypto_keys.cipher,
 
     %% Create a session ticket
-    Ticket = quic_ticket:create_ticket(
+    Ticket0 = quic_ticket:create_ticket(
         case ServerName of
             undefined -> <<"">>;
             Name -> Name
@@ -3879,8 +3883,21 @@ send_new_session_ticket(
         ALPN
     ),
 
-    quic_ticket:store_issued(TicketTable, Ticket),
+    %% A ticket issued on a resumed connection ends when the first one did.
+    Until =
+        case Resumed of
+            undefined -> quic_ticket:authentication_end(PeerCert);
+            _ -> Resumed
+        end,
+    case quic_ticket:bind_authentication(Ticket0, Until, PeerCert) of
+        {ok, Ticket} ->
+            quic_ticket:store_issued(TicketTable, Ticket),
+            send_new_session_ticket_message(Ticket, State);
+        expired ->
+            State
+    end.
 
+send_new_session_ticket_message(Ticket, State) ->
     %% Build NewSessionTicket TLS message
     TicketMsg = quic_ticket:build_new_session_ticket(Ticket),
 
@@ -9288,7 +9305,7 @@ do_server_client_hello_cont(
 
     %% Derive early secret. External-PSK selection wins over
     %% resumption-PSK, which wins over the standard zero-PSK path.
-    {EarlyKeys, EarlySecret, SelectedPsk} =
+    {EarlyKeys, EarlySecret, SelectedPsk, ResumedTicket} =
         case ExternalPskResult of
             {ok, #{secret := PSKSecret, mode := Mode} = Sel} ->
                 Selected = #{
@@ -9301,7 +9318,8 @@ do_server_client_hello_cont(
                 {
                     undefined,
                     quic_crypto:derive_early_secret(Cipher, PSKSecret),
-                    Selected
+                    Selected,
+                    undefined
                 };
             none ->
                 case PSKInfo of
@@ -9316,7 +9334,7 @@ do_server_client_hello_cont(
                                 State
                             )
                         of
-                            {ok, PSK, ResumptionSecret} ->
+                            {ok, PSK, Ticket} ->
                                 ES = quic_crypto:derive_early_secret(Cipher, PSK),
                                 %% The ticket's PSK carries the whole
                                 %% handshake (psk_dhe_ke), so the cert
@@ -9352,11 +9370,11 @@ do_server_client_hello_cont(
                                                 hp = HP,
                                                 cipher = Cipher
                                             },
-                                            {EKeys, ResumptionSecret};
+                                            {EKeys, Ticket#session_ticket.resumption_secret};
                                         false ->
                                             undefined
                                     end,
-                                {EK, ES, Selected};
+                                {EK, ES, Selected, Ticket};
                             bad_binder ->
                                 ?LOG_DEBUG(
                                     #{what => resumption_psk_binder_failed},
@@ -9367,10 +9385,11 @@ do_server_client_hello_cont(
                                 %% Unknown or expired ticket: fall back to a
                                 %% full handshake (RFC 9846 §4.3.11).
                                 {undefined, quic_crypto:derive_early_secret(Cipher, ZeroPSK),
-                                    undefined}
+                                    undefined, undefined}
                         end;
                     _ ->
-                        {undefined, quic_crypto:derive_early_secret(Cipher, ZeroPSK), undefined}
+                        {undefined, quic_crypto:derive_early_secret(Cipher, ZeroPSK), undefined,
+                            undefined}
                 end;
             {error, bad_binder} ->
                 %% Bail out via exit/1; the handler returning
@@ -9382,6 +9401,19 @@ do_server_client_hello_cont(
                     ?QUIC_LOG_META
                 ),
                 alert_and_exit(?TLS_ALERT_DECRYPT_ERROR, State, decrypt_error)
+        end,
+
+    %% A resumed client sends no certificate: it is still the one that
+    %% authenticated when the first ticket was issued.
+    {ResumedCert, ResumedUntil} =
+        case ResumedTicket of
+            undefined ->
+                {undefined, undefined};
+            _ ->
+                {
+                    ResumedTicket#session_ticket.peer_cert,
+                    quic_ticket:authenticated_until(ResumedTicket)
+                }
         end,
 
     %% Server side of the key exchange for the negotiated group: an
@@ -9482,6 +9514,8 @@ do_server_client_hello_cont(
             handshake_keys = {ClientHsKeys, ServerHsKeys},
             early_keys = EarlyKeys,
             early_data_accepted = (EarlyKeys =/= undefined andalso WantsEarlyData),
+            peer_cert = ResumedCert,
+            authenticated_until = ResumedUntil,
             selected_psk = SelectedPsk
         }
     },

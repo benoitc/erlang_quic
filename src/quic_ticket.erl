@@ -49,7 +49,11 @@
 
     %% Ticket creation (server-side)
     create_ticket/5,
-    build_new_session_ticket/1
+    build_new_session_ticket/1,
+    bind_authentication/3,
+    authentication_end/1,
+    authenticated_until/1,
+    is_authenticated/1
 ]).
 
 -include("quic.hrl").
@@ -70,6 +74,10 @@
 %% RFC 9846 Section 4.7.1: a ticket is used for 7 days at most after
 %% issuance, whatever its ticket_lifetime.
 -define(MAX_TICKET_AGE, 604800).
+
+%% RFC 9846 Section 4.7.1: how long one certificate handshake may be
+%% extended by resuming, each time with a new ticket.
+-define(MAX_AUTHENTICATION_AGE, 604800).
 
 %%====================================================================
 %% Ticket Storage API
@@ -217,6 +225,53 @@ create_ticket(ServerName, ResumptionSecret, MaxEarlyData, Cipher, ALPN) ->
         alpn = ALPN
     }.
 
+%% @doc Bind a ticket to the authentication it stands in for: `PeerCert'
+%% is the certificate the peer presented, if any, and `Until' when the
+%% authentication ends. The ticket does not outlive it, and `expired' says
+%% there is nothing left to issue one for.
+-spec bind_authentication(session_ticket(), integer(), binary() | undefined) ->
+    {ok, session_ticket()} | expired.
+bind_authentication(#session_ticket{lifetime = Lifetime} = Ticket, Until, PeerCert) ->
+    case Until - erlang:system_time(second) of
+        Left when Left > 0 ->
+            {ok, Ticket#session_ticket{
+                lifetime = min(Lifetime, Left),
+                authenticated_until = Until,
+                peer_cert = own_copy(PeerCert)
+            }};
+        _ ->
+            expired
+    end.
+
+%% The certificate is a part of the peer's whole Certificate message,
+%% which a reference would keep for as long as the ticket.
+own_copy(undefined) -> undefined;
+own_copy(Cert) -> binary:copy(Cert).
+
+%% @doc When an authentication made now with `PeerCert' ends: with the
+%% certificate, or after seven days.
+-spec authentication_end(binary() | undefined) -> integer().
+authentication_end(PeerCert) ->
+    Now = erlang:system_time(second),
+    case PeerCert =/= undefined andalso quic_cert:not_after(PeerCert) of
+        false -> Now + ?MAX_AUTHENTICATION_AGE;
+        {ok, NotAfter} -> min(NotAfter, Now + ?MAX_AUTHENTICATION_AGE);
+        error -> Now
+    end.
+
+%% @doc When the authentication behind a ticket ends. A ticket that does
+%% not say counts from when it was received.
+-spec authenticated_until(session_ticket()) -> integer().
+authenticated_until(#session_ticket{authenticated_until = undefined, received_at = ReceivedAt}) ->
+    ReceivedAt + ?MAX_AUTHENTICATION_AGE;
+authenticated_until(#session_ticket{authenticated_until = Until}) ->
+    Until.
+
+%% @doc Whether the authentication behind a ticket still holds.
+-spec is_authenticated(session_ticket()) -> boolean().
+is_authenticated(Ticket) ->
+    erlang:system_time(second) < authenticated_until(Ticket).
+
 %% @doc Build a NewSessionTicket message.
 -spec build_new_session_ticket(#session_ticket{}) -> binary().
 build_new_session_ticket(#session_ticket{
@@ -292,6 +347,9 @@ unexpired(Identity, [{_, #session_ticket{lifetime = Lifetime} = Ticket, StoredAt
         false ->
             {ok, Ticket}
     end;
+unexpired(Identity, [_StoredByAnotherVersion], Tab) ->
+    ets:delete(Tab, Identity),
+    error;
 unexpired(_Identity, [], _Tab) ->
     error.
 

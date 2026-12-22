@@ -127,6 +127,33 @@ issued_ticket_ends_with_its_lifetime_test() ->
         ets:delete(Tab)
     end.
 
+%% An entry left by a version with another record is dropped.
+issued_ticket_of_another_version_test() ->
+    Tab = ets:new(issued, [set, public]),
+    try
+        Old = erlang:delete_element(record_info(size, session_ticket), issued_ticket()),
+        ets:insert(Tab, {<<"id">>, Old, erlang:monotonic_time(millisecond)}),
+        ?assertEqual(error, quic_ticket:lookup_issued(Tab, <<"id">>)),
+        ?assertEqual([], ets:tab2list(Tab))
+    after
+        ets:delete(Tab)
+    end.
+
+%% Tickets an application kept from earlier versions: without transport
+%% parameters, and without what says how long they are good for.
+ticket_of_an_earlier_version_is_upgraded_test() ->
+    Ticket = create_test_ticket(<<"example.com">>),
+    Fields = tuple_to_list(Ticket),
+    [
+        ?assertEqual(
+            Ticket, quic_connection:upgrade_ticket(list_to_tuple(lists:sublist(Fields, Size)))
+        )
+     || Size <- lists:seq(#session_ticket.transport_params - 1, length(Fields))
+    ],
+    ?assertEqual(
+        Ticket#session_ticket.received_at + 7 * 86400, quic_ticket:authenticated_until(Ticket)
+    ).
+
 %% Must match quic_ticket.
 -define(MAX_TICKETS, 10000).
 

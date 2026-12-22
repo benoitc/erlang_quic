@@ -15,7 +15,7 @@
 -include_lib("public_key/include/public_key.hrl").
 
 -export([validate_server/4, validate_client/3, cacerts_from_file/1, resolve_cacerts/1]).
--export([requests_client_cert/1, check_client_auth/1, host_address/1, dns_name/1]).
+-export([not_after/1, requests_client_cert/1, check_client_auth/1, host_address/1, dns_name/1]).
 
 -define(MAX_PATH_LENGTH, 10).
 
@@ -26,6 +26,9 @@
 %% Paths validated before giving up. Each can cost a signature check per
 %% certificate.
 -define(MAX_VALIDATIONS, 32).
+
+%% 1970-01-01T00:00:00Z in gregorian seconds.
+-define(UNIX_EPOCH, 62167219200).
 
 %% @doc Validate a server's certificate chain and identity.
 %%
@@ -74,6 +77,27 @@ validate_client(Leaf, Intermediates, CaCerts) when is_binary(Leaf) ->
         ok -> verify_usage(Leaf, client, Anchors);
         {error, _} = Error -> Error
     end.
+
+%% @doc When a certificate's validity ends, in seconds of Unix time.
+-spec not_after(binary()) -> {ok, integer()} | error.
+not_after(Cert) ->
+    try
+        #'OTPCertificate'{tbsCertificate = #'OTPTBSCertificate'{validity = Validity}} =
+            public_key:pkix_decode_cert(Cert, otp),
+        {ok, unix_time(Validity#'Validity'.notAfter)}
+    catch
+        _:_ -> error
+    end.
+
+%% RFC 5280 Section 4.1.2.5: a two-digit year of 50 or more is in the
+%% 20th century.
+unix_time({utcTime, [Y1, Y2 | _] = Time}) when [Y1, Y2] >= "50" ->
+    unix_time({generalTime, "19" ++ Time});
+unix_time({utcTime, Time}) ->
+    unix_time({generalTime, "20" ++ Time});
+unix_time({generalTime, Time}) ->
+    {ok, [Y, Mo, D, H, Mi, S], "Z"} = io_lib:fread("~4d~2d~2d~2d~2d~2d", Time),
+    calendar:datetime_to_gregorian_seconds({{Y, Mo, D}, {H, Mi, S}}) - ?UNIX_EPOCH.
 
 %% @doc Whether a server with these options asks the client for a
 %% certificate: `verify' (`true' or `verify_peer') asks and accepts a

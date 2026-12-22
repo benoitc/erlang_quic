@@ -34,9 +34,10 @@ no_early_keys_without_remembered_params_test() ->
 
 old_ticket_is_used_without_0rtt_test() ->
     {ok, _} = application:ensure_all_started(quic),
-    %% The record as it was before transport_params and verified_by.
-    Size = tuple_size(ticket(#{})),
-    Old = erlang:delete_element(Size - 1, erlang:delete_element(Size, ticket(#{}))),
+    %% The record as it was before transport_params.
+    Old = list_to_tuple(
+        lists:sublist(tuple_to_list(ticket(#{})), #session_ticket.transport_params - 1)
+    ),
     ?assertNot(with_connection(Old, fun quic:has_early_keys/1)).
 
 remembered_limits_bind_0rtt_test() ->

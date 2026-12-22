@@ -240,6 +240,16 @@ All notable changes to this project will be documented in this file.
   has for `require_client_cert`, which it used to ignore. A listener
   started without `quic:start_server/3` now has its client certificate
   options checked too.
+- Resuming no longer extends a client's certificate past its end. A
+  server gives a new ticket on every resumed connection, so a client that
+  kept resuming was never asked for its certificate again, also after it
+  had expired. A ticket now ends with the client's certificate, or seven
+  days after the handshake that checked it, whichever comes first, and a
+  ticket issued on a resumed connection keeps that end (RFC 9846
+  Section 4.7.1). The client then does a full handshake.
+- `quic:peercert/1` returns the client's certificate on a resumed
+  connection. It returned `{error, no_peercert}`, so a server could not
+  tell who the client was.
 
 ## [3.4.0] - 2026-12-13
 

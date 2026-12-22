@@ -51,6 +51,24 @@ validate_server_test_() ->
             []
     end.
 
+%% UTCTime up to 2049 and GeneralizedTime from 2050 (RFC 5280 Section 4.1.2.5).
+not_after_test_() ->
+    NotAfter = fun(Time) ->
+        K = gen_key(),
+        #{cert := Cert, key := _} = public_key:pkix_test_root_cert("Root", [{key, K}]),
+        #'OTPCertificate'{tbsCertificate = Tbs} = public_key:pkix_decode_cert(Cert, otp),
+        Validity = (Tbs#'OTPTBSCertificate'.validity)#'Validity'{notAfter = Time},
+        quic_cert:not_after(
+            public_key:pkix_sign(Tbs#'OTPTBSCertificate'{validity = Validity}, K)
+        )
+    end,
+    [
+        ?_assertEqual({ok, 1893456000}, NotAfter({utcTime, "300101000000Z"})),
+        ?_assertEqual({ok, 946684799}, NotAfter({utcTime, "991231235959Z"})),
+        ?_assertEqual({ok, 253402300799}, NotAfter({generalTime, "99991231235959Z"})),
+        ?_assertEqual(error, quic_cert:not_after(<<"not a certificate">>))
+    ].
+
 %% Regression (#188): a wildcard-only certificate (`*.example.test', no
 %% exact SAN) is what most large sites serve, www.google.com included.
 %% The hostname check used to reject every one of them.

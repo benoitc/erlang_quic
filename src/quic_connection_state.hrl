@@ -390,6 +390,10 @@
     %% Peer certificate (received during TLS handshake)
     peer_cert :: binary() | undefined,
     peer_cert_chain = [] :: [binary()],
+    %% Until when the peer's authentication holds for the tickets of this
+    %% connection. A server sets it when it resumes; a full handshake
+    %% leaves it undefined and starts the time when the ticket is issued.
+    authenticated_until :: integer() | undefined,
     server_cert :: binary() | undefined,
     server_cert_chain = [] :: [binary()],
     server_private_key :: term() | undefined,

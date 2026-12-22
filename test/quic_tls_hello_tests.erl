@@ -275,6 +275,95 @@ bad_binder_keeps_ticket_test() ->
         ets:delete(Tab)
     end.
 
+%% RFC 9846 Section 4.7.1: a ticket stands in for the certificate the
+%% client authenticated with, and so does every ticket issued on a
+%% connection it resumed, until that authentication ends.
+resumption_keeps_the_client_authentication_test() ->
+    with_tickets(fun(Tab) ->
+        Until = erlang:system_time(second) + 60,
+        Resumed = resume(bound_ticket(Until), Tab),
+        ?assertMatch(#{source := ticket}, (Resumed#state.hs)#hs.selected_psk),
+        ?assertEqual(<<"client cert">>, (Resumed#state.hs)#hs.peer_cert),
+        ?assertMatch(
+            [
+                #session_ticket{
+                    lifetime = Lifetime,
+                    authenticated_until = Until,
+                    peer_cert = <<"client cert">>
+                }
+            ] when Lifetime =< 60,
+            issue(Resumed, Tab)
+        )
+    end).
+
+%% Past its end the ticket gives a full handshake.
+no_resumption_after_the_authentication_ended_test() ->
+    with_tickets(fun(Tab) ->
+        S = resume(bound_ticket(erlang:system_time(second)), Tab),
+        ?assertEqual(undefined, (S#state.hs)#hs.selected_psk),
+        ?assertEqual(undefined, (S#state.hs)#hs.peer_cert)
+    end).
+
+%% The end passed during a handshake that resumed.
+no_ticket_after_the_authentication_ended_test() ->
+    with_tickets(fun(Tab) ->
+        #state{hs = HS} = S = resume(bound_ticket(erlang:system_time(second) + 60), Tab),
+        Ended = HS#hs{authenticated_until = erlang:system_time(second)},
+        ?assertEqual([], issue(S#state{hs = Ended}, Tab))
+    end).
+
+%% A full handshake counts for as long as the client's certificate is
+%% valid, and for seven days at most.
+full_handshake_authentication_end_test() ->
+    Week = 7 * 86400,
+    with_tickets(fun(Tab) ->
+        #state{hs = HS} = S = server_after(client_hello(), Tab),
+        [Plain] = issue(S, Tab),
+        ?assertEqual(undefined, Plain#session_ticket.peer_cert),
+        ?assert(abs(Plain#session_ticket.authenticated_until - Week - now_s()) =< 5),
+        true = ets:delete_all_objects(Tab),
+        #{cert := Cert} = public_key:pkix_test_root_cert("client", [
+            {key, {namedCurve, secp256r1}}, {validity, {date(), date()}}
+        ]),
+        {ok, NotAfter} = quic_cert:not_after(Cert),
+        Issued = issue(S#state{hs = HS#hs{peer_cert = Cert}}, Tab),
+        case NotAfter > now_s() of
+            true ->
+                ?assertMatch(
+                    [#session_ticket{authenticated_until = NotAfter, peer_cert = Cert}], Issued
+                );
+            false ->
+                ?assertEqual([], Issued)
+        end
+    end).
+
+now_s() ->
+    erlang:system_time(second).
+
+with_tickets(Fun) ->
+    Tab = ets:new(issued, [set, public]),
+    try
+        Fun(Tab)
+    after
+        ets:delete(Tab)
+    end.
+
+bound_ticket(Until) ->
+    (ticket())#session_ticket{authenticated_until = Until, peer_cert = <<"client cert">>}.
+
+resume(Ticket, Tab) ->
+    true = quic_ticket:store_issued(Tab, Ticket),
+    S = server_after(client_hello(#{session_ticket => Ticket}), Tab),
+    true = ets:delete_all_objects(Tab),
+    S.
+
+%% The tickets the server stores when its handshake completes in S.
+issue(#state{hs = HS} = S, Tab) ->
+    _ = quic_connection:send_new_session_ticket(S#state{
+        alpn = <<"h3">>, hs = HS#hs{resumption_secret = <<7:256>>}
+    }),
+    [T || {_, T, _} <- ets:tab2list(Tab)].
+
 ticket() ->
     T = quic_ticket:create_ticket(<<"localhost">>, <<7:256>>, 0, aes_128_gcm, <<"h3">>),
     T#session_ticket{transport_params = #{}}.
