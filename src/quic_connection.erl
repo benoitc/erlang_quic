@@ -7296,7 +7296,8 @@ process_frame(Level, {ack, Ranges, AckDelay, _ECN}, State0) ->
             LateAcked = maps:get(late_acked, AckMeta, []),
             case Level of
                 app ->
-                    app_ack_tail(AckedPackets, LostPackets, LateAcked, State1);
+                    Spurious = maps:get(spurious_congestion, AckMeta, false),
+                    app_ack_tail(AckedPackets, LostPackets, LateAcked, Spurious, State1);
                 _ ->
                     handshake_ack_tail(Level, LostPackets, LateAcked, State1)
             end
@@ -8014,7 +8015,7 @@ peer_takes_ack_frequency(#state{transport_params = TP}) ->
 %% application space has streams, PMTU probes and a send queue, so the
 %% handshake spaces take the short path: replay what was lost, at their
 %% own encryption level.
-app_ack_tail(AckedPackets, LostPackets0, LateAcked, State0) ->
+app_ack_tail(AckedPackets, LostPackets0, LateAcked, Spurious, State0) ->
     {LostPackets, State1} = drop_late_acked(app, LateAcked, LostPackets0, State0),
     %% Handle PMTU probe ACKs. Only walk the acked list when a
     %% probe is actually outstanding - the common bulk-ACK case
@@ -8076,7 +8077,9 @@ app_ack_tail(AckedPackets, LostPackets0, LateAcked, State0) ->
 
     %% cwnd may have reopened: held handshake packets, then held control
     %% frames, then the send queue, retransmit_stream entries included.
-    State7 = send_held(drain_pending_hs(State4b)),
+    News =
+        AckedPackets =/= [] orelse LostPackets =/= [] orelse LateAcked =/= [] orelse Spurious,
+    State7 = send_held_after_ack(News, drain_pending_hs(State4b)),
     %% Finish the parked streams this ACK carried data of.
     State8 = complete_parked(AckedPackets, LateAcked, State7),
     %% The PTO is re-armed once per receive pass, not once per ACK frame:
@@ -8086,6 +8089,13 @@ app_ack_tail(AckedPackets, LostPackets0, LateAcked, State0) ->
         #state{recv_pass = true} -> State8#state{pto_dirty = true};
         _ -> flush_event(State8, rearm)
     end.
+
+%% An ACK frame that acknowledged nothing new and undid no window cut made
+%% no room for the held control frames.
+send_held_after_ack(false, #state{ctrl_queue = {Held, _}} = State) when Held > 0 ->
+    State;
+send_held_after_ack(_News, State) ->
+    send_held(State).
 
 handshake_ack_tail(Level, LostPackets0, LateAcked, State0) ->
     {LostPackets, State1} = drop_late_acked(Level, LateAcked, LostPackets0, State0),

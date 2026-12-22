@@ -211,6 +211,10 @@ All notable changes to this project will be documented in this file.
 - When the loss timer declares a packet lost, the waiting control
   frames are sent with the room that gives. A retransmission used to
   wait behind them for the next acknowledgement or PTO probe.
+- An ACK frame that acknowledges no packet, declares none lost and
+  shows no loss to have been spurious no longer tries to send the
+  waiting control frames. With the window partly open, each such frame
+  used to build the first waiting packet and put it back.
 
 ## [3.4.0] - 2026-12-13
 
