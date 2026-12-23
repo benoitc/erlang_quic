@@ -59,11 +59,15 @@ select_cipher(ClientCipherSuites, ServerPreference, Hash) ->
         Cipher -> Cipher
     end.
 
+%% Identities looked up for one ClientHello. Each lookup may call
+%% `psk_callback', and a ClientHello has room for thousands.
+-define(MAX_PSK_LOOKUPS, 32).
+
 %% @doc Server: the first offered external PSK `PskConfig' knows, each identity looked up once.
 -spec known_external_psk(map(), map() | undefined) ->
     {ok, #{identity_idx := non_neg_integer(), identity := binary(), secret := binary()}} | none.
 known_external_psk(#{pre_shared_key := #{identities := Identities}}, #{} = PskConfig) ->
-    find_known_psk(Identities, 0, PskConfig);
+    find_known_psk(lists:sublist(Identities, ?MAX_PSK_LOOKUPS), 0, PskConfig);
 known_external_psk(_ClientHello, _PskConfig) ->
     none.
 

@@ -97,6 +97,11 @@
 %% without spending the budget.
 -define(H3_BUFFER_CHUNK_OVERHEAD, 64).
 
+%% The interim (1xx) responses a client takes for one request, added up as
+%% RFC 9114 Section 4.2.2 sizes a field section: some 25,000 with a :status
+%% alone.
+-define(H3_MAX_INTERIM_SIZE, 16#100000).
+
 %%====================================================================
 %% QPACK Error Codes (RFC 9204 Section 8.2)
 %%====================================================================
@@ -181,7 +186,18 @@
     flow = auto :: auto | manual | held | abandoned,
     received = 0 :: non_neg_integer(),
     unconsumed = 0 :: non_neg_integer(),
-    consumed_sent = 0 :: non_neg_integer()
+    consumed_sent = 0 :: non_neg_integer(),
+
+    %% The code of the peer's STOP_SENDING, which QUIC answered with a
+    %% reset: nothing more can be sent on the stream.
+    stopped :: non_neg_integer() | undefined,
+
+    %% Bytes the partial frame kept for the stream is complete at, 0 when
+    %% there is none or its length is not in yet.
+    frame_await = 0 :: non_neg_integer(),
+
+    %% Field section sizes of the interim (1xx) responses so far.
+    interim_size = 0 :: non_neg_integer()
 }).
 
 %%====================================================================

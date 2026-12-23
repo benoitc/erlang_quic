@@ -170,3 +170,27 @@ server_tp(Extra) ->
 client() ->
     #state{cfg = Cfg} = S = quic_connection_test_support:state_with_keys(client),
     S#state{dcid = <<"server-c">>, cfg = Cfg#conn_cfg{original_dcid = <<"orig-dci">>}}.
+
+%%====================================================================
+%% Unknown parameters (RFC 9000 Sections 7.4 and 7.4.2)
+%%====================================================================
+
+%% Values that decode as nothing in particular, a reserved id (27) among them.
+unknown_parameters_are_ignored_test() ->
+    Known = <<16#04, 1, 10>>,
+    Unknown = <<
+        <<(quic_varint:encode(Id))/binary, 3, 16#ff, 0, 1>>
+     || Id <- [27 | lists:seq(16#1000, 16#1400)]
+    >>,
+    ?assertEqual(
+        quic_tls:decode_transport_params(Known),
+        quic_tls:decode_transport_params(<<Unknown/binary, Known/binary>>)
+    ).
+
+a_repeated_unknown_parameter_is_an_error_test() ->
+    P = <<(quic_varint:encode(16#1000))/binary, 0>>,
+    ?assertMatch({ok, _}, quic_tls:decode_transport_params(P)),
+    ?assertMatch(
+        {error, {transport_parameter_error, duplicate_parameter, _}},
+        quic_tls:decode_transport_params(<<P/binary, 16#04, 1, 10, P/binary>>)
+    ).

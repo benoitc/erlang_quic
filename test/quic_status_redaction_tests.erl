@@ -17,34 +17,52 @@
 -define(PSK_ID, <<"redaction-test-psk">>).
 
 %%====================================================================
-%% Server connection that exits on a TLS alert
+%% Server connection that crashes during its handshake
 %%====================================================================
 
-tls_alert_crash_report_has_no_secret_test_() ->
-    {timeout, 30, fun tls_alert_crash_report_has_no_secret/0}.
+handshake_crash_report_has_no_secret_test_() ->
+    {timeout, 30, fun handshake_crash_report_has_no_secret/0}.
 
-tls_alert_crash_report_has_no_secret() ->
-    with_server(fun(#{port := Port, secrets := Secrets}) ->
+handshake_crash_report_has_no_secret() ->
+    with_server(fun(#{name := Name, port := Port, secrets := Secrets}) ->
+        {ok, Sock} = gen_udp:open(0, [binary, {active, false}]),
+        %% A client that never hears the server's answer.
+        Adapter = #{
+            send_fun => fun(IP, _Port, Packet) -> gen_udp:send(Sock, IP, Port, Packet) end,
+            close_fun => fun() -> gen_udp:close(Sock) end,
+            local => {{127, 0, 0, 1}, 0},
+            socket_ref => make_ref()
+        },
+        Opts = #{
+            alpn => [<<"h3">>],
+            verify => false,
+            socket_backend => adapter,
+            socket_adapter => Adapter
+        },
+        {ok, Client} = quic:connect(<<"127.0.0.1">>, Port, Opts, self()),
+        Conn = wait_server_connection(Name, 100),
         Events = captured(fun() ->
-            {ok, Conn} = quic:connect(
-                <<"127.0.0.1">>, Port, #{alpn => [<<"not-served">>], verify => false}, self()
-            ),
-            receive
-                {quic, Conn, {closed, _}} -> ok
-            after ?TIMEOUT -> error(no_close)
-            end,
-            _ = quic:safe_close(Conn),
+            sys:terminate(Conn, redaction_test),
             timer:sleep(200)
         end),
+        _ = quic:safe_close(Client),
         [Report | _] = [
             E
          || #{msg := {report, #{label := {gen_statem, terminate}}}} = E <- Events
         ],
-        #{msg := {report, #{reason := {exit, Reason, _}, state := {_, Data}}}} = Report,
-        ?assertEqual({tls_alert, no_application_protocol}, Reason),
+        #{msg := {report, #{state := {_, Data}}}} = Report,
         assert_absent(Secrets, Events),
         ?assertMatch(#state{hs = #hs{server_private_key = redacted}}, Data)
     end).
+
+wait_server_connection(Name, Tries) when Tries > 0 ->
+    case quic:get_server_connections(Name) of
+        {ok, [Conn]} ->
+            Conn;
+        _ ->
+            timer:sleep(20),
+            wait_server_connection(Name, Tries - 1)
+    end.
 
 %%====================================================================
 %% Stack traces: format_status/1 never sees them

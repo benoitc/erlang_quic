@@ -71,8 +71,8 @@ both yields `{error, {bad_opts, psk_conflict}}`.
 }).
 ```
 
-Lookup order is `psk_callback` first, then `psks` map. Either or
-both may be configured. They may coexist with `cert`/`key`. Without
+Lookup order is `psk_callback` first, then `psks` map, for the first 32
+identities a client offers. Either or both may be configured. They may coexist with `cert`/`key`. Without
 PSK config and without `cert`/`key`, `start_server/3` returns
 `{error, no_auth_method}`.
 

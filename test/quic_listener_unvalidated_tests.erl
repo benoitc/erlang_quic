@@ -124,7 +124,7 @@ never_policy_accepts_retry_token_test() ->
     ?assertEqual(
         {spawn_validated, <<"odcid123">>, DCID},
         quic_listener:decide_address_validation(
-            Initial, ?QUIC_VERSION_1, Addr, Secret, never, 600000
+            Initial, ?QUIC_VERSION_1, Addr, Secret, never, 600000, quic_address_token:new_used([])
         )
     ).
 
@@ -183,7 +183,8 @@ unreadable_token_does_not_ask_the_decision_fun_test() ->
             ?ADDR,
             ?SECRET,
             fun(_) -> error(decision_fun_called) end,
-            ?MAX_AGE
+            ?MAX_AGE,
+            quic_address_token:new_used([])
         )
     ).
 
@@ -362,7 +363,13 @@ wait_for_flag(Flag, Tries) ->
 
 decide(Policy, Token) ->
     quic_listener:decide_address_validation(
-        initial(Token), ?QUIC_VERSION_1, ?ADDR, ?SECRET, Policy, ?MAX_AGE
+        initial(Token),
+        ?QUIC_VERSION_1,
+        ?ADDR,
+        ?SECRET,
+        Policy,
+        ?MAX_AGE,
+        quic_address_token:new_used([])
     ).
 
 initial(Token) ->

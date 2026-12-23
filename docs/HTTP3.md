@@ -47,7 +47,7 @@ Establish an HTTP/3 connection to a server.
 | `quic_opts` | map | - | Additional QUIC options |
 | `notify_streams_available` | boolean | `false` | After a request refused with `{error, stream_limit}`, send `{streams_available, bidi}` once one would open again |
 | `qpack_never_indexed` | boolean | `false` | Deliver a field the server sent as a never-indexed literal as `{Name, Value, never_indexed}`; see [Never-indexed fields](#never-indexed-fields) |
-| `max_buffered_body` | integer | 16 MiB | Bytes held across the connection's streams: partial frames, and push streams that arrive before their PUSH_PROMISE. A stream whose partial frame would pass it is reset with `H3_EXCESSIVE_LOAD`; push streams waiting for their promise past it close the connection with that code |
+| `max_buffered_body` | integer | 16 MiB | Bytes held across the connection's streams: partial frames past the first `max_field_section_size` bytes, and push streams that arrive before their PUSH_PROMISE. A stream whose partial frame would pass it is reset with `H3_EXCESSIVE_LOAD`; push streams waiting for their promise past it close the connection with that code |
 
 **Example:**
 
@@ -996,7 +996,7 @@ The connection owner process receives messages in the form `{quic_h3, Conn, Even
 | Event | Description |
 |-------|-------------|
 | `{request, StreamId, Method, Path, Headers}` | Request received (server) |
-| `{response, StreamId, Status, Headers}` | Response headers received (client). `Status` is the parsed status, and `Headers` is the field section as it arrived, `:status` included. Do not prepend `Status` to `Headers`: the pseudo-header is already there, and two of one is a malformed response |
+| `{response, StreamId, Status, Headers}` | Response headers received (client). `Status` is the parsed status, and `Headers` is the field section as it arrived, `:status` included. Do not prepend `Status` to `Headers`: the pseudo-header is already there, and two of one is a malformed response. Interim (1xx) responses come as this event too, up to 1 MiB of headers per request; past that the stream is reset with `H3_EXCESSIVE_LOAD` |
 | `{data, StreamId, Data, Fin}` | Body data received |
 | `{trailers, StreamId, Trailers}` | Trailers received |
 | `{send_ready, StreamId}` | The send queue has drained after a write on `StreamId` was refused with `send_queue_full`; sent to the refused caller, not the owner |
@@ -1054,6 +1054,17 @@ when this library resets the stream for an error, and, with reason
 `{shutdown, connection_closed}`, when the peer closes the connection.
 A handler that cancels its own stream with `cancel/2,3` or closes the
 connection keeps running.
+
+After a STOP_SENDING, `send_response/4`, `send_data/4` and the other
+response calls on the stream return `{error, stream_closed}`, or
+`{error, unknown_stream}` once the request has ended too. A process
+registered for the stream still gets the rest of the request body, since
+a client may stop the response and go on sending. When none is, and the
+server has a request handler, the body is dropped and the client is asked
+to stop sending it. A request whose STOP_SENDING arrived before it was
+dispatched starts no handler; the connection owner gets the `request` and
+`stop_sending` events. It gets neither for a request that was complete and
+still waiting for SETTINGS (`defer_requests_until_settings`).
 
 ## Module Internals
 

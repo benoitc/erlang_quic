@@ -93,7 +93,7 @@ on `inet6`, `{ip, _}` or `{ifaddr, _}`.
 | `max_unvalidated_connections` | integer or `infinity` | 1024 | Connections whose client address is not yet validated (RFC 9000 Section 8.1), across the server's listener pool, past which a client without a token is sent a Retry, whatever `address_validation` says |
 | `address_validation` | `never`, `always` or `fun(({IP, Port}) -> boolean())` | `never` | Whether a client must prove its address with a Retry before the server starts a connection for it (RFC 9000 Section 8.1.2). `always` sends a Retry to every client without a valid token. With `never`, a busy server still sends a Retry to a client without a token: past `max_unvalidated_connections`, or at `max_connections` while a client with a validated address would still fit. With a function, the listener calls it for each Initial without a valid token and sends a Retry when it returns `true`; see [Retry only under load](#retry-only-under-load) |
 | `datagram_filter` | `fun((Source, Datagram) -> {ok, Datagram1} \| {ok, Datagram1, Source1} \| drop)` | - | Called for every datagram before the listener reads its connection ID; see "Filtering datagrams" below |
-| `address_token_max_age_ms` | integer | 600000 | How long, in ms, a token the server sent in NEW_TOKEN lets the client skip the Retry on a later connection. A Retry token is accepted for at most 10 seconds, or for this value if it is lower |
+| `address_token_max_age_ms` | integer | 600000 | How long, in ms, a token the server sent in NEW_TOKEN lets the client skip the Retry on a later connection. Each such token does so once. A Retry token is accepted for at most 10 seconds, or for this value if it is lower |
 
 #### Retry only under load
 

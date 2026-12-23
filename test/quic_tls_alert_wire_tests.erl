@@ -21,7 +21,7 @@ client_alert_test_() ->
 %% negotiated-group check, which is an immediate-exit alert site.
 a_client_alert_reaches_the_server() ->
     %% quic:connect/4 links the connection to the caller, and the client
-    %% exits with {tls_alert, _} by design here.
+    %% exits with {shutdown, {tls_alert, _}} by design here.
     process_flag(trap_exit, true),
     Self = self(),
     ok = meck:new(quic_tls, [passthrough, unstick]),

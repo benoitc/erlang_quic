@@ -655,3 +655,12 @@ decode_no_crash_test_() ->
         end}
      || N <- lists:seq(1, length(Patterns))
     ].
+
+frame_size_test() ->
+    Frame = quic_h3_frame:encode_headers(binary:copy(<<"h">>, 100)),
+    Sizes = [
+        quic_h3_frame:frame_size(binary:part(Frame, 0, N))
+     || N <- lists:seq(0, byte_size(Frame))
+    ],
+    %% one type byte and two length bytes
+    ?assertEqual([0, 0, 0 | lists:duplicate(101, 103)], Sizes).

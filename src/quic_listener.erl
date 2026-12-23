@@ -195,8 +195,9 @@
     %% (socket backend only; see quic_socket:start_shared_sender/1).
     send_sender :: pid() | undefined,
     send_gso_counter :: atomics:atomics_ref() | undefined,
-    %% Refusal allowance: slot 1 the window (monotonic second), slot 2 the count
-    refusals :: atomics:atomics_ref(),
+    %% For refusals and for stateless resets: slot 1 the window, slot 2 the
+    %% count, and for resets slot 3 the credit left from the start
+    allowances :: {Refusals :: atomics:atomics_ref(), Resets :: atomics:atomics_ref()},
     port :: inet:port_number(),
     tls :: #listener_tls{},
     %% Connection ID -> Pid mapping
@@ -204,9 +205,12 @@
     %% Pid -> Connection ID, for the connections this listener started,
     %% so an exit deletes by key instead of scanning `connections'
     cid_index :: ets:tid(),
-    %% The connections this listener started whose client address is not
-    %% yet validated
-    unvalidated :: ets:tid(),
+    %% The server's connections whose client address is not yet validated,
+    %% and the others, one row each: `connections' has a row per
+    %% connection ID
+    counted :: {Unvalidated :: ets:tid(), Validated :: ets:tid()},
+    %% NEW_TOKEN tokens already used
+    used_tokens :: ets:tid(),
     max_unvalidated = ?DEFAULT_MAX_UNVALIDATED_CONNECTIONS :: non_neg_integer() | infinity,
     tickets_table :: ets:tid(),
     %% Whether this listener owns the ETS tables (false in pool mode)
@@ -502,7 +506,7 @@ handle_continue(discover_manager, {Socket, SocketState, Backend, Opts, Preferred
     ALPNList = maps:get(alpn, Opts, [<<"h3">>]),
     ConnHandler = maps:get(connection_handler, Opts, undefined),
 
-    {ConnTab, TicketTab, Unvalidated, IndexOpts, OwnsTables} = get_tables(Opts),
+    {ConnTab, TicketTab, Counted, UsedTokens, IndexOpts, OwnsTables} = get_tables(Opts),
 
     %% Get actual port and bound address
     ActualPort = get_socket_port(Socket, SocketState, Backend),
@@ -527,7 +531,7 @@ handle_continue(discover_manager, {Socket, SocketState, Backend, Opts, Preferred
         gro_receiver = GROReceiver,
         send_sender = SendSender,
         send_gso_counter = SendGSOCounter,
-        refusals = new_refusal_allowance(),
+        allowances = {new_refusal_allowance(), new_reset_allowance()},
         port = ActualPort,
         tls = #listener_tls{
             cert = Cert,
@@ -540,7 +544,8 @@ handle_continue(discover_manager, {Socket, SocketState, Backend, Opts, Preferred
         },
         connections = ConnTab,
         cid_index = ets:new(quic_cid_index, [bag, private | IndexOpts]),
-        unvalidated = Unvalidated,
+        counted = Counted,
+        used_tokens = UsedTokens,
         max_unvalidated = maps:get(
             max_unvalidated_connections, Opts, ?DEFAULT_MAX_UNVALIDATED_CONNECTIONS
         ),
@@ -761,8 +766,11 @@ handle_cast({retire_cid, CID}, #listener_state{connections = Conns, cid_index = 
         [] -> ok
     end,
     {noreply, State};
-handle_cast({address_validated, ConnPid}, #listener_state{unvalidated = Unvalidated} = State) ->
-    ets:delete(Unvalidated, ConnPid),
+handle_cast(
+    {address_validated, ConnPid},
+    #listener_state{counted = {Unvalidated, ValidatedTab}} = State
+) ->
+    ets:insert(ValidatedTab, ets:take(Unvalidated, ConnPid)),
     {noreply, State};
 handle_cast(_Msg, State) ->
     {noreply, State}.
@@ -1046,6 +1054,13 @@ dispatch_batched_packets(
 %% Refusals (RFC 9000 Section 5.2.2) each listener sends per second.
 -define(MAX_REFUSALS_PER_SECOND, 100).
 
+%% Stateless resets each listener sends per window (RFC 9000 Section
+%% 10.3.3). The peers of a restarted server all send at once and then
+%% back off, so a new listener has a credit beyond that, spent once.
+-define(MAX_RESETS_PER_WINDOW, 500).
+-define(RESET_WINDOW_MS, 100).
+-define(RESET_START_CREDIT, 32768).
+
 %% Group packets by their destination connection
 group_packets_by_conn([], _DCIDLen, _Conns, Acc) ->
     Acc;
@@ -1184,7 +1199,7 @@ recv_drops() ->
 terminate(_Reason, #listener_state{
     connections = ConnTab,
     cid_index = Index,
-    unvalidated = Unvalidated,
+    counted = Counted,
     tickets_table = TicketTab,
     owns_tables = OwnsTables,
     socket_state = SocketState,
@@ -1207,7 +1222,7 @@ terminate(_Reason, #listener_state{
             safe_delete_table(ConnTab),
             safe_delete_table(TicketTab);
         false ->
-            quic_listener_manager:delete_routes(Index, ConnTab, Unvalidated)
+            quic_listener_manager:delete_routes(Index, ConnTab, Counted)
     end,
     ok;
 terminate(_Reason, _) ->
@@ -1322,33 +1337,40 @@ add_cid(CID, ConnPid, #listener_state{connections = Conns, cid_index = Index}) -
 
 %% Remove all CIDs associated with this connection
 cleanup_connection(Pid, #listener_state{
-    connections = Conns, cid_index = Index, unvalidated = Unvalidated
+    connections = Conns,
+    cid_index = Index,
+    counted = {Unvalidated, ValidatedTab}
 }) ->
     ets:delete(Unvalidated, Pid),
+    ets:delete(ValidatedTab, Pid),
     lists:foreach(fun({_, CID}) -> ets:delete_object(Conns, {CID, Pid}) end, ets:take(Index, Pid)).
 
 %% Use provided ETS table or create new one for connection tracking
 %% When using pool mode, the supervisor is in the options, query it for the
 %% table manager and get the table from it.
-%% Returns {ConnTab, TicketTab, Unvalidated, IndexOpts, OwnsTable} where
-%% OwnsTable indicates if this listener should delete the tables on
-%% terminate. In pool mode the listeners share the unvalidated count, as
-%% they share the routing table max_connections is read from.
+%% Returns {ConnTab, TicketTab, {Unvalidated, Validated}, UsedTokens,
+%% IndexOpts, OwnsTable} where OwnsTable indicates if this listener should
+%% delete the tables on terminate. In pool mode the listeners share the
+%% connection counts, so the limits hold for the whole server, and the used
+%% tokens, as any of them may get the next Initial with a token.
 %% In pool mode the manager inherits the listener's CID index, so it can
 %% remove the listener's routes when the listener is killed.
 get_tables(#{supervisor := SupPid}) ->
     Children = supervisor:which_children(SupPid),
     {quic_listener_manager, ManagerPid, _, _} = lists:keyfind(quic_listener_manager, 1, Children),
-    {ok, {ConnTab, TicketTab, Unvalidated}} = quic_listener_manager:get_tables(ManagerPid),
+    {ok, {ConnTab, TicketTab, Counted, UsedTokens}} = quic_listener_manager:get_tables(ManagerPid),
     % Pool mode - don't own tables
-    {ConnTab, TicketTab, Unvalidated, [quic_listener_manager:cid_index_heir(ManagerPid)], false};
+    {ConnTab, TicketTab, Counted, UsedTokens, [quic_listener_manager:cid_index_heir(ManagerPid)],
+        false};
 get_tables(_) ->
     ConnTab = ets:new(quic_connections, [set, protected]),
     %% Public: the connections store the tickets they issue here.
     TicketTab = ets:new(quic_tickets, [set, public]),
     Unvalidated = ets:new(quic_unvalidated, [set, private]),
+    Validated = ets:new(quic_validated, [set, private]),
     % Standalone mode - own tables
-    {ConnTab, TicketTab, Unvalidated, [], true}.
+    UsedTokens = quic_address_token:new_used([private]),
+    {ConnTab, TicketTab, {Unvalidated, Validated}, UsedTokens, [], true}.
 
 handle_packet(Packet, RemoteAddr, #listener_state{dcid_len = DCIDLen} = State) ->
     case parse_packet_header(Packet, DCIDLen) of
@@ -1513,7 +1535,8 @@ create_connection(
         cid_config = CIDConfig,
         reset_secret = ResetSecret,
         address_validation = Policy,
-        token_max_age_ms = MaxAge
+        token_max_age_ms = MaxAge,
+        used_tokens = UsedTokens
     } = State
 ) ->
     {IP, Port} = RemoteAddr,
@@ -1527,7 +1550,11 @@ create_connection(
             true -> always;
             false -> Policy
         end,
-    case decide_address_validation(Packet, Version, RemoteAddr, ResetSecret, Policy1, MaxAge) of
+    case
+        decide_address_validation(
+            Packet, Version, RemoteAddr, ResetSecret, Policy1, MaxAge, UsedTokens
+        )
+    of
         {send_retry, ClientSCID, RetryToken} ->
             %% Fresh server-chosen CID the client must use as DCID on
             %% its next Initial.
@@ -1564,26 +1591,24 @@ spawn_with_limit(Validated, OrigDCID, RetrySCID, Packet, DCID, Version, RemoteAd
     end.
 
 %% Optional cap on concurrent connections (`max_connections' option,
-%% default `infinity'). The routing table holds the DCID + server CID
-%% pair per connection, so size div 2 approximates the connection count.
-%% A client with a validated address competes only with the other
+%% default `infinity'). A client with a validated address competes only with the other
 %% validated connections, so connections that never validate cannot
 %% hold the cap.
 connection_limit_reached(Validated, #listener_state{
-    connections = Conns, unvalidated = Unvalidated, opts = Opts
+    counted = {Unvalidated, ValidatedTab}, opts = Opts
 }) ->
     case maps:get(max_connections, Opts, infinity) of
         infinity ->
             false;
         Max when is_integer(Max), Validated ->
-            (ets:info(Conns, size) div 2) - ets:info(Unvalidated, size) >= Max;
+            ets:info(ValidatedTab, size) >= Max;
         Max when is_integer(Max) ->
-            (ets:info(Conns, size) div 2) >= Max
+            ets:info(ValidatedTab, size) + ets:info(Unvalidated, size) >= Max
     end.
 
 unvalidated_limit_reached(#listener_state{max_unvalidated = infinity}) ->
     false;
-unvalidated_limit_reached(#listener_state{unvalidated = Unvalidated, max_unvalidated = Max}) ->
+unvalidated_limit_reached(#listener_state{counted = {Unvalidated, _}, max_unvalidated = Max}) ->
     ets:info(Unvalidated, size) >= Max.
 
 create_connection_unconditional(
@@ -1673,17 +1698,20 @@ create_connection_unconditional(
     },
 
     ?LOG_DEBUG(#{what => creating_connection, dcid => DCID}, ?QUIC_LOG_META),
-    case quic_connection:start_server(maps:merge(Opts, ConnOpts)) of
+    case start_connection(maps:merge(Opts, ConnOpts)) of
         {ok, ConnPid} ->
             ?LOG_DEBUG(#{what => connection_created, conn_pid => ConnPid}, ?QUIC_LOG_META),
 
             %% Register connection ID
             add_cid(DCID, ConnPid, State),
             add_cid(ServerCID, ConnPid, State),
-            case Validated of
-                true -> ok;
-                false -> ets:insert(State#listener_state.unvalidated, {ConnPid})
-            end,
+            {Unvalidated, ValidatedTab} = State#listener_state.counted,
+            CountTab =
+                case Validated of
+                    true -> ValidatedTab;
+                    false -> Unvalidated
+                end,
+            ets:insert(CountTab, {ConnPid}),
 
             %% The handler runs before the connection sees the packet, so
             %% ownership has moved before the handshake can complete.
@@ -1718,10 +1746,23 @@ create_connection_unconditional(
                     send_refusal(?QUIC_INTERNAL_ERROR, Packet, DCID, Version, RemoteAddr, State),
                     {error, connection_handler_error}
             end;
+        {error, system_limit} ->
+            ?LOG_DEBUG(#{what => process_limit_reached}, ?QUIC_LOG_META),
+            send_refusal(?QUIC_CONNECTION_REFUSED, Packet, DCID, Version, RemoteAddr, State),
+            {error, system_limit};
         {error, Reason} ->
             ?LOG_WARNING(#{what => start_connection_failed, reason => Reason}, ?QUIC_LOG_META),
             send_refusal(?QUIC_INTERNAL_ERROR, Packet, DCID, Version, RemoteAddr, State),
             {error, Reason}
+    end.
+
+%% At the process limit the spawn raises instead of returning an error.
+%% The listener carries every connection it started, so it must not crash.
+start_connection(Opts) ->
+    try
+        quic_connection:start_server(Opts)
+    catch
+        error:system_limit -> {error, system_limit}
     end.
 
 assign_owner(undefined, _ConnPid, _DCID) ->
@@ -1763,7 +1804,7 @@ send_to_connection(ConnPid, Packet, RemoteAddr) ->
 
 %% RFC 9000 Section 5.2.2: answer a refused Initial with CONNECTION_CLOSE.
 send_refusal(Code, Packet, DCID, Version, {IP, Port}, State) ->
-    #listener_state{refusals = Refusals} = State,
+    #listener_state{allowances = {Refusals, _}} = State,
     case parse_initial_token(Packet) of
         {ok, _Token, ClientSCID, DCID} ->
             case refusal_allowed(Refusals, erlang:monotonic_time(second)) of
@@ -1789,16 +1830,14 @@ new_refusal_allowance() ->
 
 %% At most ?MAX_REFUSALS_PER_SECOND refusals per window; past that, drop.
 refusal_allowed(Ref, Now) ->
-    window_allowed(Ref, Now, ?MAX_REFUSALS_PER_SECOND).
+    allowed(Ref, Now, ?MAX_REFUSALS_PER_SECOND).
 
-%% At most `Max' per window of one second; slot 1 holds the window, slot
-%% 2 the count.
-window_allowed(Ref, Now, Max) ->
-    case Now =< atomics:get(Ref, 1) of
+allowed(Ref, Window, Max) ->
+    case Window =< atomics:get(Ref, 1) of
         true ->
-            (atomics:add_get(Ref, 2, 1) =< Max);
+            atomics:add_get(Ref, 2, 1) =< Max;
         false ->
-            atomics:put(Ref, 1, Now),
+            atomics:put(Ref, 1, Window),
             atomics:put(Ref, 2, 1),
             true
     end.
@@ -1827,7 +1866,8 @@ handle_unknown_packet(
         socket = Socket,
         socket_state = SocketState,
         socket_backend = Backend,
-        reset_secret = Secret
+        reset_secret = Secret,
+        allowances = {_, Resets}
     }
 ) ->
     %% RFC 9000 §10.3: reply to a 1-RTT (short-header) packet we cannot route to
@@ -1844,8 +1884,13 @@ handle_unknown_packet(
     %%     too small to trigger another, so the exchange terminates.
     %%   * Only when a reset secret is configured, so the token is verifiable by a
     %%     peer that received it during the original handshake.
+    %%   * Only within the allowance. A peer whose packet gets no reset sends
+    %%     again and is answered in a later window.
     TriggerSize = byte_size(Packet),
-    case is_short_header_packet(Packet) andalso TriggerSize > 21 andalso is_binary(Secret) of
+    case
+        is_short_header_packet(Packet) andalso TriggerSize > 21 andalso is_binary(Secret) andalso
+            reset_allowed(Resets, erlang:monotonic_time(millisecond))
+    of
         true ->
             Token = compute_stateless_reset_token(Secret, DCID),
             ResetPacket = build_stateless_reset(Token, TriggerSize),
@@ -1853,6 +1898,16 @@ handle_unknown_packet(
         false ->
             ok
     end.
+
+new_reset_allowance() ->
+    Ref = atomics:new(3, []),
+    atomics:put(Ref, 1, erlang:monotonic_time(millisecond) div ?RESET_WINDOW_MS - 1),
+    atomics:put(Ref, 3, ?RESET_START_CREDIT),
+    Ref.
+
+reset_allowed(Ref, NowMs) ->
+    allowed(Ref, NowMs div ?RESET_WINDOW_MS, ?MAX_RESETS_PER_WINDOW) orelse
+        (atomics:get(Ref, 3) > 0 andalso atomics:sub(Ref, 3, 1) =:= ok).
 
 %% Decide whether a freshly arrived Initial gets a Retry, spawns a
 %% validated connection, or spawns an unvalidated one per the
@@ -1870,7 +1925,7 @@ handle_unknown_packet(
 %%     ClientSCID (which we took from the Initial's SCID) carrying
 %%     Token for the client to echo back.
 %%   drop — the Token field cannot be read; no Retry, no connection.
-decide_address_validation(Packet, _Version, Addr, Secret, never, MaxAge) ->
+decide_address_validation(Packet, _Version, Addr, Secret, never, MaxAge, _UsedTokens) ->
     %% A `never' listener sends a Retry while it is busy, and the client
     %% comes back with the token after it may have stopped being busy.
     case parse_initial_token(Packet) of
@@ -1884,9 +1939,13 @@ decide_address_validation(Packet, _Version, Addr, Secret, never, MaxAge) ->
         _ ->
             spawn_unvalidated
     end;
-decide_address_validation(Packet, Version, Addr, Secret, always, MaxAge) ->
-    decide_address_validation(Packet, Version, Addr, Secret, fun(_) -> true end, MaxAge);
-decide_address_validation(Packet, _Version, Addr, Secret, Ask, MaxAge) when is_function(Ask, 1) ->
+decide_address_validation(Packet, Version, Addr, Secret, always, MaxAge, UsedTokens) ->
+    decide_address_validation(
+        Packet, Version, Addr, Secret, fun(_) -> true end, MaxAge, UsedTokens
+    );
+decide_address_validation(Packet, _Version, Addr, Secret, Ask, MaxAge, UsedTokens) when
+    is_function(Ask, 1)
+->
     %% `always' asks nothing and answers `true'. A fun is asked only for an
     %% Initial without a valid token; one with a valid token never reaches
     %% it, and neither does one whose Token field cannot be read.
@@ -1895,7 +1954,7 @@ decide_address_validation(Packet, _Version, Addr, Secret, Ask, MaxAge) when is_f
             %% No token → mint one and require the client to echo it.
             retry_or_spawn(Ask, Secret, Addr, ODCID, ClientSCID);
         {ok, Token, ClientSCID, RetriedDCID} ->
-            case validate_initial_token(Secret, Token, Addr, MaxAge) of
+            case use_token(Secret, Token, Addr, MaxAge, UsedTokens) of
                 {ok, #{kind := retry, odcid := OrigDCID}} ->
                     %% A Retry happened: the original DCID comes from the
                     %% token (RFC 9000 §7.3), and the Initial's DCID is the
@@ -1954,7 +2013,7 @@ guard_decision(Policy) ->
     Policy.
 
 log_decision_failure(Logs, Details) ->
-    case window_allowed(Logs, erlang:monotonic_time(second), 1) of
+    case allowed(Logs, erlang:monotonic_time(second), 1) of
         true -> ?LOG_WARNING(Details#{what => address_validation_failed}, ?QUIC_LOG_META);
         false -> ok
     end.
@@ -1979,6 +2038,19 @@ parse_initial_token(
     end;
 parse_initial_token(_) ->
     {error, not_initial}.
+
+%% A NEW_TOKEN token counts once: a client that sends it again is
+%% treated as one without a valid token.
+use_token(Secret, Token, Addr, MaxAge, UsedTokens) ->
+    case validate_initial_token(Secret, Token, Addr, MaxAge) of
+        {ok, #{kind := new_token} = Decoded} ->
+            case quic_address_token:first_use(UsedTokens, Token, Decoded, MaxAge) of
+                true -> {ok, Decoded};
+                false -> {error, token_used}
+            end;
+        Result ->
+            Result
+    end.
 
 validate_initial_token(Secret, Token, Addr, MaxAge) ->
     case quic_address_token:decode(Secret, Token) of

@@ -129,15 +129,18 @@ control_frame_on_a_request_stream_is_unexpected_test_() ->
     ].
 
 %%====================================================================
-%% Partial frames count against max_buffered_body
+%% Partial frames past one field section count against max_buffered_body
 %%====================================================================
 
 %% Two requests each with most of a 3000-byte HEADERS frame: the second
-%% would take the connection past 4096 bytes, so it alone is reset with
+%% would take the connection past what max_field_section_size (4000) and
+%% max_buffered_body (1000) allow, so it alone is reset with
 %% H3_EXCESSIVE_LOAD and the first is still served.
 partial_frames_share_the_buffer_limit_test_() ->
     {setup, fun setup/0, fun teardown/1, fun() ->
-        {Fake, Conn} = start_server(#{max_buffered_body => 4096}),
+        {Fake, Conn} = start_server(#{
+            max_buffered_body => 1000, settings => #{max_field_section_size => 4000}
+        }),
         Frame = padded_request_headers(3000),
         Split = byte_size(Frame) - 10,
         <<Head:Split/binary, Tail/binary>> = Frame,
@@ -154,9 +157,55 @@ partial_frames_share_the_buffer_limit_test_() ->
         stop(Conn, Fake)
     end}.
 
+%% HEADERS taken in one piece are taken in two as well, with a budget
+%% smaller than they are and a body holding all of it but the entry for the
+%% second request's FIN.
+partial_headers_fit_a_full_buffer_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_server(#{max_buffered_body => 1000}),
+        Body = quic_h3_frame:encode_data(
+            binary:copy(<<"b">>, 1000 - 2 * ?H3_BUFFER_CHUNK_OVERHEAD)
+        ),
+        Headers = padded_request_headers(100),
+        Conn ! {quic, Fake, {stream_data, 0, <<Headers/binary, Body/binary>>, false}},
+        <<Head:2500/binary, Tail/binary>> = padded_request_headers(3000),
+        Conn ! {quic, Fake, {stream_data, 4, Head, false}},
+        Conn ! {quic, Fake, {stream_data, 4, Tail, true}},
+        [
+            receive
+                {quic_h3, Conn, {request, Id, <<"GET">>, <<"/">>, _}} -> ok
+            after 1000 -> error({no_request, Id})
+            end
+         || Id <- [0, 4]
+        ],
+        _ = sys:get_state(Conn),
+        ?assertNot(meck:called(quic, reset_stream, '_')),
+        stop(Conn, Fake)
+    end}.
+
+%% A partial frame leaves the body budget alone.
+partial_headers_leave_room_for_a_body_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_server(#{max_buffered_body => 1000}),
+        <<Head:2500/binary, _/binary>> = padded_request_headers(3000),
+        Conn ! {quic, Fake, {stream_data, 0, Head, false}},
+        Headers = padded_request_headers(100),
+        Body = quic_h3_frame:encode_data(<<"body">>),
+        Conn ! {quic, Fake, {stream_data, 4, <<Headers/binary, Body/binary>>, true}},
+        receive
+            {quic_h3, Conn, {request, 4, <<"GET">>, <<"/">>, _}} -> ok
+        after 1000 -> error(no_request)
+        end,
+        _ = sys:get_state(Conn),
+        ?assertNot(meck:called(quic, reset_stream, '_')),
+        stop(Conn, Fake)
+    end}.
+
 partial_control_frame_over_the_buffer_limit_test_() ->
     {setup, fun setup/0, fun teardown/1, fun() ->
-        {Fake, Conn} = start_server(#{max_buffered_body => 4096}),
+        {Fake, Conn} = start_server(#{
+            max_buffered_body => 100, settings => #{max_field_section_size => 4000}
+        }),
         %% a reserved frame type announcing 5000 bytes
         Header = <<16#21, 16#53, 16#88>>,
         Conn !

@@ -546,8 +546,8 @@ no_content_ended_streams_are_remembered_and_bounded_test() ->
         {error, unknown_stream},
         quic_h3_connection:do_send_trailers(1000, [{<<"x">>, <<"1">>}], State1)
     ),
-    %% no_content_ended, two #state fields before the last
-    {Ended, Order} = element(tuple_size(State1) - 2, State1),
+    %% no_content_ended, seven #state fields before the last
+    {Ended, Order} = element(tuple_size(State1) - 7, State1),
     ?assertEqual({128, 128}, {sets:size(Ended), queue:len(Order)}).
 
 %% A cancelled stream is unknown again, though its response ended it.
@@ -2006,6 +2006,101 @@ host_matching_authority_accepted_test() ->
     ),
     ?assertMatch({ok, _}, Result).
 
+%% RFC 9110 Section 9.1, RFC 3986 Section 2 and RFC 9114 Section 4.3.1: what
+%% a request's pseudo-header fields and Host may hold, received or sent.
+request_pseudo_header_syntax_test_() ->
+    Get = #{<<":method">> => <<"GET">>, <<":authority">> => <<"a">>, <<":path">> => <<"/">>},
+    Valid = [
+        {#{<<":method">> => <<"M-SEARCH">>}, []},
+        {#{<<":method">> => <<"get!#$%&'*+-.^_`|~09">>}, []},
+        {#{<<":method">> => <<"OPTIONS">>, <<":path">> => <<"*">>}, []},
+        {#{<<":path">> => <<"/a%20b?q=[1]|\"c\"">>}, []},
+        {#{<<":path">> => <<"/", 16#C3, 16#A5>>}, []},
+        {#{<<":authority">> => <<"[::1]:443">>}, []},
+        {#{}, [<<"a">>]},
+        {#{}, [<<"a">>, <<"a">>]}
+    ],
+    Malformed = [
+        {<<":method">>, #{<<":method">> => <<"GET /x">>}, []},
+        {<<":method">>, #{<<":method">> => <<"GE\tT">>}, []},
+        {<<":method">>, #{<<":method">> => <<>>}, []},
+        {<<":method">>, #{<<":method">> => <<"G(T">>}, []},
+        {<<":method">>, #{<<":method">> => <<"G", 16#C3, "T">>}, []},
+        {<<":path">>, #{<<":path">> => <<"/a b">>}, []},
+        {<<":path">>, #{<<":path">> => <<"/a\tb">>}, []},
+        {<<":authority">>, #{<<":authority">> => <<"a b">>}, []},
+        {<<"host">>, #{}, [<<"a">>, <<"b">>]}
+    ],
+    [
+        ?_assertEqual({Pseudo, Hosts, ok, ok}, {
+            Pseudo, Hosts, received(Fields), sent(Fields)
+        })
+     || {Pseudo, Hosts} <- Valid, Fields <- [request_fields(maps:merge(Get, Pseudo), Hosts)]
+    ] ++
+        [
+            ?_assertMatch(
+                {{error, {invalid_field, Name, _}}, {error, {invalid_field, Name, _}}},
+                {received(Fields), sent(Fields)}
+            )
+         || {Name, Pseudo, Hosts} <- Malformed,
+            Fields <- [request_fields(maps:merge(Get, Pseudo), Hosts)]
+        ].
+
+%% Host fields that differ are refused without an :authority too.
+differing_host_fields_rejected_test() ->
+    Fields = [{<<":method">>, <<"GET">>}, {<<":scheme">>, <<"https">>}, {<<":path">>, <<"/">>}],
+    Hosts = fun(Values) -> Fields ++ [{<<"host">>, V} || V <- Values] end,
+    ?assertEqual(ok, received(Hosts([<<"a">>]))),
+    ?assertMatch({error, {invalid_field, <<"host">>, _}}, received(Hosts([<<"a">>, <<"b">>]))),
+    ?assertMatch({error, {invalid_field, <<"host">>, _}}, received(Hosts([<<"a b">>]))).
+
+connect_authority_syntax_test() ->
+    Connect = fun(Authority, More) ->
+        received([{<<":method">>, <<"CONNECT">>}, {<<":authority">>, Authority} | More])
+    end,
+    Extended = fun(Path) ->
+        [{<<":protocol">>, <<"websocket">>}, {<<":scheme">>, <<"https">>}, {<<":path">>, Path}]
+    end,
+    ?assertEqual(ok, Connect(<<"a:443">>, [])),
+    ?assertEqual(ok, Connect(<<"a">>, Extended(<<"/chat">>))),
+    ?assertEqual(ok, Connect(<<"a:443">>, [{<<"host">>, <<"a:443">>}])),
+    [
+        ?assertMatch(
+            {error, {invalid_field, <<"host">>, Host}},
+            Connect(<<"a:443">>, [{<<"host">>, Host}])
+        )
+     || Host <- [<<"b">>, <<"c d">>, <<>>]
+    ],
+    ?assertMatch({error, {invalid_field, <<":authority">>, _}}, Connect(<<"a b:443">>, [])),
+    ?assertMatch(
+        {error, {invalid_field, <<":path">>, _}}, Connect(<<"a">>, Extended(<<"/chat x">>))
+    ).
+
+promised_request_syntax_test() ->
+    Promised = fun(Path) ->
+        quic_h3_connection:validate_promised_request_headers(
+            request_fields(
+                #{<<":method">> => <<"GET">>, <<":authority">> => <<"a">>, <<":path">> => Path}, []
+            ),
+            make_test_state(#{role => client})
+        )
+    end,
+    ?assertEqual(ok, Promised(<<"/a">>)),
+    ?assertMatch({error, _}, Promised(<<"/a b">>)).
+
+request_fields(Pseudo, Hosts) ->
+    [{<<":scheme">>, <<"https">>} | maps:to_list(Pseudo)] ++ [{<<"host">>, H} || H <- Hosts].
+
+received(Fields) ->
+    State = make_test_state(#{role => server, local_connect_enabled => true}),
+    case quic_h3_connection:update_stream_with_headers(Fields, #h3_stream{id = 0}, server, State) of
+        {ok, _} -> ok;
+        {error, _} = Error -> Error
+    end.
+
+sent(Fields) ->
+    quic_h3_connection:validate_outbound_request_headers(Fields, make_test_state(#{})).
+
 host_mismatching_authority_rejected_test() ->
     Headers = [
         {<<":method">>, <<"GET">>},
@@ -2687,6 +2782,51 @@ raw_frame(Type, Payload) ->
 %%====================================================================
 %% Theme G: PRIORITY_UPDATE strict frame parsing (RFC 9218 §7)
 %%====================================================================
+
+%% A member that is not understood is skipped, whatever its bytes.
+priority_that_is_not_utf8_is_ignored_test() ->
+    Values = [
+        {<<"a ", 204, 130, 226>>, {3, false}},
+        {<<" ", 255, 254, " ">>, {3, false}},
+        {<<"u=5, ", 255, ", i">>, {5, true}},
+        {<<"\tu=5 , i\t">>, {5, true}},
+        {<<" , ">>, {3, false}}
+    ],
+    [
+        begin
+            State = make_test_state(#{
+                role => server, quic_conn => fake_quic_conn(), streams => #{0 => #h3_stream{id = 0}}
+            }),
+            {ok, State1} = quic_h3_connection:handle_priority_update_frame(
+                <<0, Value/binary>>, State
+            ),
+            #h3_stream{urgency = U, incremental = I} = quic_h3_connection:test_stream(0, State1),
+            ?assertEqual({Value, Expected}, {Value, {U, I}})
+        end
+     || {Value, Expected} <- Values
+    ].
+
+priority_header_that_is_not_utf8_is_ignored_test_() ->
+    [
+        ?_assertMatch(
+            {ok, #h3_stream{urgency = 3, incremental = false}},
+            quic_h3_connection:update_stream_with_headers(
+                First ++ [{<<"priority">>, <<"a ", 204, 130, 226>>}],
+                #h3_stream{id = 0},
+                Role,
+                make_test_state(#{role => Role})
+            )
+        )
+     || {Role, First} <- [
+            {server, [
+                {<<":method">>, <<"GET">>},
+                {<<":scheme">>, <<"https">>},
+                {<<":authority">>, <<"a">>},
+                {<<":path">>, <<"/">>}
+            ]},
+            {client, [{<<":status">>, <<"200">>}]}
+        ]
+    ].
 
 %% Empty PRIORITY_UPDATE payload (no varint) is a frame-level error.
 priority_update_empty_payload_rejected_test() ->
@@ -3946,14 +4086,19 @@ make_test_state(Overrides) ->
         defer_requests => false,
         deferred_requests => [],
         held_streams => #{},
-        held_data => [],
+        held_seq => 0,
         held_bytes => 0,
         reset_final_size => false,
         notify_streams => false,
         streams_wanted => [],
         no_content_ended => {sets:new([{version, 2}]), queue:new()},
         answered_unread => #{},
-        request_handlers => #{}
+        request_handlers => #{},
+        unread_streams => #{},
+        ending_claims => #{},
+        sweep_claims_at => 128,
+        control_await => 0,
+        encoder_await => 0
     },
     Merged = maps:merge(Default, Overrides),
     %% Build the state tuple in the same order as the record definition
@@ -3989,10 +4134,13 @@ make_test_state(Overrides) ->
         maps:get(close_reason, Merged), maps:get(send_blocked, Merged),
         maps:get(peer_goaway_id, Merged), maps:get(defer_requests, Merged),
         maps:get(deferred_requests, Merged), maps:get(held_streams, Merged),
-        maps:get(held_data, Merged), maps:get(held_bytes, Merged),
+        maps:get(held_seq, Merged), maps:get(held_bytes, Merged),
         maps:get(reset_final_size, Merged), maps:get(notify_streams, Merged),
         maps:get(streams_wanted, Merged), maps:get(no_content_ended, Merged),
-        maps:get(answered_unread, Merged), maps:get(request_handlers, Merged)}.
+        maps:get(answered_unread, Merged), maps:get(request_handlers, Merged),
+        maps:get(unread_streams, Merged), maps:get(ending_claims, Merged),
+        maps:get(sweep_claims_at, Merged), maps:get(control_await, Merged),
+        maps:get(encoder_await, Merged)}.
 
 %%====================================================================
 %% WT_STREAM placement (draft-ietf-webtrans-http3-17 §4.3)
@@ -4431,6 +4579,150 @@ blocked_request(RIC) ->
 %% Insert With Literal Name, value "v".
 insert_literal(Name) ->
     <<2#010:3, (byte_size(Name)):5, Name/binary, 1, $v>>.
+
+%%====================================================================
+%% A frame or instruction that arrives in many pieces
+%%====================================================================
+
+%% Each is looked at when its length is known and when it is complete, not
+%% for every piece.
+frame_in_many_pieces_is_parsed_when_complete_test_() ->
+    Value = binary:copy(<<"~">>, 3000),
+    Response = response_frame(200, [{<<"x">>, Value}]),
+    Push = #h3_stream{id = 3, type = push, state = open},
+    [
+        {"request", fun() ->
+            Frame = request_frame(<<"GET">>, <<"/">>, [{<<"x">>, Value}]),
+            flush_owner_events(),
+            State0 = make_test_state(#{role => server, quic_conn => fake_quic_conn()}),
+            {Parsed, State} = in_pieces({quic_h3_frame, decode_streaming, 2}, 0, Frame, State0),
+            ?assertMatch([{request, 0, <<"GET">>, _, _}], owner_events()),
+            ?assert(Parsed < 10),
+            ?assertEqual(#{}, stream_buffers(State))
+        end},
+        {"push", fun() ->
+            State0 = make_test_state(#{
+                role => client, quic_conn => fake_quic_conn(), received_pushes => #{0 => Push}
+            }),
+            flush_owner_events(),
+            {Parsed, State} = in_pieces({quic_h3_frame, decode_streaming, 2}, 3, Response, State0),
+            ?assertMatch([{push_response, 0, 200, _}], owner_events()),
+            ?assert(Parsed < 10),
+            ?assertEqual(#{}, stream_buffers(State))
+        end},
+        {"control", fun() ->
+            %% a reserved frame type, then MAX_PUSH_ID 7
+            Unknown = <<16#21, (quic_varint:encode(3000))/binary, Value/binary>>,
+            Frames = <<Unknown/binary, (quic_h3_frame:encode_max_push_id(7))/binary>>,
+            State0 = make_test_state(#{
+                role => server,
+                quic_conn => self(),
+                peer_control_stream => 2,
+                peer_settings => #{},
+                settings_received => true
+            }),
+            {Parsed, State} = in_pieces({quic_h3_frame, decode, 1}, 2, Frames, State0),
+            ?assert(Parsed < 15),
+            ?assertEqual(#{2 => <<>>}, stream_buffers(State))
+        end},
+        {"encoder stream", fun() ->
+            Insert = <<2#010:3, 1:5, "x", 127, (qpack_int(3000 - 127))/binary, Value/binary>>,
+            {Parsed, State} = in_pieces(
+                {quic_qpack, process_encoder_instructions, 2}, 2, Insert, blocking_state(#{})
+            ),
+            ?assert(Parsed < 10),
+            {ok, _} = quic_h3_connection:handle_stream_data(0, blocked_request(1), true, State),
+            ?assertMatch([{request, 0, <<"GET">>, _, _}], owner_events())
+        end}
+    ].
+
+%% HEADERS that came in pieces and then block: what is behind them is read
+%% once they decode, though it is shorter than they were.
+short_data_behind_blocked_headers_in_pieces_test() ->
+    Data = quic_h3_frame:encode_data(<<"a">>),
+    lists:foreach(
+        fun({State0, Encoder, StreamId, Frames, Expected}) ->
+            {_, State1} = in_pieces({quic_h3_frame, decode_streaming, 2}, StreamId, Frames, State0),
+            flush_owner_events(),
+            {ok, _} = quic_h3_connection:handle_stream_data(
+                Encoder, insert_literal(<<"x-a">>), false, State1
+            ),
+            ?assertEqual(Expected, lists:last(owner_events()))
+        end,
+        [
+            {
+                push_blocking_state(#{}),
+                7,
+                11,
+                <<1, 5, (blocked_response(1))/binary, Data/binary>>,
+                {push_data, 5, <<"a">>, false}
+            },
+            {
+                blocking_state(#{
+                    local_max_blocked_streams => 1,
+                    quic_conn => fake_quic_conn(),
+                    stream_handlers => #{0 => {self(), make_ref()}}
+                }),
+                2,
+                0,
+                <<(blocked_request(1))/binary, Data/binary>>,
+                {data, 0, <<"a">>, false}
+            }
+        ]
+    ).
+
+%% The start of a frame at the end of a large delivery is kept without the
+%% rest of it.
+kept_rest_does_not_hold_its_delivery_test() ->
+    Large = <<16#21, (quic_varint:encode(100000))/binary, 0:800000>>,
+    Rest = <<16#21, (quic_varint:encode(1000))/binary, 0:4000>>,
+    Delivery = <<Large/binary, Rest/binary>>,
+    Server = #{
+        role => server,
+        quic_conn => fake_quic_conn(),
+        peer_control_stream => 2,
+        peer_settings => #{},
+        settings_received => true
+    },
+    Client = #{
+        role => client,
+        quic_conn => fake_quic_conn(),
+        received_pushes => #{0 => #h3_stream{id = 3, type = push, state = open}}
+    },
+    [
+        begin
+            {ok, State} = quic_h3_connection:handle_stream_data(
+                StreamId, Delivery, false, make_test_state(Overrides)
+            ),
+            #{StreamId := Kept} = stream_buffers(State),
+            ?assertEqual({StreamId, Rest}, {StreamId, Kept}),
+            ?assertEqual({StreamId, byte_size(Rest)}, {StreamId, binary:referenced_byte_size(Kept)})
+        end
+     || {StreamId, Overrides} <- [{0, Server}, {2, Server}, {3, Client}]
+    ].
+
+%% Feeds Data byte by byte; returns how often MFA was called meanwhile.
+in_pieces({Mod, _, _} = MFA, StreamId, Data, State0) ->
+    {module, Mod} = code:ensure_loaded(Mod),
+    1 = erlang:trace_pattern(MFA, true, [call_count]),
+    State = lists:foldl(
+        fun(Byte, S) ->
+            {ok, S1} = quic_h3_connection:handle_stream_data(StreamId, <<Byte>>, false, S),
+            S1
+        end,
+        State0,
+        binary_to_list(Data)
+    ),
+    {call_count, Count} = erlang:trace_info(MFA, call_count),
+    1 = erlang:trace_pattern(MFA, false, [call_count]),
+    {Count, State}.
+
+stream_buffers(State) ->
+    quic_h3_connection:test_stream_buffers(State).
+
+%% The continuation bytes of a QPACK prefixed integer.
+qpack_int(N) when N < 128 -> <<N>>;
+qpack_int(N) -> <<1:1, (N rem 128):7, (qpack_int(N div 128))/binary>>.
 
 %%====================================================================
 %% Frames behind blocked HEADERS (RFC 9204 §2.1.2)
@@ -5027,6 +5319,67 @@ interim_content_length_does_not_carry_over_test() ->
         end,
         [[], [{<<"content-length">>, <<"2">>}]]
     ).
+
+%% Interim responses are taken up to 1 MiB of field sections per request:
+%% 17 of 61,440 bytes, and the next one costs the request only.
+interim_responses_are_bounded_test() ->
+    flush_owner_events(),
+    Quic = fake_quic_conn(),
+    State0 = client_request_state(Quic, <<"GET">>),
+    {ok, State1} = quic_h3_connection:handle_stream_data(0, interims(17), false, State0),
+    ?assertEqual(17, length(owner_events())),
+    {ok, State2} = quic_h3_connection:handle_stream_data(0, response_frame(200, []), false, State1),
+    ?assertMatch([{response, 0, 200, _}], owner_events()),
+    ?assertMatch(#h3_stream{status = 200}, quic_h3_connection:test_stream(0, State2)),
+    {ok, _} = quic_h3_connection:handle_stream_data(0, interims(1), false, State1),
+    ?assertEqual([{stream_reset, 0, ?H3_EXCESSIVE_LOAD}], owner_events()),
+    ?assert(lists:member({close_stream, 0, ?H3_EXCESSIVE_LOAD}, fake_quic_calls(Quic))).
+
+%% An hour of 102 (Processing) every second.
+many_small_interim_responses_are_taken_test() ->
+    flush_owner_events(),
+    Data = binary:copy(response_frame(102, []), 3600),
+    {ok, _} = quic_h3_connection:handle_stream_data(
+        0, Data, false, client_request_state(fake_quic_conn(), <<"GET">>)
+    ),
+    ?assertEqual(3600, length(owner_events())).
+
+%% One response within the limit this side set is always taken.
+interim_bound_follows_the_field_section_limit_test() ->
+    flush_owner_events(),
+    State = make_test_state(#{
+        role => client,
+        quic_conn => fake_quic_conn(),
+        streams => #{0 => #h3_stream{id = 0, type = request, state = half_closed_local}},
+        local_max_field_section_size => 2 * ?H3_MAX_INTERIM_SIZE
+    }),
+    {ok, _} = quic_h3_connection:handle_stream_data(0, interims(18), false, State),
+    ?assertEqual(18, length(owner_events())).
+
+pushed_interim_responses_are_bounded_test() ->
+    flush_owner_events(),
+    Quic = fake_quic_conn(),
+    Push = #h3_stream{id = 3, type = push, state = open},
+    State = make_test_state(#{
+        role => client, quic_conn => Quic, received_pushes => #{0 => Push}
+    }),
+    Frame = {headers, quic_qpack:encode(interim_fields())},
+    {ok, State1} = lists:foldl(
+        fun(_, {ok, S}) -> quic_h3_connection:handle_push_frame(3, 0, Frame, false, S) end,
+        {ok, State},
+        lists:seq(1, 17)
+    ),
+    ?assertEqual(17, length(owner_events())),
+    {ok, _} = quic_h3_connection:handle_push_frame(3, 0, Frame, false, State1),
+    ?assertEqual([{push_cancelled, 0}], owner_events()),
+    ?assert(lists:member({stop_sending, 3, ?H3_EXCESSIVE_LOAD}, fake_quic_calls(Quic))).
+
+%% 61,440 bytes as RFC 9114 Section 4.2.2 counts them.
+interim_fields() ->
+    [{<<":status">>, <<"103">>}, {<<"link">>, binary:copy(<<"v">>, 61440 - 42 - 36)}].
+
+interims(N) ->
+    binary:copy(quic_h3_frame:encode_headers(quic_qpack:encode(interim_fields())), N).
 
 %% RFC 9114 Section 4.5: HTTP/3 has no 101, so a response carrying one is
 %% malformed and the stream is reset.

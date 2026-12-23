@@ -47,12 +47,122 @@ All notable changes to this project will be documented in this file.
   preferred-address sockets. Without it nothing changes.
 
 ### Changed
+- A connection whose handshake fails with a TLS alert this side sends
+  exits with `{shutdown, {tls_alert, Reason}}` instead of
+  `{tls_alert, Reason}`. This only concerns a process that monitors the
+  connection, or is linked to it and traps exits: the owner still gets
+  `{closed, {tls_alert, Reason}}`. An internal error keeps the old form.
 - `quic:start_server/3` returns `{error, {bad_address_validation,
   Value}}` for an `address_validation` that is not `never`, `always` or
   a function of one argument. Such a value used to crash the listener
   at the first client Initial.
 
 ### Fixed
+- A listener limits how many stateless resets it sends, to 5000 a second.
+  It used to answer every packet for a connection it does not know, and
+  many such packets delayed those of its live connections. A listener
+  that has just started may send about 30000 more, so the clients of a
+  restarted server still learn of it at once (RFC 9000 Section 10.3.3).
+- `max_connections` counts connections. It used to count their connection
+  IDs and take two for a connection, but a connection has more once its
+  handshake is done: a server refused clients at two thirds of the limit,
+  and earlier with clients that take more connection IDs. This also held
+  for the limit of 1024 on a distribution listener.
+- A token a server sent in NEW_TOKEN lets a client skip the Retry once.
+  The server used to accept it for any number of connections during its
+  lifetime. A client that sends one again gets a Retry, as one without a
+  token does (RFC 9000 Section 8.1.4).
+- A handshake refused because of what the peer sent, such as an ALPN
+  protocol the server does not serve, no longer writes crash reports to
+  the error log. It is logged at debug level.
+- A listener refuses a new connection when the node is at its process
+  limit. It used to crash, which closed all of its connections.
+- A certificate chain of more than 32 certificates is refused, by both
+  sides, and the search for a trust anchor in a shorter one decodes each
+  certificate once. The length was limited only by the size of the
+  handshake, and checking a very long chain against many trust anchors
+  took seconds of CPU. Extra certificates above the path, which some
+  servers send, are still skipped.
+- Two trust anchors with the same name both work. A CA that changes its
+  key keeps its name, and during the change `cacerts` holds both of its
+  certificates; only the one listed first was tried, so peers with a
+  certificate from the other were refused.
+- Transport parameters this library does not know are ignored, as
+  RFC 9000 Section 7.4.2 asks. They were kept for as long as the
+  connection lived, which for a peer that sent thousands of them came to
+  about 1 MB. `quic:get_peer_transport_params/1` and the
+  `transport_params` of the `connected` event no longer hold
+  `{unknown, Id}` keys. One sent twice still closes the connection.
+- A server with pre-shared keys and no certificate refuses a client that
+  offers no key it knows with `handshake_failure`, or
+  `unknown_psk_identity` when the client offered one (RFC 9846
+  Sections 4.2.1 and 6.2). It failed with `internal_error` and logged an
+  error with a stack trace for every such client.
+- A ClientHello whose `pre_shared_key` extension does not have one
+  binder for each identity is refused with `illegal_parameter`
+  (RFC 9846 Section 4.3.11). The counts were not compared.
+- A server looks up the first 32 PSK identities a client offers, and
+  ignores the rest. `psk_callback` ran for every one, which could be
+  thousands of calls for one ClientHello.
+- An HTTP/3 request whose response the client stopped with STOP_SENDING
+  (RFC 9114 Section 4.1.1) was kept, with any body no handler had read,
+  until the connection closed, although the stream was over. The kept
+  bodies counted against `max_buffered_body`, so later requests on the
+  connection were reset. The request is now dropped once its body has
+  arrived. If the client is still sending, a process registered for the
+  stream goes on receiving, and response calls return
+  `{error, stream_closed}`.
+- A request handler was started for a request whose STOP_SENDING arrived
+  before the request was dispatched, and was not stopped. No handler is
+  started for such a request now, also when it waited for SETTINGS or for
+  the QPACK encoder stream.
+- When a server stopped reading a request body while the request's trailers
+  waited for the QPACK encoder stream, no Stream Cancellation was sent
+  (RFC 9204 Section 2.2.2.2), and the trailers were later read as a new
+  request. They are now cancelled.
+- A stream claimed by a `stream_type_handler` stayed in the connection's
+  tables after both sides had ended it. It is now forgotten.
+- With a `stream_type_handler`, a bidirectional stream that ended before
+  its stream type had arrived was kept until the connection closed. A
+  server now treats it as it does without one: an empty stream is an
+  incomplete request (RFC 9114 Section 4.1), and one that ends inside its
+  first varint closes the connection with H3_FRAME_ERROR (Section 7.1).
+  A client resets its half of such a stream.
+- An HTTP/3 connection process crashed on a priority, in a `priority`
+  header field or a PRIORITY_UPDATE frame (RFC 9218 Section 4), that was
+  not valid UTF-8. A member that is not understood is now skipped whatever
+  its bytes, and the other members of the priority still apply.
+- With `defer_requests_until_settings`, and on a client waiting for a
+  PUSH_PROMISE, a reset of one held stream took time in proportion to
+  everything the connection held. It now depends on that stream alone.
+- An HTTP/3 frame, or a QPACK encoder stream instruction, that arrived in
+  many small pieces was copied and parsed again for each of them, so its
+  cost grew with the square of its size. It is now parsed when complete:
+  how a stream is cut into STREAM frames carries no meaning (RFC 9000
+  Section 2.2).
+- A HEADERS frame that arrived in several pieces counted against
+  `max_buffered_body` until it was complete, so with a small limit, or
+  with request bodies filling it, a request was reset or accepted
+  depending on how its packets were cut (RFC 9000 Section 2.2). On the
+  control stream the connection was closed. Partial frames now have room
+  of their own, as much as `max_field_section_size`, and count only past
+  it.
+- An HTTP/3 request was accepted with a `:method` that is not a token
+  (RFC 9110 Section 9.1), with a space or a tab in `:path`, `:authority`
+  or `host`, or with several `host` fields of different values (RFC 9114
+  Section 4.3.1). It is now malformed, as Section 4.1.2 requires: a server
+  resets the stream with H3_MESSAGE_ERROR, and `quic_h3:request/2,3`
+  returns `{error, {invalid_field, Name, Value}}` without sending it. The
+  `:authority` and `host` of a CONNECT request are checked like those of
+  any other. So is the request in a PUSH_PROMISE a client receives: it
+  closes the connection with H3_MESSAGE_ERROR on a malformed one.
+- An HTTP/3 client took any number of interim (1xx) responses for one
+  request, each delivered to the connection owner, also with
+  `flow_control => manual`, which holds back only the body. It now takes
+  up to 1 MiB of them per request, sized as in RFC 9114 Section 4.2.2, or
+  `max_field_section_size` when that is larger. That is some 25,000
+  responses with a status alone. Past it the request is reset with
+  H3_EXCESSIVE_LOAD, and a pushed response is cancelled.
 - A probe timeout in the application data space sent one packet, so a
   burst of loss that took the probe or its acknowledgement cost another
   probe timeout, each longer than the last, and a connection with data
