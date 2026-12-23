@@ -3146,6 +3146,8 @@ trust_digest(undefined) -> system;
 trust_digest(CaCerts) -> crypto:hash(sha256, term_to_binary(lists:usort(CaCerts))).
 
 connection_trust(#state{cfg = #conn_cfg{verify = false}}) -> unverified;
+%% An external PSK authenticated the server, not a certificate.
+connection_trust(#state{cfg = #conn_cfg{external_psk = Psk}}) when Psk =/= undefined -> unverified;
 connection_trust(#state{cfg = #conn_cfg{cacerts = CaCerts}}) -> trust_digest(CaCerts).
 
 %% A ticket stored before the record got its last fields.

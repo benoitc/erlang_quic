@@ -210,7 +210,8 @@ All notable changes to this project will be documented in this file.
   on a connection set to verify. A ticket now records how the server
   was authenticated and is offered only under the same verification;
   otherwise, and for tickets stored by earlier versions when
-  verification is on, the handshake is a full one. The
+  verification is on, the handshake is a full one. So it is for a ticket
+  from an external PSK connection, which checks no certificate. The
   `#session_ticket{}` record has a new field, `verified_by`.
 - `quic:get_server_info/1` returned the listener's options with its
   private key and PSKs, and the registry table it reads is open to
