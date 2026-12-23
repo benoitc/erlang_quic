@@ -119,7 +119,7 @@ never_policy_accepts_retry_token_test() ->
     ?assertEqual(
         {spawn_validated, <<"odcid123">>, DCID},
         quic_listener:decide_address_validation(
-            Initial, ?QUIC_VERSION_1, Addr, Secret, never, 600000
+            Initial, ?QUIC_VERSION_1, Addr, Secret, never, 600000, quic_address_token:new_used([])
         )
     ).
 

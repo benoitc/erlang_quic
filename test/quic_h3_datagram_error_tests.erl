@@ -175,14 +175,19 @@ make_state(Overrides) ->
         defer_requests => false,
         deferred_requests => [],
         held_streams => #{},
-        held_data => [],
+        held_seq => 0,
         held_bytes => 0,
         reset_final_size => false,
         notify_streams => false,
         streams_wanted => [],
         no_content_ended => {sets:new([{version, 2}]), queue:new()},
         answered_unread => #{},
-        request_handlers => #{}
+        request_handlers => #{},
+        unread_streams => #{},
+        ending_claims => #{},
+        sweep_claims_at => 128,
+        control_await => 0,
+        encoder_await => 0
     },
     Merged = maps:merge(Default, Overrides),
     %% Build the state tuple in the same order as the record definition
@@ -220,7 +225,10 @@ make_state(Overrides) ->
         maps:get(close_reason, Merged), maps:get(send_blocked, Merged),
         maps:get(peer_goaway_id, Merged), maps:get(defer_requests, Merged),
         maps:get(deferred_requests, Merged), maps:get(held_streams, Merged),
-        maps:get(held_data, Merged), maps:get(held_bytes, Merged),
+        maps:get(held_seq, Merged), maps:get(held_bytes, Merged),
         maps:get(reset_final_size, Merged), maps:get(notify_streams, Merged),
         maps:get(streams_wanted, Merged), maps:get(no_content_ended, Merged),
-        maps:get(answered_unread, Merged), maps:get(request_handlers, Merged)}.
+        maps:get(answered_unread, Merged), maps:get(request_handlers, Merged),
+        maps:get(unread_streams, Merged), maps:get(ending_claims, Merged),
+        maps:get(sweep_claims_at, Merged), maps:get(control_await, Merged),
+        maps:get(encoder_await, Merged)}.

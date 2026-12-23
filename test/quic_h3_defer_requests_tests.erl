@@ -182,6 +182,55 @@ reset_held_stream_returns_only_its_charge_test_() ->
         stop(Conn, Fake)
     end}.
 
+%% Pieces of several streams come out as they came in.
+held_streams_keep_arrival_order_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_server(wt_opts(#{defer_requests_until_settings => true})),
+        hold(Conn, Fake, 6, 0),
+        hold(Conn, Fake, 14, 1),
+        hold(Conn, Fake, 10, 0),
+        Conn ! {quic, Fake, {stream_data, 6, <<"a">>, false}},
+        Conn ! {quic, Fake, {stream_data, 10, <<"b">>, false}},
+        Conn ! {quic, Fake, {stream_data, 6, <<"c">>, true}},
+        Conn ! {quic, Fake, {stream_reset, 14, 16#10c}},
+        send_settings(Conn, Fake),
+        ?assertEqual(
+            [
+                {stream_type_open, uni, 6, 16#54},
+                {stream_type_open, uni, 10, 16#54},
+                {stream_type_data, uni, 6, <<"a">>, false},
+                {stream_type_data, uni, 10, <<"b">>, false},
+                {stream_type_data, uni, 6, <<"c">>, true}
+            ],
+            [next_stream_event(Conn) || _ <- lists:seq(1, 5)]
+        ),
+        stop(Conn, Fake)
+    end}.
+
+%% Dropping a held stream costs what it held, not what the others hold.
+reset_held_stream_does_not_walk_the_others_test_() ->
+    {setup, fun setup/0, fun teardown/1, fun() ->
+        {Fake, Conn} = start_server(wt_opts(#{defer_requests_until_settings => true})),
+        Reset = fun() ->
+            _ = sys:get_state(Conn),
+            {reductions, R0} = process_info(Conn, reductions),
+            [
+                begin
+                    Conn ! {quic, Fake, {stream_data, Id, <<16#40, 16#54>>, false}},
+                    Conn ! {quic, Fake, {stream_reset, Id, 16#10c}}
+                end
+             || Id <- lists:seq(10, 406, 4)
+            ],
+            _ = sys:get_state(Conn),
+            {reductions, R1} = process_info(Conn, reductions),
+            R1 - R0
+        end,
+        Alone = Reset(),
+        hold(Conn, Fake, 6, 20000),
+        ?assert(Reset() < 5 * Alone),
+        stop(Conn, Fake)
+    end}.
+
 bad_option_value_is_rejected_test() ->
     ?assertError(
         {bad_opts, {defer_requests_until_settings, yes}},

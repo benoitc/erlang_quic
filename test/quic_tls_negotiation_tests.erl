@@ -208,3 +208,36 @@ wrong_length_finished_is_false_not_badarg_test() ->
     VerifyData = quic_crypto:compute_finished_verify(aes_256_gcm, Key, Transcript),
     <<Truncated:32/binary, _/binary>> = VerifyData,
     ?assertNot(quic_tls:verify_finished(Truncated, Secret, Transcript, aes_256_gcm)).
+
+%%====================================================================
+%% External PSK lookup
+%%====================================================================
+
+%% The callback runs for the first 32 identities, and no more.
+known_external_psk_lookups_are_bounded_test() ->
+    Self = self(),
+    Lookup = fun(Wanted) ->
+        Hello = #{
+            pre_shared_key => #{
+                identities => [{integer_to_binary(N), 0} || N <- lists:seq(1, 1000)],
+                binders => [<<0:256>> || _ <- lists:seq(1, 1000)]
+            }
+        },
+        Callback = fun(Id) ->
+            Self ! {looked_up, Id},
+            case Id of
+                Wanted -> {ok, <<"secret">>};
+                _ -> not_found
+            end
+        end,
+        Result = quic_tls_negotiation:known_external_psk(Hello, #{psk_callback => Callback}),
+        {Result, looked_up(0)}
+    end,
+    ?assertMatch({{ok, #{identity_idx := 31}}, 32}, Lookup(<<"32">>)),
+    ?assertEqual({none, 32}, Lookup(<<"33">>)).
+
+looked_up(N) ->
+    receive
+        {looked_up, _} -> looked_up(N + 1)
+    after 0 -> N
+    end.

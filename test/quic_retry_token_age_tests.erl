@@ -28,13 +28,13 @@ unreadable_token_dropped_test() ->
     ?assertEqual(
         drop,
         quic_listener:decide_address_validation(
-            Overlong, ?QUIC_VERSION_1, ?ADDR, ?SECRET, always, ?MAX_AGE
+            Overlong, ?QUIC_VERSION_1, ?ADDR, ?SECRET, always, ?MAX_AGE, used()
         )
     ).
 
 decide(Token) ->
     quic_listener:decide_address_validation(
-        initial(Token), ?QUIC_VERSION_1, ?ADDR, ?SECRET, always, ?MAX_AGE
+        initial(Token), ?QUIC_VERSION_1, ?ADDR, ?SECRET, always, ?MAX_AGE, used()
     ).
 
 initial(Token) ->
@@ -43,6 +43,9 @@ initial(Token) ->
     TokenLen = quic_varint:encode(byte_size(Token)),
     <<16#C0, ?QUIC_VERSION_1:32, (byte_size(DCID)), DCID/binary, (byte_size(SCID)), SCID/binary,
         TokenLen/binary, Token/binary, 0, 0>>.
+
+used() ->
+    quic_address_token:new_used([]).
 
 now_ms() ->
     erlang:system_time(millisecond).

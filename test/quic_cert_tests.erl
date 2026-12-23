@@ -198,6 +198,99 @@ cross_signed_expired_root_test_() ->
             )}
     ].
 
+%% The certificates a peer sends are searched for one an anchor issued.
+%% More than a chain can hold is allowed, since servers send extra ones
+%% above it, but not any number of them.
+long_chain_test_() ->
+    Kroot = gen_key(),
+    Kleaf = gen_key(),
+    Root = mint("Root", "Root", Kroot, Kroot, valid, ca),
+    Leaf = mint("leaf.test", "Root", Kleaf, Kroot, valid, leaf),
+    Extra = fun(N) -> [mint("Extra", "Extra", Kleaf, Kleaf, valid, ca) || _ <- lists:seq(1, N)] end,
+    TooLong = {error, {bad_cert, max_path_length_reached}},
+    [
+        {"31 unrelated certificates above the leaf are skipped", [
+            ?_assertEqual(ok, quic_cert:validate_server(Leaf, Extra(31), [Root], undefined)),
+            ?_assertEqual(ok, quic_cert:validate_client(Leaf, Extra(31), [Root]))
+        ]},
+        {"one more is refused", [
+            ?_assertEqual(TooLong, quic_cert:validate_server(Leaf, Extra(32), [Root], undefined)),
+            ?_assertEqual(TooLong, quic_cert:validate_client(Leaf, Extra(32), [Root]))
+        ]}
+    ].
+
+%% Every certificate here is expired and names both anchors as its issuer.
+validated_paths_are_bounded_test() ->
+    K = gen_key(),
+    Root = fun() -> mint("Root", "Root", K, K, valid, ca) end,
+    [Top | Rest] = [mint("Root", "Root", K, K, expired, ca) || _ <- lists:seq(1, 32)],
+    ?assertEqual(
+        {{error, {bad_cert, cert_expired}}, 32},
+        counting_validations(fun() -> quic_cert:validate_client(Top, Rest, [Root(), Root()]) end)
+    ).
+
+counting_validations(Fun) ->
+    MFA = {public_key, pkix_path_validation, 3},
+    {module, public_key} = code:ensure_loaded(public_key),
+    1 = erlang:trace_pattern(MFA, true, [call_count]),
+    try
+        Result = Fun(),
+        {call_count, N} = erlang:trace_info(MFA, call_count),
+        {Result, N}
+    after
+        erlang:trace_pattern(MFA, false, [call_count])
+    end.
+
+%% A CA that changes its key keeps its name, and `cacerts' then holds
+%% both certificates. The one listed first must not decide for the other.
+same_name_anchors_test_() ->
+    Ec = {namedCurve, secp256r1},
+    Rsa = {rsa, 2048, 65537},
+    [
+        {lists:flatten(io_lib:format("~p and ~p", [KeyA, KeyB])), same_name_anchors(KeyA, KeyB)}
+     || {KeyA, KeyB} <- [{Ec, Ec}, {Rsa, Rsa}, {Ec, Rsa}]
+    ].
+
+same_name_anchors(KeyA, KeyB) ->
+    [A, B] = [public_key:pkix_test_root_cert("Site CA", [{key, K}]) || K <- [KeyA, KeyB]],
+    #{cert := DerA} = A,
+    #{cert := DerB} = B,
+    [
+        [
+            ?_assertEqual(ok, quic_cert:validate_client(Leaf, Chain, Anchors)),
+            ?_assertEqual(ok, quic_cert:validate_server(Leaf, Chain, Anchors, undefined))
+        ]
+     || Root <- [A, B],
+        Anchors <- [[DerA, DerB], [DerB, DerA]],
+        {Leaf, Chain} <- issued_by(Root)
+    ].
+
+%% A leaf the root issued, sent alone, with the root, and one under an
+%% intermediate.
+issued_by(#{cert := RootDer} = Root) ->
+    Key = {key, {namedCurve, secp256r1}},
+    Direct = public_key:pkix_test_data(#{root => Root, intermediates => [], peer => [Key]}),
+    Below = public_key:pkix_test_data(#{root => Root, intermediates => [[Key]], peer => [Key]}),
+    Leaf = proplists:get_value(cert, Direct),
+    Intermediates = proplists:get_value(cacerts, Below) -- [RootDer],
+    [{Leaf, []}, {Leaf, [RootDer]}, {proplists:get_value(cert, Below), Intermediates}].
+
+same_name_anchors_reason_test_() ->
+    [K1, K2, K3, Kleaf] = [gen_key() || _ <- lists:seq(1, 4)],
+    [R1, R2] = [mint("Root", "Root", K, K, valid, ca) || K <- [K1, K2]],
+    Validate = fun(Leaf, Anchors) -> quic_cert:validate_client(Leaf, [], Anchors) end,
+    Forged = mint("leaf.test", "Root", Kleaf, K3, valid, leaf),
+    Expired = mint("leaf.test", "Root", Kleaf, K2, expired, leaf),
+    R1expired = mint("Root", "Root", K1, K1, expired, ca),
+    Good = mint("leaf.test", "Root", Kleaf, K2, valid, leaf),
+    [
+        {"no anchor's key made the signature",
+            ?_assertEqual({error, {bad_cert, invalid_signature}}, Validate(Forged, [R1, R2]))},
+        {"an expired leaf is reported as expired",
+            ?_assertEqual({error, {bad_cert, cert_expired}}, Validate(Expired, [R1, R2]))},
+        {"the old anchor has expired", ?_assertEqual(ok, Validate(Good, [R1expired, R2]))}
+    ].
+
 %%====================================================================
 %% End-to-end client behaviour
 %%====================================================================
