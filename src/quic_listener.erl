@@ -163,6 +163,18 @@
 -define(LISTENER_RECV_QUEUE_HARD_MAX, 4096).
 -define(LISTENER_RECV_QUEUE_CHECK_INTERVAL, 16).
 
+%% How this listener has clients prove their address (RFC 9000 Section
+%% 8.1.2).
+-record(validation, {
+    %% `never' sends a Retry only while the server is busy, `always' for
+    %% every Initial without a valid token. A fun(Addr) -> boolean()
+    %% decides for each of those.
+    policy :: address_validation(),
+    token_max_age_ms :: non_neg_integer(),
+    %% NEW_TOKEN tokens already used
+    used_tokens :: ets:tid()
+}).
+
 %% TLS credentials and ALPN handed to every connection this listener
 %% starts.
 -record(listener_tls, {
@@ -209,8 +221,6 @@
     %% and the others, one row each: `connections' has a row per
     %% connection ID
     counted :: {Unvalidated :: ets:tid(), Validated :: ets:tid()},
-    %% NEW_TOKEN tokens already used
-    used_tokens :: ets:tid(),
     max_unvalidated = ?DEFAULT_MAX_UNVALIDATED_CONNECTIONS :: non_neg_integer() | infinity,
     tickets_table :: ets:tid(),
     %% Whether this listener owns the ETS tables (false in pool mode)
@@ -219,14 +229,7 @@
     %% the HMAC key for RFC 9000 §8.1 retry / NEW_TOKEN envelopes so
     %% operators only have to manage one rotating secret.
     reset_secret :: binary(),
-    %% Address validation policy (RFC 9000 §8.1.2). `never' preserves
-    %% the legacy no-retry behaviour; `always' makes the listener emit
-    %% a Retry packet whenever a client's Initial arrives without a
-    %% valid token. A fun(Addr) -> boolean() decides per Initial without a
-    %% valid token whether to send a Retry. Token freshness bound is
-    %% `token_max_age_ms'.
-    address_validation = never :: address_validation(),
-    token_max_age_ms = 600000 :: non_neg_integer(),
+    validation :: #validation{},
     %% Connection handler callback: fun(Conn) -> {ok, HandlerPid} where Conn is pid()
     connection_handler ::
         fun((pid()) -> {ok, pid()} | {error, term()})
@@ -545,15 +548,17 @@ handle_continue(discover_manager, {Socket, SocketState, Backend, Opts, Preferred
         connections = ConnTab,
         cid_index = ets:new(quic_cid_index, [bag, private | IndexOpts]),
         counted = Counted,
-        used_tokens = UsedTokens,
         max_unvalidated = maps:get(
             max_unvalidated_connections, Opts, ?DEFAULT_MAX_UNVALIDATED_CONNECTIONS
         ),
         tickets_table = TicketTab,
         owns_tables = OwnsTables,
         reset_secret = ResetSecret,
-        address_validation = guard_decision(maps:get(address_validation, Opts, never)),
-        token_max_age_ms = maps:get(address_token_max_age_ms, Opts, 600000),
+        validation = #validation{
+            policy = guard_decision(maps:get(address_validation, Opts, never)),
+            token_max_age_ms = maps:get(address_token_max_age_ms, Opts, 600000),
+            used_tokens = UsedTokens
+        },
         connection_handler = ConnHandler,
         cid_config = CIDConfig,
         dcid_len = DCIDLen,
@@ -1534,9 +1539,9 @@ create_connection(
         socket_backend = Backend,
         cid_config = CIDConfig,
         reset_secret = ResetSecret,
-        address_validation = Policy,
-        token_max_age_ms = MaxAge,
-        used_tokens = UsedTokens
+        validation = #validation{
+            policy = Policy, token_max_age_ms = MaxAge, used_tokens = UsedTokens
+        }
     } = State
 ) ->
     {IP, Port} = RemoteAddr,
