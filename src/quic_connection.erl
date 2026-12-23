@@ -123,6 +123,7 @@
     reset_stream/3,
     reset_stream_at/4,
     set_stream_reliable_size/3,
+    notify_stream_acked/2,
     stop_sending/3,
     handle_timeout/1,
     handle_timeout/2,
@@ -481,6 +482,11 @@ reset_stream_at(_Conn, _StreamId, _ErrorCode, _ReliableSize) ->
     ok | {error, term()}.
 set_stream_reliable_size(Conn, StreamId, Size) ->
     call(Conn, {set_stream_reliable_size, StreamId, Size}).
+
+%% @doc See quic:notify_stream_acked/2.
+-spec notify_stream_acked(pid(), non_neg_integer()) -> ok | {error, term()}.
+notify_stream_acked(Conn, StreamId) ->
+    call(Conn, {notify_stream_acked, StreamId}).
 
 %% @doc Request peer to stop sending on a stream.
 %% Sends a STOP_SENDING frame (RFC 9000 Section 19.5).
@@ -2022,6 +2028,13 @@ connected(
         _ ->
             {keep_state, State, [{reply, From, {error, unknown_stream}}]}
     end;
+connected({call, From}, {notify_stream_acked, StreamId}, State) ->
+    case do_notify_stream_acked(StreamId, State) of
+        {ok, NewState} ->
+            {keep_state, NewState, [{reply, From, ok}]};
+        {error, Reason} ->
+            {keep_state, State, [{reply, From, {error, Reason}}]}
+    end;
 connected({call, From}, {reset_stream_at, StreamId, ErrorCode, ReliableSize}, State) ->
     case do_reset_stream_at(StreamId, ErrorCode, ReliableSize, State) of
         {ok, NewState} ->
@@ -2167,6 +2180,13 @@ connected(
         data_sent => DataSent,
         ack_sent => count(?C_ACK_SENT, State),
         retransmits => count(?C_RETRANSMITS, State),
+        %% Size of every QUIC packet sent, retransmissions and probes
+        %% included, as packets_sent counts them.
+        bytes_sent => count(?C_BYTES_SENT, State),
+        %% Packets loss detection declared lost and their size. A packet
+        %% acknowledged after it was declared lost stays counted.
+        packets_lost => count(?C_PACKETS_LOST, State),
+        bytes_lost => count(?C_BYTES_LOST, State),
         %% Streams that carried 0-RTT-encrypted data and kept it. A
         %% rejection clears them (RFC 9001 Section 4.6.2), so a non-zero
         %% value here means early data was sent and the server took it.
@@ -3482,8 +3502,12 @@ send_server_handshake_flight(Cipher, _TranscriptHashAfterSH, State) ->
         ServerAppSecret, Cipher, State#state.version
     ),
 
-    ClientAppKeys = #crypto_keys{key = ClientKey, iv = ClientIV, hp = ClientHP, cipher = Cipher},
-    ServerAppKeys = #crypto_keys{key = ServerKey, iv = ServerIV, hp = ServerHP, cipher = Cipher},
+    ClientAppKeys = quic_aead_ctx:with_ids(
+        #crypto_keys{key = ClientKey, iv = ClientIV, hp = ClientHP, cipher = Cipher}
+    ),
+    ServerAppKeys = quic_aead_ctx:with_ids(
+        #crypto_keys{key = ServerKey, iv = ServerIV, hp = ServerHP, cipher = Cipher}
+    ),
 
     %% Initialize key update state
     KeyState = #key_update_state{
@@ -4081,7 +4105,7 @@ send_initial_packet(Payload, Frames, State) ->
 
             %% Update packet number space and packet counter
             NewPNSpace = PNSpace#pn_space{next_pn = PN + 1},
-            bump(?C_PACKETS_SENT, 1, State1),
+            bump_packet_sent(byte_size(Packet), State1),
             State1#state{hs = (State1#state.hs)#hs{pn_initial = NewPNSpace}}
     end.
 
@@ -4147,6 +4171,20 @@ bump_ack_sent(State) ->
 %% copies nothing.
 bump(Ix, N, #state{cfg = #conn_cfg{counters = C}}) ->
     counters:add(C, Ix, N).
+
+%% A QUIC packet of Size bytes was sent: one more packet, and its size.
+bump_packet_sent(Size, State) ->
+    bump(?C_PACKETS_SENT, 1, State),
+    bump(?C_BYTES_SENT, Size, State).
+
+%% Loss detection declared Lost lost, in flight or not (RFC 9002
+%% Section 6.1). A packet is counted once, when it is declared; one
+%% acknowledged late stays counted.
+bump_packets_lost([], _State) ->
+    ok;
+bump_packets_lost(Lost, State) ->
+    bump(?C_PACKETS_LOST, length(Lost), State),
+    bump(?C_BYTES_LOST, lists:sum([Sz || #sent_packet{size = Sz} <- Lost]), State).
 
 count(Ix, #state{cfg = #conn_cfg{counters = C}}) ->
     counters:get(C, Ix).
@@ -4304,7 +4342,7 @@ send_handshake_packet(Payload, Frames, State) ->
 
             %% Update PN space and packet counter
             NewPNSpace = PNSpace#pn_space{next_pn = PN + 1},
-            bump(?C_PACKETS_SENT, 1, State1),
+            bump_packet_sent(byte_size(Packet), State1),
             State1#state{hs = (State1#state.hs)#hs{pn_handshake = NewPNSpace}}
     end.
 
@@ -4637,7 +4675,9 @@ send_app_packet_now(Payload0, Frames0, State0, Pend, CCState) ->
             lists:member(padding, Frames),
 
     %% Protect packet (encrypt + header protection in single call)
-    #crypto_keys{key = Key, iv = IV, hp = HP, cipher = Cipher} = EncryptKeys,
+    #crypto_keys{iv = IV, cipher = Cipher} = EncryptKeys,
+    Key = quic_aead_ctx:aead_key(EncryptKeys),
+    HP = quic_aead_ctx:hp_key(EncryptKeys),
     Packet = quic_aead:protect_short_packet(
         Cipher, Key, IV, HP, PN, FirstByte, DCID, PaddedPayload
     ),
@@ -4697,7 +4737,7 @@ send_app_packet_now(Payload0, Frames0, State0, Pend, CCState) ->
         end,
     {NewKeyState, KeyLimit} = count_sealed(State#state.key_state, 1),
     {AckTimer, AckCount} = sent_ack_fields(AckFields, State),
-    bump(?C_PACKETS_SENT, 1, State),
+    bump_packet_sent(PacketSize, State),
     {PendPayload, PendFrames, PendSize, Coalesce} =
         case Pend of
             keep ->
@@ -4842,6 +4882,8 @@ flush_long_datagram(#state{hs = #hs{dgram = {Initials, Handshakes, Size, Pad}} =
             false -> Datagram0
         end,
     State1 = State#state{hs = HS#hs{dgram = {[], [], 0, false}}},
+    %% The packets were counted as they were added; the padding goes out too.
+    bump(?C_BYTES_SENT, byte_size(Datagram) - byte_size(Datagram0), State1),
     State1#state{socket_state = send_and_take_socket_state(Datagram, State1)};
 flush_long_datagram(State) ->
     State.
@@ -5217,7 +5259,9 @@ fused_run_keys(#state{app_keys = {ClientKeys, ServerKeys}, cfg = #conn_cfg{role 
 
 handle_short_run(Packets, Keys, State) ->
     {Run, Tail} = take_short_run(Packets, []),
-    #crypto_keys{key = Key, iv = IV, hp = HP, cipher = Cipher} = Keys,
+    #crypto_keys{iv = IV, cipher = Cipher} = Keys,
+    Key = quic_aead_ctx:aead_key(Keys),
+    HP = quic_aead_ctx:hp_key(Keys),
     case
         quic_aead_ctx:open_run(
             Cipher,
@@ -6547,12 +6591,12 @@ decrypt_app_packet(Header, EncryptedPayload, CurrentKeys, State) ->
     %% RFC 9001 §6 phase-transition bookkeeping).
     Fused =
         case fused_decrypt_keys(CurrentKeys, State) of
-            {ok, #crypto_keys{key = FKey, iv = FIV, hp = FHP, cipher = FCipher}} ->
+            {ok, #crypto_keys{iv = FIV, cipher = FCipher} = FKeys} ->
                 quic_aead_ctx:open_packet(
                     FCipher,
-                    FKey,
+                    quic_aead_ctx:aead_key(FKeys),
                     FIV,
-                    FHP,
+                    quic_aead_ctx:hp_key(FKeys),
                     get_largest_recv(app, State),
                     get_current_key_phase(State),
                     Header,
@@ -6610,7 +6654,8 @@ decrypt_app_packet_slow(Header, EncryptedPayload, CurrentKeys, State) ->
     %% The cipher must come from the negotiated keys: inferring it from
     %% the HP key length mistakes ChaCha20-Poly1305 for AES-256-GCM and
     %% drops every received 1-RTT packet on such connections.
-    #crypto_keys{hp = HP, cipher = HpCipher} = CurrentKeys,
+    #crypto_keys{cipher = HpCipher} = CurrentKeys,
+    HP = quic_aead_ctx:hp_key(CurrentKeys),
     PNOffset = byte_size(Header),
 
     %% Stage 1: Unprotect header to get key_phase and PN info
@@ -6633,7 +6678,8 @@ decrypt_app_packet_slow(Header, EncryptedPayload, CurrentKeys, State) ->
                 end,
 
             %% Stage 2: Decrypt with selected keys
-            #crypto_keys{key = Key, iv = IV, cipher = Cipher} = PeerDecryptKeys,
+            #crypto_keys{iv = IV, cipher = Cipher} = PeerDecryptKeys,
+            Key = quic_aead_ctx:aead_key(PeerDecryptKeys),
             LargestRecv = get_largest_recv(app, State1),
             Opened = quic_aead:decrypt_short_payload(
                 Cipher,
@@ -7087,6 +7133,7 @@ process_frame(Level, {ack, Ranges, AckDelay, _ECN}, State0) ->
             HasInFlight = maps:get(has_in_flight, AckMeta, false),
             LostBytes = maps:get(lost_bytes, AckMeta, 0),
             LargestLostSentTime = maps:get(largest_lost_sent_time, AckMeta, undefined),
+            bump_packets_lost(LostPackets, State),
 
             %% RFC 9002 Appendix A.7: the losses this ACK reveals, then
             %% the packets it acknowledges. Every loss behind the last
@@ -8640,12 +8687,12 @@ process_tls_message(
                         ServerAppSecret, Cipher, State#state.version
                     ),
 
-                    ClientAppKeys = #crypto_keys{
+                    ClientAppKeys = quic_aead_ctx:with_ids(#crypto_keys{
                         key = ClientKey, iv = ClientIV, hp = ClientHP, cipher = Cipher
-                    },
-                    ServerAppKeys = #crypto_keys{
+                    }),
+                    ServerAppKeys = quic_aead_ctx:with_ids(#crypto_keys{
                         key = ServerKey, iv = ServerIV, hp = ServerHP, cipher = Cipher
-                    },
+                    }),
 
                     %% Initialize key update state with app secrets for future key updates
                     KeyState = #key_update_state{
@@ -12272,7 +12319,7 @@ send_zero_rtt_packet(Payload, Frames, EarlyKeys, State) ->
 
     %% Update PN space and packet counter
     NewPNSpace = PNSpace#pn_space{next_pn = PN + 1},
-    bump(?C_PACKETS_SENT, 1, State),
+    bump_packet_sent(byte_size(Packet), State),
     State#state{
         pn_app = NewPNSpace,
         socket_state = NewSocketState,
@@ -12674,7 +12721,9 @@ send_stream_chunk_run(StreamId, Offset, Data, Fin, State0, BytesSentSoFar, Ctx, 
             client -> ClientKeys;
             server -> ServerKeys
         end,
-    #crypto_keys{key = Key, iv = IV, hp = HP, cipher = Cipher} = EncryptKeys,
+    #crypto_keys{iv = IV, cipher = Cipher} = EncryptKeys,
+    Key = quic_aead_ctx:aead_key(EncryptKeys),
+    HP = quic_aead_ctx:hp_key(EncryptKeys),
     Now = erlang:monotonic_time(millisecond),
     PN0 = PNSpace#pn_space.next_pn,
     KeyPhase = get_current_key_phase(State),
@@ -12733,6 +12782,7 @@ send_stream_chunk_run(StreamId, Offset, Data, Fin, State0, BytesSentSoFar, Ctx, 
     %% send since the last receive (see send_app_packet_now/3).
     RestartIdle = not State#state.ack_eliciting_since_recv,
     bump(?C_PACKETS_SENT, K, State),
+    bump(?C_BYTES_SENT, lists:sum([byte_size(P) || P <- Packets]), State),
     State1 = State#state{
         pn_app = PNSpace#pn_space{next_pn = PN0 + K},
         loss_state = Loss1,
@@ -13039,13 +13089,11 @@ send_stream_chunked_run_step(StreamId, Offset, Data, Fin, State0, BytesSentSoFar
 %% the queued entries actually go out in does not matter.
 queue_blocked_send(StreamId, Offset, Data, Fin, DataSize, State) ->
     QState = queue_stream_data(StreamId, Offset, Data, Fin, State),
-    case maps:find(StreamId, QState#state.streams) of
-        {ok, Stream} ->
+    case QState#state.streams of
+        #{StreamId := Stream} = Streams ->
             NewStream = Stream#stream_state{send_offset = Offset + DataSize},
-            {ok, QState#state{
-                streams = maps:put(StreamId, NewStream, QState#state.streams)
-            }};
-        error ->
+            {ok, QState#state{streams = Streams#{StreamId := NewStream}}};
+        _ ->
             {ok, QState}
     end.
 
@@ -13244,29 +13292,28 @@ check_send_queue_flow_control(StreamId, Offset, DataSize, #state{
     data_sent = DataSent,
     streams = Streams
 }) ->
-    %% Check connection-level flow control
-    ConnectionAllowed =
-        case maps:find(StreamId, Streams) of
-            {ok, Stream} -> conn_allowance(Stream, Offset, MaxDataRemote, DataSent);
-            error -> MaxDataRemote - DataSent
-        end,
-    case DataSize =< ConnectionAllowed of
-        false ->
-            {blocked, connection};
-        true ->
-            %% Check stream-level flow control using the queue entry's Offset
-            case maps:find(StreamId, Streams) of
-                {ok, #stream_state{send_max_data = SendMaxData}} ->
+    case maps:find(StreamId, Streams) of
+        {ok, #stream_state{send_max_data = SendMaxData} = Stream} ->
+            %% Check connection-level flow control
+            case DataSize =< conn_allowance(Stream, Offset, MaxDataRemote, DataSent) of
+                false ->
+                    {blocked, connection};
+                true ->
+                    %% Check stream-level flow control using the queue entry's Offset.
                     %% Data at Offset with DataSize must fit within SendMaxData
                     case Offset + DataSize =< SendMaxData of
                         false ->
                             {blocked, {stream, StreamId}};
                         true ->
                             ok
-                    end;
-                error ->
-                    %% Stream not found - allow (will fail later)
-                    ok
+                    end
+            end;
+        error ->
+            %% Stream not found: only the connection-level limit applies, and
+            %% the send fails later.
+            case DataSize =< MaxDataRemote - DataSent of
+                false -> {blocked, connection};
+                true -> ok
             end
     end.
 
@@ -13504,6 +13551,28 @@ do_close_stream(StreamId, ErrorCode, #state{streams = Streams} = State) ->
             {error, unknown_stream}
     end.
 
+%% Ask for `{quic, Conn, {stream_acked, StreamId}}' once the peer has
+%% acknowledged every byte of the stream up to its FIN. The errors are
+%% send_data's: nothing to wait for once the send side is done.
+do_notify_stream_acked(StreamId, #state{streams = Streams} = State) ->
+    case maps:find(StreamId, Streams) of
+        {ok, #stream_state{send_done = true}} ->
+            {error, stream_closed};
+        {ok, #stream_state{send_reset_at = RS}} when RS =/= undefined ->
+            {error, stream_closed};
+        {ok, Stream} ->
+            case can_send_on_stream(StreamId, State) of
+                true ->
+                    {ok, State#state{
+                        streams = Streams#{StreamId := Stream#stream_state{notify_acked = true}}
+                    }};
+                false ->
+                    {error, stream_state_error}
+            end;
+        error ->
+            {error, unknown_stream}
+    end.
+
 %% Repeats our RESET_STREAM_AT's code and final size (draft-ietf-quic-reliable-stream-reset-11 Section 5.2).
 reset_frame(StreamId, ErrorCode, #stream_state{send_reset_at = undefined} = Stream, State) ->
     {reset_stream, StreamId, ErrorCode, reset_final_size(StreamId, Stream, State)};
@@ -13676,10 +13745,27 @@ mark_send_done_and_reclaim(StreamId, State0) ->
                     StreamId, S#stream_state{send_done = true}, State#state.streams
                 )
             },
+            tell_owner_stream_acked(StreamId, S, State1),
             maybe_reclaim_stream(StreamId, State1);
         error ->
             State
     end.
+
+%% Everything up to the FIN is acknowledged ("Data Recvd", RFC 9000
+%% Section 3.1). Only for a stream that asked (quic:notify_stream_acked/2),
+%% sent its FIN and was never reset: a reset ends it in "Reset Sent" or
+%% "Reset Recvd" instead, and it is done once at most (send_done was false).
+tell_owner_stream_acked(
+    StreamId,
+    #stream_state{
+        send_done = false, send_fin = true, send_reset_at = undefined, notify_acked = true
+    },
+    #state{owner = Owner}
+) ->
+    Owner ! {quic, self(), {stream_acked, StreamId}},
+    ok;
+tell_owner_stream_acked(_StreamId, _Stream, _State) ->
+    ok.
 
 %% Drop queued STREAM/retransmit entries for StreamId at/after ReliableSize;
 %% truncate a straddling entry to ReliableSize - Offset (clearing Fin); keep
@@ -13794,7 +13880,21 @@ send_pending(StreamId, Limit, State) ->
 %% before ReliableSize (reliable bytes still owed).
 stream_has_queued_below(StreamId, ReliableSize, #state{send_queue = PQ} = State) ->
     parked_below(StreamId, ReliableSize, State) orelse
-        queued_below(StreamId, ReliableSize, PQ).
+        (queue_may_hold_below(StreamId, ReliableSize, State) andalso
+            queued_below(StreamId, ReliableSize, PQ)).
+
+%% False when the send queue cannot hold data of StreamId below Limit, so
+%% the scan of every bucket is skipped. New data is queued at or above the
+%% stream's send_highest, what lies below it was sent at least once, and
+%% only a retransmission queues that again (enqueue_retransmit_stream/5,
+%% which sets retransmit_queued). A stream we do not know is scanned.
+queue_may_hold_below(StreamId, Limit, #state{streams = Streams}) ->
+    case Streams of
+        #{StreamId := #stream_state{send_highest = Highest, retransmit_queued = Retx}} ->
+            Retx orelse Highest < Limit;
+        _ ->
+            true
+    end.
 
 parked_below(StreamId, ReliableSize, #state{send_parked = Parked}) ->
     case Parked of
@@ -14519,11 +14619,20 @@ enqueue_retransmit_stream(StreamId, Offset, Data, Fin, State) ->
     Urgency = get_stream_urgency(StreamId, Streams),
     Entry = {retransmit_stream, StreamId, Offset, Data, Fin, DataSize},
     State#state{
+        streams = mark_retransmit_queued(StreamId, Streams),
         send_queue = quic_pqueue:in_front(Entry, Urgency, PQ),
         send_queue_bytes = QueueBytes + DataSize,
         send_queue_count = QueueCount + 1,
         send_queue_version = Version + 1
     }.
+
+mark_retransmit_queued(StreamId, Streams) ->
+    case Streams of
+        #{StreamId := #stream_state{retransmit_queued = false} = Stream} ->
+            Streams#{StreamId := Stream#stream_state{retransmit_queued = true}};
+        _ ->
+            Streams
+    end.
 
 %% RFC 9000 Section 13.3: what a late ACK acknowledged is not sent again.
 drop_late_acked(_Space, [], Lost, State) ->
@@ -14834,6 +14943,7 @@ handle_loss_timeout(#state{loss_state = LossState, pto_space = Space} = State) -
 apply_lost_packets(_Space, [], State) ->
     State;
 apply_lost_packets(Space, Lost, #state{cc_state = CCState, loss_state = LossState} = State) ->
+    bump_packets_lost(Lost, State),
     %% Only in-flight losses count and set the congestion event (RFC 9002 Appendix B.8).
     InFlight = [P || #sent_packet{in_flight = true} = P <- Lost],
     LostBytes = lists:sum([Sz || #sent_packet{size = Sz} <- InFlight]),
@@ -14873,7 +14983,11 @@ handle_pto_timeout(#state{loss_state = LossState, pto_space = Space} = State) ->
     %% blocked connection deadlocking on its own.
     {ProbeSpace, State1a} = probe_space(Space, State1),
     Probing = coalescing_pass(
-        fun(S) -> lists:foldl(fun send_probe_packet/2, S, probe_spaces(ProbeSpace, S)) end,
+        fun(S) ->
+            second_probe(
+                ProbeSpace, S, lists:foldl(fun send_probe_packet/2, S, probe_spaces(ProbeSpace, S))
+            )
+        end,
         State1a#state{hs = (State1a#state.hs)#hs{hs_probe = true}}
     ),
     State2 = Probing#state{hs = (Probing#state.hs)#hs{hs_probe = false}},
@@ -14922,13 +15036,8 @@ probe_space(Space, State) ->
 %% packet without keys.
 send_probe_packet(app, #state{app_keys = undefined} = State) ->
     State;
-send_probe_packet(app, #state{ctrl_queue = {_, Q}} = State) ->
-    Oldest =
-        case get_oldest_unacked_frames(app, State) of
-            {ok, Frames} -> [F || F <- Frames, is_current_limit(F, State)];
-            none -> []
-        end,
-    Held = [F || F <- queue:to_list(Q), is_current_limit(F, State)],
+send_probe_packet(app, State) ->
+    {Oldest, Held} = app_probe_frames(State),
     send_app_probe(Oldest, Held, State#state{ctrl_queue = {0, queue:new()}});
 send_probe_packet(Space, State) ->
     %% A handshake probe sends the first packet the window held back at that
@@ -14945,6 +15054,37 @@ send_probe_packet(Space, State) ->
                     send_at_level(Space, ping, State)
             end
     end.
+
+%% What an application probe has to send: the oldest unacknowledged frames
+%% and the control frames the window held back.
+app_probe_frames(#state{ctrl_queue = {_, Q}} = State) ->
+    Oldest =
+        case get_oldest_unacked_frames(app, State) of
+            {ok, Frames} -> [F || F <- Frames, is_current_limit(F, State)];
+            none -> []
+        end,
+    {Oldest, [F || F <- queue:to_list(Q), is_current_limit(F, State)]}.
+
+%% RFC 9002 Section 6.2.4: an endpoint MAY send up to two datagrams on a
+%% PTO, so that one lost datagram does not cost another PTO. The second is
+%% a PING, a second chance at an acknowledgement, exempt from the congestion
+%% window like the first (Section 7.5). There is none when the first was a
+%% PING, which goes out "in a single packet", when it took two packets, or
+%% when the peer's unvalidated address has no budget left (RFC 9000
+%% Section 8.1). The handshake spaces keep one probe each, coalesced.
+second_probe(app, #state{pn_app = #pn_space{next_pn = PN}} = Before, State) ->
+    OnePacket = (State#state.pn_app)#pn_space.next_pn =:= PN + 1,
+    case OnePacket andalso app_probe_frames(Before) =/= {[], []} of
+        true ->
+            case amplification_blocked(State) of
+                true -> State;
+                false -> send_app_probe([], [], State)
+            end;
+        false ->
+            State
+    end;
+second_probe(_Space, _Before, State) ->
+    State.
 
 %% RFC 9002 Section 6.2.4: the probe carries the oldest unacknowledged
 %% frames and as many held control frames as fit beside them, or a PING
@@ -15655,14 +15795,18 @@ initiate_key_update(#state{key_state = KeyState} = State) ->
         iv = NewClientIV,
         % HP key unchanged
         hp = OldClientKeys#crypto_keys.hp,
-        cipher = Cipher
+        cipher = Cipher,
+        key_id = quic_aead_ctx:key_id(NewClientKey),
+        hp_id = OldClientKeys#crypto_keys.hp_id
     },
     NewServerKeys = #crypto_keys{
         key = NewServerKey,
         iv = NewServerIV,
         % HP key unchanged
         hp = OldServerKeys#crypto_keys.hp,
-        cipher = Cipher
+        cipher = Cipher,
+        key_id = quic_aead_ctx:key_id(NewServerKey),
+        hp_id = OldServerKeys#crypto_keys.hp_id
     },
 
     %% Toggle key phase
@@ -15730,14 +15874,18 @@ handle_peer_key_update(#state{key_state = KeyState} = State) ->
                 iv = NewClientIV,
                 % HP key unchanged
                 hp = OldClientKeys#crypto_keys.hp,
-                cipher = Cipher
+                cipher = Cipher,
+                key_id = quic_aead_ctx:key_id(NewClientKey),
+                hp_id = OldClientKeys#crypto_keys.hp_id
             },
             NewServerKeys = #crypto_keys{
                 key = NewServerKey,
                 iv = NewServerIV,
                 % HP key unchanged
                 hp = OldServerKeys#crypto_keys.hp,
-                cipher = Cipher
+                cipher = Cipher,
+                key_id = quic_aead_ctx:key_id(NewServerKey),
+                hp_id = OldServerKeys#crypto_keys.hp_id
             },
 
             NewPhase = 1 - CurrentPhase,

@@ -22,6 +22,13 @@ last_sent_frames(State) ->
     #sent_packet{frames = Frames} = maps:get(lists:max(maps:keys(Sent)), Sent),
     Frames.
 
+nth_last_sent_frames(N, State) ->
+    Sent = quic_loss:sent_packets(app, ?S:loss_state(State)),
+    #sent_packet{frames = Frames} = maps:get(
+        lists:nth(N, lists:reverse(lists:sort(maps:keys(Sent)))), Sent
+    ),
+    Frames.
+
 owed_ack_rides_on_data_test() ->
     {Payload, Frames} = small_stream(),
     S1 = send(Payload, Frames, ?S:state_owing_ack(1, true)),
@@ -72,7 +79,10 @@ retransmit_probe_carries_the_ack_test() ->
     S0 = ?S:state_owing_ack(0, false),
     Open = S0#state{streams = #{0 => #stream_state{id = 0, send_offset = 7}}},
     S1 = probe(send(Payload, Frames, Open)),
-    ?assertMatch([{ack, _, _, _}, {stream, 0, 0, <<"request">>, false}], last_sent_frames(S1)).
+    %% The second probe of the pair is the last packet, a PING.
+    ?assertMatch(
+        [{ack, _, _, _}, {stream, 0, 0, <<"request">>, false}], nth_last_sent_frames(2, S1)
+    ).
 
 probe(State) ->
     quic_connection:handle_pto_timeout(?S:state_set(State, pto_space, app)).

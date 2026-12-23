@@ -4,12 +4,58 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- `quic:get_stats/1` reports `bytes_sent`, `packets_lost` and
+  `bytes_lost`. `bytes_sent` is the size of every QUIC packet the
+  connection sent, retransmissions and probes included, and
+  `packets_lost` and `bytes_lost` count the packets loss detection
+  declared lost (RFC 9002 Section 6.1) and their size. `data_sent` and
+  `retransmits` measured something else: stream data without
+  retransmissions, and the packets sent again after a loss, which is
+  not the number of losses. A packet acknowledged after it was
+  declared lost stays counted.
+- `quic:notify_stream_acked/2` asks to be told when the peer has
+  acknowledged all of a stream's data, up to and including its FIN
+  (the "Data Recvd" state of RFC 9000 Section 3.1). The owner then gets
+  `{quic, Conn, {stream_acked, StreamId}}`, once. Until then the stream
+  can still be reset, so a sender that wants to drop stale data can hold
+  back new streams while earlier ones are not acknowledged. A stream that
+  does not ask, or is reset, gets no message, and nothing changes for
+  existing owners.
+- `address_validation` also takes a function of one argument, the
+  client's `{IP, Port}`, that decides per Initial whether to send a
+  Retry (RFC 9000 Section 8.1.2). The listener calls it only for an
+  Initial without a valid token and sends a Retry when it returns
+  `true`; with `false` the connection starts without address
+  validation, as under `never`. An Initial with a valid Retry or
+  NEW_TOKEN token starts a validated connection without calling it, so
+  a server can send a Retry only while handshakes arrive faster than
+  usual, and a returning client with a NEW_TOKEN token never pays for
+  one. The function runs in the listener process, once in each
+  listener of a pool, so it has to be quick and must not block. A
+  function that crashes or returns something other than a boolean
+  counts as `true`, and the failure is logged at most once a second.
+  `max_unvalidated_connections` and `max_connections` still force a
+  Retry while the server is busy, whatever the function would say. The
+  default, `never`, is unchanged.
+- A `datagram_filter` server option: a function the listener calls with
+  each datagram and its source address before it reads the connection
+  ID. It can drop the datagram, or return it with another payload and
+  source address. A server behind a UDP load balancer that speaks PROXY
+  protocol version 2 uses it to remove the header the load balancer puts
+  in front of each datagram. It works on both socket backends and on
+  preferred-address sockets. Without it nothing changes.
+
 ### Changed
 - A connection whose handshake fails with a TLS alert this side sends
   exits with `{shutdown, {tls_alert, Reason}}` instead of
   `{tls_alert, Reason}`. This only concerns a process that monitors the
   connection, or is linked to it and traps exits: the owner still gets
   `{closed, {tls_alert, Reason}}`. An internal error keeps the old form.
+- `quic:start_server/3` returns `{error, {bad_address_validation,
+  Value}}` for an `address_validation` that is not `never`, `always` or
+  a function of one argument. Such a value used to crash the listener
+  at the first client Initial.
 
 ### Fixed
 - A listener limits how many stateless resets it sends, to 5000 a second.
@@ -117,6 +163,14 @@ All notable changes to this project will be documented in this file.
   `max_field_section_size` when that is larger. That is some 25,000
   responses with a status alone. Past it the request is reset with
   H3_EXCESSIVE_LOAD, and a pushed response is cancelled.
+- A probe timeout in the application data space sent one packet, so a
+  burst of loss that took the probe or its acknowledgement cost another
+  probe timeout, each longer than the last, and a connection with data
+  in flight could go many seconds without a round trip. It now sends two
+  ack-eliciting packets, the second a PING, as RFC 9002 Section 6.2.4
+  allows. Both are exempt from the congestion window (Section 7.5) and
+  count as one expiration for the backoff. With nothing to send again,
+  the probe is still a single PING.
 
 ## [3.4.0] - 2026-12-13
 

@@ -19,6 +19,7 @@ token_used_again_gets_a_retry_test_() ->
      || Pool <- [1, 2],
         Opts <- [
             #{address_validation => always},
+            #{address_validation => fun(_Addr) -> true end},
             %% Always busy, so `never' asks for a token too.
             #{address_validation => never, max_unvalidated_connections => 0}
         ]

@@ -98,7 +98,9 @@
 -behaviour(gen_server).
 
 %% Suppress pattern warnings for defensive callback handling (user-provided callbacks)
--dialyzer({no_match, assign_owner/3}).
+-dialyzer({no_match, [assign_owner/3, apply_filter/3]}).
+%% The filter's declared type has no result for it to describe.
+-dialyzer({nowarn_function, result_shape/1}).
 
 -export([
     start_link/2,
@@ -112,8 +114,12 @@
     address_validated/2,
     has_auth_method/1,
     validate_reset_secret/1,
-    validate_lb_config/1
+    validate_lb_config/1,
+    validate_address_validation/1,
+    validate_datagram_filter/1
 ]).
+
+-export_type([datagram_filter/0]).
 
 %% gen_server callbacks
 -export([
@@ -156,6 +162,18 @@
 -define(LISTENER_RECV_QUEUE_MAX, 1024).
 -define(LISTENER_RECV_QUEUE_HARD_MAX, 4096).
 -define(LISTENER_RECV_QUEUE_CHECK_INTERVAL, 16).
+
+%% How this listener has clients prove their address (RFC 9000 Section
+%% 8.1.2).
+-record(validation, {
+    %% `never' sends a Retry only while the server is busy, `always' for
+    %% every Initial without a valid token. A fun(Addr) -> boolean()
+    %% decides for each of those.
+    policy :: address_validation(),
+    token_max_age_ms :: non_neg_integer(),
+    %% NEW_TOKEN tokens already used
+    used_tokens :: ets:tid()
+}).
 
 %% TLS credentials and ALPN handed to every connection this listener
 %% starts.
@@ -203,8 +221,6 @@
     %% and the others, one row each: `connections' has a row per
     %% connection ID
     counted :: {Unvalidated :: ets:tid(), Validated :: ets:tid()},
-    %% NEW_TOKEN tokens already used
-    used_tokens :: ets:tid(),
     max_unvalidated = ?DEFAULT_MAX_UNVALIDATED_CONNECTIONS :: non_neg_integer() | infinity,
     tickets_table :: ets:tid(),
     %% Whether this listener owns the ETS tables (false in pool mode)
@@ -213,12 +229,7 @@
     %% the HMAC key for RFC 9000 §8.1 retry / NEW_TOKEN envelopes so
     %% operators only have to manage one rotating secret.
     reset_secret :: binary(),
-    %% Address validation policy (RFC 9000 §8.1.2). `never' preserves
-    %% the legacy no-retry behaviour; `always' makes the listener emit
-    %% a Retry packet whenever a client's Initial arrives without a
-    %% valid token. Token freshness bound is `token_max_age_ms'.
-    address_validation = never :: never | always,
-    token_max_age_ms = 600000 :: non_neg_integer(),
+    validation :: #validation{},
     %% Connection handler callback: fun(Conn) -> {ok, HandlerPid} where Conn is pid()
     connection_handler ::
         fun((pid()) -> {ok, pid()} | {error, term()})
@@ -231,10 +242,26 @@
     %% Sockets bound to the preferred_address endpoints the listening
     %% socket does not already cover (RFC 9000 Section 9.6)
     preferred_sockets = [] :: [gen_udp:socket()],
+    %% `datagram_filter' option: sees each datagram before it is routed
+    datagram_filter :: datagram_filter() | undefined,
     %% Options
     opts :: map()
 }).
 -type state() :: #listener_state{}.
+-type address_validation() ::
+    never | always | fun((quic_address_token:addr()) -> boolean()).
+
+%% A function that sees each datagram before the listener routes it.
+%% `Source' is where it came from. `{ok, Datagram}' routes `Datagram'
+%% instead, `{ok, Datagram, Source1}' also takes `Source1' as the
+%% sender, and `drop' discards it.
+-type datagram_filter() ::
+    fun(
+        (Source :: {inet:ip_address(), inet:port_number()}, Datagram :: binary()) ->
+            {ok, binary()}
+            | {ok, binary(), {inet:ip_address(), inet:port_number()}}
+            | drop
+    ).
 
 %%====================================================================
 %% API
@@ -251,6 +278,9 @@
 %%   - connections_table: Shared ETS table for connection tracking (pool mode)
 %%   - preferred_ipv4: {IP, Port} for preferred IPv4 address (RFC 9000 Section 9.6)
 %%   - preferred_ipv6: {IP, Port} for preferred IPv6 address (RFC 9000 Section 9.6)
+%%   - address_validation: `never' (default), `always', or a fun of the
+%%     client's {IP, Port} returning whether to send a Retry for an Initial
+%%     without a valid token (RFC 9000 Section 8.1.2)
 -spec start_link(inet:port_number(), map() | fun(() -> map())) ->
     {ok, pid()} | {error, term()}.
 start_link(Port, Opts) ->
@@ -319,14 +349,26 @@ init({Port, Opts}) ->
     %% Default: gen_udp for backwards compatibility
     Backend = maps:get(socket_backend, Opts, gen_udp),
 
-    case {validate_reset_secret(Opts), validate_lb_config(Opts), Backend} of
-        {{error, Reason}, _, _} ->
+    case
+        {
+            validate_reset_secret(Opts),
+            validate_lb_config(Opts),
+            validate_address_validation(Opts),
+            validate_datagram_filter(Opts),
+            Backend
+        }
+    of
+        {{error, Reason}, _, _, _, _} ->
             {stop, Reason};
-        {ok, {error, Reason}, _} ->
+        {ok, {error, Reason}, _, _, _} ->
             {stop, Reason};
-        {ok, ok, socket} ->
+        {ok, ok, {error, Reason}, _, _} ->
+            {stop, Reason};
+        {ok, ok, ok, {error, Reason}, _} ->
+            {stop, Reason};
+        {ok, ok, ok, ok, socket} ->
             report_port(init_socket_backend(Port, Opts), Opts);
-        {ok, ok, gen_udp} ->
+        {ok, ok, ok, ok, gen_udp} ->
             report_port(init_genudp_backend(Port, Opts), Opts)
     end.
 
@@ -479,7 +521,10 @@ handle_continue(discover_manager, {Socket, SocketState, Backend, Opts, Preferred
     {ok, {CIDConfig, DCIDLen}} = init_cid_config(Opts, ResetSecret),
 
     %% Start GRO receiver if using socket backend
-    GROReceiver = maybe_start_gro_receiver(Backend, SocketState, ConnTab, DCIDLen),
+    DatagramFilter = maps:get(datagram_filter, Opts, undefined),
+    GROReceiver = maybe_start_gro_receiver(
+        Backend, SocketState, ConnTab, DCIDLen, DatagramFilter
+    ),
     {SendSender, SendGSOCounter} = maybe_start_shared_sender(Backend, SocketState),
 
     State = #listener_state{
@@ -503,15 +548,17 @@ handle_continue(discover_manager, {Socket, SocketState, Backend, Opts, Preferred
         connections = ConnTab,
         cid_index = ets:new(quic_cid_index, [bag, private | IndexOpts]),
         counted = Counted,
-        used_tokens = UsedTokens,
         max_unvalidated = maps:get(
             max_unvalidated_connections, Opts, ?DEFAULT_MAX_UNVALIDATED_CONNECTIONS
         ),
         tickets_table = TicketTab,
         owns_tables = OwnsTables,
         reset_secret = ResetSecret,
-        address_validation = maps:get(address_validation, Opts, never),
-        token_max_age_ms = maps:get(address_token_max_age_ms, Opts, 600000),
+        validation = #validation{
+            policy = guard_decision(maps:get(address_validation, Opts, never)),
+            token_max_age_ms = maps:get(address_token_max_age_ms, Opts, 600000),
+            used_tokens = UsedTokens
+        },
         connection_handler = ConnHandler,
         cid_config = CIDConfig,
         dcid_len = DCIDLen,
@@ -519,6 +566,7 @@ handle_continue(discover_manager, {Socket, SocketState, Backend, Opts, Preferred
             maps:get(max_data, Opts, ?DEFAULT_INITIAL_MAX_DATA)
         ),
         preferred_sockets = Preferred,
+        datagram_filter = DatagramFilter,
         opts = Opts
     },
     {noreply, State}.
@@ -545,6 +593,27 @@ validate_lb_config(Opts) ->
     case init_cid_config(Opts, undefined) of
         {ok, _} -> ok;
         {error, Reason} -> {error, {invalid_lb_config, Reason}}
+    end.
+
+%% @doc `address_validation' is `never', `always', or a fun of one
+%% argument that decides per Initial.
+-spec validate_address_validation(map()) -> ok | {error, {bad_address_validation, term()}}.
+validate_address_validation(Opts) ->
+    case maps:get(address_validation, Opts, never) of
+        never -> ok;
+        always -> ok;
+        Fun when is_function(Fun, 1) -> ok;
+        Other -> {error, {bad_address_validation, Other}}
+    end.
+
+%% @doc `datagram_filter' is a function of two arguments, or unset.
+-spec validate_datagram_filter(map()) -> ok | {error, {invalid_datagram_filter, term()}}.
+validate_datagram_filter(Opts) ->
+    case maps:find(datagram_filter, Opts) of
+        error -> ok;
+        {ok, undefined} -> ok;
+        {ok, F} when is_function(F, 2) -> ok;
+        {ok, F} -> {error, {invalid_datagram_filter, F}}
     end.
 
 -spec has_auth_method(map()) -> ok | {error, no_auth_method}.
@@ -587,14 +656,27 @@ get_socket_sockname(Socket, _SocketState, gen_udp) ->
     inet:sockname(Socket).
 
 %% Start GRO receiver process for socket backend
-maybe_start_gro_receiver(socket, SocketState, Conns, DCIDLen) when SocketState =/= undefined ->
+%%
+%% Under load the receiver keeps only the datagrams for a known connection
+%% (see forward_to_listener/7). A `datagram_filter' may change a datagram
+%% before it is routed, so the receiver cannot tell which are for a known
+%% connection and passes `undefined' for the routing table: it then drops
+%% only past the hard bound.
+maybe_start_gro_receiver(socket, SocketState, Conns, DCIDLen, Filter) when
+    SocketState =/= undefined
+->
     Listener = self(),
+    RouteTab =
+        case Filter of
+            undefined -> Conns;
+            _ -> undefined
+        end,
     spawn_link(fun() ->
         gro_receive_loop(
-            SocketState, Listener, Conns, DCIDLen, ?LISTENER_RECV_QUEUE_CHECK_INTERVAL
+            SocketState, Listener, RouteTab, DCIDLen, ?LISTENER_RECV_QUEUE_CHECK_INTERVAL
         )
     end);
-maybe_start_gro_receiver(_, _, _, _) ->
+maybe_start_gro_receiver(_, _, _, _, _) ->
     undefined.
 
 maybe_start_shared_sender(socket, SocketState) when SocketState =/= undefined ->
@@ -645,6 +727,8 @@ forward_to_listener(Listener, IP, Port, Packets, Conns, DCIDLen, Unchecked) ->
             0
     end.
 
+routable(_Packet, undefined, _DCIDLen) ->
+    true;
 routable(Packet, Conns, DCIDLen) ->
     case parse_packet_header(Packet, DCIDLen) of
         {initial, DCID, _SCID, _Version, _Rest} -> ets:member(Conns, DCID);
@@ -709,7 +793,7 @@ handle_info(
     Items = drain_recv_sweep(
         Socket, gen_udp, ?RECV_SWEEP_MAX - 1, [{{SrcIP, SrcPort}, [Packet]}]
     ),
-    dispatch_recv_sweep(Items, State),
+    dispatch_recv_sweep(filter_sweep(State#listener_state.datagram_filter, Items), State),
     {noreply, State};
 %% Handle GRO packets (socket backend with GRO)
 %% May receive multiple packets in single recv call
@@ -729,7 +813,7 @@ handle_info(
     Items = drain_recv_sweep(
         undefined, socket, ?RECV_SWEEP_MAX - length(Packets), [{{SrcIP, SrcPort}, Packets}]
     ),
-    dispatch_recv_sweep(Items, State),
+    dispatch_recv_sweep(filter_sweep(State#listener_state.datagram_filter, Items), State),
     {noreply, State};
 %% Handle socket going passive (backpressure with {active, N}) - gen_udp only
 handle_info(
@@ -757,7 +841,8 @@ handle_info(
                 State#listener_state.socket_backend,
                 State#listener_state.socket_state,
                 State#listener_state.connections,
-                State#listener_state.dcid_len
+                State#listener_state.dcid_len,
+                State#listener_state.datagram_filter
             ),
             {noreply, State#listener_state{gro_receiver = NewReceiver}};
         SendSender when is_pid(SendSender) ->
@@ -779,7 +864,7 @@ handle_info(
 %% out tagged with the socket so the connection answers from it.
 handle_info({udp, Socket, SrcIP, SrcPort, Packet}, #listener_state{} = State) ->
     case lists:member(Socket, State#listener_state.preferred_sockets) of
-        true -> route_preferred(Socket, {SrcIP, SrcPort}, Packet, State);
+        true -> preferred_datagram(Socket, {SrcIP, SrcPort}, Packet, State);
         false -> ok
     end,
     {noreply, State};
@@ -809,6 +894,89 @@ drain_recv_sweep(Socket, Backend, Budget, Acc) ->
     after 0 ->
         lists:reverse(Acc)
     end.
+
+%% The `datagram_filter' option: a function the listener calls on each
+%% datagram, after GRO splitting and before it looks at the connection ID.
+%% It runs in the listener process, so a slow filter holds up every
+%% connection of that listener. A filter that raises or returns anything
+%% but the three results costs the datagram, not the listener.
+%% Unset, the cost is the clause match on `undefined'.
+filter_sweep(undefined, Items) ->
+    Items;
+filter_sweep(Filter, Items) ->
+    lists:flatmap(fun({Addr, Packets}) -> filter_datagrams(Filter, Addr, Packets) end, Items).
+
+%% The datagrams of one train after the filter, in order, as runs that
+%% share a source address: the filter may give each its own.
+filter_datagrams(Filter, Addr, Packets) ->
+    filter_datagrams(Filter, Addr, Packets, []).
+
+filter_datagrams(_Filter, _Addr, [], Acc) ->
+    lists:reverse([{Addr, lists:reverse(Run)} || {Addr, Run} <- Acc]);
+filter_datagrams(Filter, Addr, [Packet | Rest], Acc) ->
+    case apply_filter(Filter, Addr, Packet) of
+        drop ->
+            filter_datagrams(Filter, Addr, Rest, Acc);
+        {Addr1, Packet1} ->
+            filter_datagrams(Filter, Addr, Rest, add_to_run(Addr1, Packet1, Acc))
+    end.
+
+add_to_run(Addr, Packet, [{Addr, Run} | Runs]) -> [{Addr, [Packet | Run]} | Runs];
+add_to_run(Addr, Packet, Runs) -> [{Addr, [Packet]} | Runs].
+
+apply_filter(Filter, Addr, Datagram) ->
+    try Filter(Addr, Datagram) of
+        {ok, Datagram1} when is_binary(Datagram1) ->
+            {Addr, Datagram1};
+        {ok, Datagram1, {IP, Port} = Addr1} when is_binary(Datagram1) ->
+            case valid_source(IP, Port) of
+                true -> {Addr1, Datagram1};
+                false -> filter_rejected(Addr, bad_source)
+            end;
+        drop ->
+            drop;
+        Other ->
+            filter_rejected(Addr, result_shape(Other))
+    catch
+        Class:Reason:Stack ->
+            ?LOG_DEBUG(
+                #{
+                    what => datagram_filter_failed,
+                    source => Addr,
+                    class => Class,
+                    reason => quic_redact:error_tag(Reason),
+                    stacktrace => quic_redact:stack(Stack)
+                },
+                ?QUIC_LOG_META
+            ),
+            drop
+    end.
+
+valid_source(IP, Port) ->
+    is_integer(Port) andalso Port > 0 andalso Port =< 65535 andalso inet:is_ip_address(IP).
+
+filter_rejected(Addr, Shape) ->
+    ?LOG_DEBUG(
+        #{what => datagram_filter_rejected, source => Addr, result => Shape},
+        ?QUIC_LOG_META
+    ),
+    drop.
+
+%% A rejected result is logged by its shape only: it holds the datagram.
+result_shape(Result) when is_atom(Result) -> Result;
+result_shape(Result) when is_tuple(Result), is_atom(element(1, Result)) -> element(1, Result);
+result_shape(_) -> other.
+
+%% A datagram to a preferred address goes through the filter like the rest.
+preferred_datagram(Socket, Addr, Packet, #listener_state{datagram_filter = undefined} = State) ->
+    route_preferred(Socket, Addr, Packet, State);
+preferred_datagram(Socket, Addr, Packet, #listener_state{datagram_filter = Filter} = State) ->
+    lists:foreach(
+        fun({Addr1, Packets}) ->
+            [route_preferred(Socket, Addr1, P, State) || P <- Packets]
+        end,
+        filter_datagrams(Filter, Addr, [Packet])
+    ).
 
 %% Merge the sweep per source address (per-flow packet order preserved,
 %% cross-flow order irrelevant) and route each group through the
@@ -1371,9 +1539,9 @@ create_connection(
         socket_backend = Backend,
         cid_config = CIDConfig,
         reset_secret = ResetSecret,
-        address_validation = Policy,
-        token_max_age_ms = MaxAge,
-        used_tokens = UsedTokens
+        validation = #validation{
+            policy = Policy, token_max_age_ms = MaxAge, used_tokens = UsedTokens
+        }
     } = State
 ) ->
     {IP, Port} = RemoteAddr,
@@ -1754,8 +1922,8 @@ reset_allowed(Ref, NowMs) ->
 %% Long Header off and inspects the Token field.
 %%
 %% Returns:
-%%   spawn_unvalidated — policy is `never' and the Initial carries no
-%%     valid Retry token; pass through.
+%%   spawn_unvalidated — policy is `never', or a fun that answered `false',
+%%     and the Initial carries no valid Retry token; pass through.
 %%   spawn_validated   — token present + signature + addr + freshness
 %%     all validated; connection is exempt from re-validation.
 %%   {send_retry, ClientSCID, Token} — emit a Retry addressed back to
@@ -1776,14 +1944,20 @@ decide_address_validation(Packet, _Version, Addr, Secret, never, MaxAge, _UsedTo
         _ ->
             spawn_unvalidated
     end;
-decide_address_validation(Packet, _Version, Addr, Secret, always, MaxAge, UsedTokens) ->
+decide_address_validation(Packet, Version, Addr, Secret, always, MaxAge, UsedTokens) ->
+    decide_address_validation(
+        Packet, Version, Addr, Secret, fun(_) -> true end, MaxAge, UsedTokens
+    );
+decide_address_validation(Packet, _Version, Addr, Secret, Ask, MaxAge, UsedTokens) when
+    is_function(Ask, 1)
+->
+    %% `always' asks nothing and answers `true'. A fun is asked only for an
+    %% Initial without a valid token; one with a valid token never reaches
+    %% it, and neither does one whose Token field cannot be read.
     case parse_initial_token(Packet) of
         {ok, <<>>, ClientSCID, ODCID} ->
             %% No token → mint one and require the client to echo it.
-            Token = quic_address_token:encode_retry(
-                Secret, Addr, ODCID, erlang:system_time(millisecond)
-            ),
-            {send_retry, ClientSCID, Token};
+            retry_or_spawn(Ask, Secret, Addr, ODCID, ClientSCID);
         {ok, Token, ClientSCID, RetriedDCID} ->
             case use_token(Secret, Token, Addr, MaxAge, UsedTokens) of
                 {ok, #{kind := retry, odcid := OrigDCID}} ->
@@ -1796,13 +1970,57 @@ decide_address_validation(Packet, _Version, Addr, Secret, always, MaxAge, UsedTo
                     %% Initial's DCID is the original; no retry SCID.
                     {spawn_validated, RetriedDCID, undefined};
                 {error, _} ->
-                    Fresh = quic_address_token:encode_retry(
-                        Secret, Addr, RetriedDCID, erlang:system_time(millisecond)
-                    ),
-                    {send_retry, ClientSCID, Fresh}
+                    retry_or_spawn(Ask, Secret, Addr, RetriedDCID, ClientSCID)
             end;
         {error, _} ->
             drop
+    end.
+
+retry_or_spawn(Ask, Secret, Addr, ODCID, ClientSCID) ->
+    case Ask(Addr) of
+        true ->
+            Token = quic_address_token:encode_retry(
+                Secret, Addr, ODCID, erlang:system_time(millisecond)
+            ),
+            {send_retry, ClientSCID, Token};
+        false ->
+            spawn_unvalidated
+    end.
+
+%% The `address_validation' fun runs in the listener, so while it runs
+%% the listener serves nothing else and the fun's state is its own to
+%% keep. A fun that crashes, or answers anything but a boolean, counts as
+%% `true': better a Retry than an unvalidated connection for a decision
+%% that failed. The failure is logged at most once per second per
+%% listener, with the stack's arguments left out.
+guard_decision(Ask) when is_function(Ask, 1) ->
+    Logs = new_refusal_allowance(),
+    fun(Addr) ->
+        try Ask(Addr) of
+            Answer when is_boolean(Answer) ->
+                Answer;
+            Other ->
+                log_decision_failure(Logs, #{
+                    reason => bad_return, returned => quic_redact:error_tag(Other)
+                }),
+                true
+        catch
+            Class:Reason:Stack ->
+                log_decision_failure(Logs, #{
+                    class => Class,
+                    reason => quic_redact:error_tag(Reason),
+                    stacktrace => quic_redact:stack(Stack)
+                }),
+                true
+        end
+    end;
+guard_decision(Policy) ->
+    Policy.
+
+log_decision_failure(Logs, Details) ->
+    case allowed(Logs, erlang:monotonic_time(second), 1) of
+        true -> ?LOG_WARNING(Details#{what => address_validation_failed}, ?QUIC_LOG_META);
+        false -> ok
     end.
 
 %% Extract the Token field from a Long Header Initial packet. Also

@@ -21,6 +21,9 @@
     open_packet/8,
     open_run/8,
     key_id/1,
+    aead_key/1,
+    hp_key/1,
+    with_ids/1,
     discard/1,
     discard_aead/1
 ]).
@@ -32,8 +35,16 @@
 %% header-protection contexts, which do not rotate on a key update.
 -define(MAX_CACHED_CTX, 6).
 
+%% A key as the functions below take it: the bytes alone, or the bytes
+%% with the id the context cache is keyed by (key_id/1), when the caller
+%% worked it out once, at the time the key was installed, instead of
+%% leaving it to every packet.
+-type key_id() :: {non_neg_integer(), non_neg_integer()}.
+-type key() :: binary() | {binary(), key_id() | undefined}.
+-export_type([key/0, key_id/0]).
+
 %% @doc Seal: returns Ciphertext||Tag.
--spec aead_encrypt(atom(), binary(), binary(), binary(), binary()) -> binary().
+-spec aead_encrypt(atom(), key(), binary(), binary(), binary()) -> binary().
 aead_encrypt(Cipher, Key, Nonce, Plaintext, AAD) ->
     case nif_enabled() of
         true ->
@@ -54,7 +65,7 @@ aead_encrypt(Cipher, Key, Nonce, Plaintext, AAD) ->
 %% whole thing is passed in so the length check lives in one place:
 %% both the NIF and the OTP path need the tag split off, and neither
 %% may be handed input too short to hold one.
--spec aead_decrypt(atom(), binary(), binary(), binary(), binary()) ->
+-spec aead_decrypt(atom(), key(), binary(), binary(), binary()) ->
     binary() | error.
 aead_decrypt(_Cipher, _Key, _Nonce, CiphertextWithTag, _AAD) when
     byte_size(CiphertextWithTag) < ?TAG_LEN
@@ -80,7 +91,7 @@ aead_decrypt(Cipher, Key, Nonce, CiphertextWithTag, AAD) ->
     end.
 
 %% @doc One ECB block for AES header protection (mask source).
--spec hp_block(aes_128_ecb | aes_256_ecb, binary(), binary()) -> binary().
+-spec hp_block(aes_128_ecb | aes_256_ecb, key(), binary()) -> binary().
 hp_block(Cipher, Key, Sample) ->
     case nif_enabled() of
         true ->
@@ -105,9 +116,9 @@ hp_block(Cipher, Key, Sample) ->
 %% the input - callers then take the per-packet path.
 -spec protect_run(
     atom(),
+    key(),
     binary(),
-    binary(),
-    binary(),
+    key(),
     non_neg_integer(),
     byte(),
     binary(),
@@ -154,9 +165,9 @@ hp_cipher(chacha20_poly1305) -> chacha20.
 %% runs the generic path with key selection).
 -spec open_packet(
     atom(),
+    key(),
     binary(),
-    binary(),
-    binary(),
+    key(),
     non_neg_integer() | undefined,
     0 | 1,
     binary(),
@@ -183,9 +194,9 @@ open_packet(Cipher, Key, IV, HP, LargestRecv, ExpectedPhase, Header, EncPayload)
 %% unavailable or the cipher is ChaCha.
 -spec open_run(
     atom(),
+    key(),
     binary(),
-    binary(),
-    binary(),
+    key(),
     non_neg_integer() | undefined,
     0 | 1,
     non_neg_integer(),
@@ -321,12 +332,39 @@ nif_enabled() ->
 %% keys (current + previous key phase per direction); stale entries
 %% from key updates are few and die with the process.
 ctx(Kind, Cipher, Key) ->
-    cached({Kind, Cipher, key_id(Key)}, fun() ->
-        quic_crypto_nif:new_aead_ctx(Cipher, Key, Kind =:= qc_enc)
+    cached({Kind, Cipher, ctx_id(Key)}, fun() ->
+        quic_crypto_nif:new_aead_ctx(Cipher, key_bytes(Key), Kind =:= qc_enc)
     end).
 
 hp_ctx(Cipher, Key) ->
-    cached({qc_hp, Cipher, key_id(Key)}, fun() -> quic_crypto_nif:new_hp_ctx(Cipher, Key) end).
+    cached({qc_hp, Cipher, ctx_id(Key)}, fun() ->
+        quic_crypto_nif:new_hp_ctx(Cipher, key_bytes(Key))
+    end).
+
+%% The id of a key the caller may have worked out already.
+ctx_id({_Bytes, Id}) when Id =/= undefined -> Id;
+ctx_id({Bytes, undefined}) -> key_id(Bytes);
+ctx_id(Bytes) -> key_id(Bytes).
+
+key_bytes({Bytes, _Id}) -> Bytes;
+key_bytes(Bytes) -> Bytes.
+
+%% @doc The AEAD key of a key set, with its context-cache id when
+%% with_ids/1 worked it out. The packet protection functions take
+%% either form.
+-spec aead_key(#crypto_keys{}) -> key().
+aead_key(#crypto_keys{key = Key, key_id = Id}) -> {Key, Id}.
+
+%% @doc The header-protection key of a key set, as aead_key/1.
+-spec hp_key(#crypto_keys{}) -> key().
+hp_key(#crypto_keys{hp = HP, hp_id = Id}) -> {HP, Id}.
+
+%% @doc Work out the context-cache ids of a key set once, so sealing and
+%% opening packets with it hashes no key. Call it when the keys are
+%% installed.
+-spec with_ids(#crypto_keys{}) -> #crypto_keys{}.
+with_ids(#crypto_keys{key = Key, hp = HP} = Keys) ->
+    Keys#crypto_keys{key_id = key_id(Key), hp_id = key_id(HP)}.
 
 %% @doc What a context cache is keyed by in place of the key, so the
 %% process dictionary, which crash reports and sys:get_status/1 print,

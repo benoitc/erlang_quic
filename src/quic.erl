@@ -33,6 +33,9 @@
 %%%   <li>`{quic, Conn, {timer, NextTimeoutMs}}' - Timer notification</li>
 %%%   <li>`{quic, Conn, {datagram, Data}}' - Datagram received (RFC 9221)</li>
 %%%   <li>`{quic, Conn, {stream_deadline, StreamId}}' - Stream deadline expired</li>
+%%%   <li>`{quic, Conn, {stream_acked, StreamId}}' - After
+%%%       {@link notify_stream_acked/2}: the peer acknowledged all of the
+%%%       stream's data up to its FIN. Sent once.</li>
 %%% </ul>
 %%%
 
@@ -97,6 +100,7 @@
     reset_stream/3,
     reset_stream_at/4,
     set_stream_reliable_size/3,
+    notify_stream_acked/2,
     stop_sending/3,
     handle_timeout/2,
     process/1,
@@ -569,6 +573,38 @@ set_stream_reliable_size(Conn, StreamId, Size) when
 ->
     quic_connection:set_stream_reliable_size(Conn, StreamId, Size).
 
+%% @doc Ask to be told when the peer has acknowledged a stream's data.
+%%
+%% Once the peer has acknowledged every byte of the stream up to and
+%% including its FIN, the owner gets `{quic, Conn, {stream_acked, StreamId}}',
+%% once (the "Data Recvd" state of RFC 9000 Section 3.1). Until then the
+%% stream can still be reset, and the peer may not have read all of it.
+%% A stream that is reset gets no message, and neither does a stream that
+%% did not ask for one: nothing changes for it.
+%%
+%% Call it before the FIN is sent, for example right after
+%% `open_stream/1'. Returns `{error, stream_closed}' when the send side is
+%% already finished or reset, `{error, unknown_stream}' for a stream that
+%% does not exist or was reclaimed, and `{error, stream_state_error}' for a
+%% stream the peer opened one-way, which we cannot send on.
+%%
+%% ```
+%% {ok, StreamId} = quic:open_unidirectional_stream(Conn),
+%% ok = quic:notify_stream_acked(Conn, StreamId),
+%% ok = quic:send_data(Conn, StreamId, Frame, true),
+%% receive
+%%     {quic, Conn, {stream_acked, StreamId}} -> next_frame()
+%% end
+%% '''
+%% @end
+-spec notify_stream_acked(Conn, StreamId) ->
+    ok | {error, stream_closed | unknown_stream | stream_state_error | closed}
+when
+    Conn :: pid(),
+    StreamId :: non_neg_integer().
+notify_stream_acked(Conn, StreamId) when is_pid(Conn), is_integer(StreamId), StreamId >= 0 ->
+    quic_connection:notify_stream_acked(Conn, StreamId).
+
 %% @doc Request peer to stop sending on a stream.
 %% Sends a STOP_SENDING frame (RFC 9000 Section 19.5).
 -spec stop_sending(Conn, StreamId, ErrorCode) -> ok | {error, term()} when
@@ -842,6 +878,12 @@ get_path_stats(Conn) when is_pid(Conn) ->
 %% Returns a map with:
 %% - `packets_received': Total QUIC packets successfully received
 %% - `packets_sent': Total QUIC packets sent
+%% - `bytes_sent': Total size of the QUIC packets sent (the UDP payload
+%%   bytes), retransmissions and probes included
+%% - `packets_lost': Packets loss detection declared lost (RFC 9002
+%%   Section 6.1), ACK-only packets too
+%% - `bytes_lost': The size of those packets. A packet acknowledged
+%%   after it was declared lost stays counted
 %% - `data_received': Total bytes of application data received
 %% - `data_sent': Total bytes of application data sent
 %% - `send_queue_full_refusals': Writes refused with `send_queue_full'
@@ -997,6 +1039,23 @@ get_peer_transport_params(Conn) when is_pid(Conn) ->
 %%       exception fails the handshake with a `handshake_failure' alert,
 %%       and the handshake can still fail after it returns. Not called
 %%       when `alpn' is empty.</li>
+%%   <li>`datagram_filter' -
+%%       `fun((Source :: {inet:ip_address(), inet:port_number()}, Datagram :: binary()) ->
+%%       {ok, Datagram1} | {ok, Datagram1, Source1} | drop)'.
+%%       Called for every datagram the server receives, on both socket
+%%       backends and on preferred-address sockets, after GRO splitting
+%%       and before the connection ID is read. `{ok, Datagram1}' routes
+%%       `Datagram1' in its place, `{ok, Datagram1, Source1}' also takes
+%%       `Source1' as the sender, which is then the connection's peer
+%%       address and where replies go, and `drop' discards the datagram.
+%%       Use it to remove a PROXY protocol header that a UDP load
+%%       balancer puts in front of each datagram. It runs in the listener
+%%       process, so it must return quickly, and it must not call the
+%%       listener. A call that raises, or returns anything else, drops
+%%       that datagram and is logged at debug level. Not set by default,
+%%       and then the receive path does no extra work. Under load the
+%%       `socket' backend then also stops dropping datagrams for unknown
+%%       connections early, as it cannot tell which they are.</li>
 %% </ul>
 %%
 %% Example:
@@ -1045,7 +1104,9 @@ validate_server_opts(Opts) ->
                 validate_owner_queue(Opts),
                 validate_alpn_handler(Opts),
                 quic_listener:validate_reset_secret(Opts),
-                quic_listener:validate_lb_config(Opts)
+                quic_listener:validate_lb_config(Opts),
+                quic_listener:validate_address_validation(Opts),
+                quic_listener:validate_datagram_filter(Opts)
             ]);
         {error, _} = Error ->
             Error

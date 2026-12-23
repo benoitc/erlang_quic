@@ -472,7 +472,12 @@
     key :: binary(),
     iv :: binary(),
     hp :: binary(),
-    cipher :: aes_128_gcm | aes_256_gcm | chacha20_poly1305
+    cipher :: aes_128_gcm | aes_256_gcm | chacha20_poly1305,
+    %% What the cipher-context cache is keyed by in place of key and hp
+    %% (quic_aead_ctx:key_id/1), worked out once by quic_aead_ctx:with_ids/1
+    %% instead of for every packet. `undefined' until then.
+    key_id :: {non_neg_integer(), non_neg_integer()} | undefined,
+    hp_id :: {non_neg_integer(), non_neg_integer()} | undefined
 }).
 
 %% Key Update State (RFC 9001 Section 6)
@@ -675,6 +680,11 @@
     %% counts the sum of these over all streams, as the peer does (RFC
     %% 9000 Section 4.1), whatever order the bytes went out in.
     send_highest = 0 :: non_neg_integer(),
+    %% Set once a retransmission of this stream has been queued, and kept.
+    %% Data the stream has not sent yet is queued at or above send_highest,
+    %% so while this is false nothing below send_highest is waiting in the
+    %% send queue, and the FIN-ack path need not scan it.
+    retransmit_queued = false :: boolean(),
 
     %% Receive state
     recv_offset :: non_neg_integer(),
@@ -731,7 +741,10 @@
     recv_reset_error = undefined :: non_neg_integer() | undefined,
     %% quic:set_stream_reliable_size/3: the bytes a reset quic sends on its
     %% own keeps reliable, as RESET_STREAM_AT, when the peer supports it.
-    reliable_size = undefined :: non_neg_integer() | undefined
+    reliable_size = undefined :: non_neg_integer() | undefined,
+    %% quic:notify_stream_acked/2: tell the owner once the peer has
+    %% acknowledged every byte of the stream up to its FIN.
+    notify_acked = false :: boolean()
 }).
 
 %% Sent packet info for loss detection
