@@ -36,11 +36,11 @@ fake_conn_loop(Watcher, Delay, NextStream) ->
         {'$gen_call', From, open_stream} ->
             gen_statem:reply(From, {ok, NextStream}),
             fake_conn_loop(Watcher, Delay, NextStream + 4);
-        {'$gen_call', From, {stream_flow_control, StreamId, Mode}} ->
-            Watcher ! {flow, StreamId, Mode},
-            gen_statem:reply(From, ok),
+        {'$gen_cast', Cast} ->
+            Watcher ! {conn_cast, Cast},
             fake_conn_loop(Watcher, Delay, NextStream);
-        {'$gen_call', From, _Other} ->
+        {'$gen_call', From, Other} ->
+            Watcher ! {conn_call, Other},
             gen_statem:reply(From, ok),
             fake_conn_loop(Watcher, Delay, NextStream);
         stop ->
@@ -281,8 +281,78 @@ data_stream_buffered_once_named_test() ->
     gen_statem:stop(Ctrl),
     Conn ! stop.
 
-%% A dialing controller knows its peer's name from the start; the bound
-%% holds until the handshake completes.
+%% A peer has 16 data streams. Before its cookie is checked a 17th
+%% stream closes the connection, whatever it carries: each stream costs
+%% an entry, and one that ends hands its stream credit back.
+early_streams_over_bound_stop_test_() ->
+    [?_test(early_streams_over_bound_stop(Data)) || Data <- [<<1>>, <<>>]].
+
+early_streams_over_bound_stop(Data) ->
+    {Conn, Ctrl} = handshaking_controller(),
+    MRef = erlang:monitor(process, Ctrl),
+    early_streams(Ctrl, Conn, ?QUIC_DIST_DATA_STREAMS, Data),
+    ?assertEqual(handshaking, current_state(Ctrl)),
+    Ctrl ! {quic, Conn, {stream_data, 2 + 4 * ?QUIC_DIST_DATA_STREAMS, Data, true}},
+    ?assertEqual(normal, down_reason(MRef)),
+    Conn ! stop.
+
+%% More data on a stream already seen is not another stream.
+early_streams_at_bound_take_more_data_test() ->
+    {Conn, Ctrl} = handshaking_controller(),
+    early_streams(Ctrl, Conn, ?QUIC_DIST_DATA_STREAMS, <<1>>),
+    early_streams(Ctrl, Conn, ?QUIC_DIST_DATA_STREAMS, <<1>>),
+    ?assertEqual(handshaking, current_state(Ctrl)),
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
+early_streams_are_not_counted_after_cookie_check_test() ->
+    {Conn, Ctrl} = handshaking_controller(),
+    {ok, _} = quic_dist_controller:get_address(Ctrl, 'b@host'),
+    early_streams(Ctrl, Conn, 4 * ?QUIC_DIST_DATA_STREAMS, <<1>>),
+    ?assertEqual(handshaking, current_state(Ctrl)),
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
+%% A dialing controller does not count them: its connection grants the
+%% peer no further streams until the handshake completes.
+dialing_early_streams_are_not_counted_test() ->
+    {Conn, Ctrl} = dialing_controller(),
+    early_streams(Ctrl, Conn, 4 * ?QUIC_DIST_DATA_STREAMS, <<1>>),
+    ?assertEqual(handshaking, current_state(Ctrl)),
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
+%% N unidirectional streams of the peer, each with Data and FIN.
+early_streams(Ctrl, Conn, N, Data) ->
+    [Ctrl ! {quic, Conn, {stream_data, 2 + 4 * I, Data, true}} || I <- lists:seq(0, N - 1)],
+    ok.
+
+%% An `auth_callback' names the peer at its name message, before its
+%% cookie is checked: the bound holds until dist_util asks for the address.
+data_stream_over_bound_after_claim_stops_test() ->
+    {Conn, Ctrl} = claimed_controller(),
+    MRef = erlang:monitor(process, Ctrl),
+    Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_DATA_STREAM_BASE, filler(70000), false}},
+    ?assertEqual(normal, down_reason(MRef)),
+    Conn ! stop.
+
+data_stream_buffered_after_claim_and_cookie_check_test() ->
+    {Conn, Ctrl} = claimed_controller(),
+    {ok, _} = quic_dist_controller:get_address(Ctrl, 'b@host'),
+    Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_DATA_STREAM_BASE, filler(70000), false}},
+    ?assertEqual(handshaking, current_state(Ctrl)),
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
+claimed_controller() ->
+    Conn = fake_conn(self()),
+    Ctrl = admit_authenticated(Conn, 'b@host'),
+    ok = quic_dist_controller:claim_node(Ctrl, {static, "b@host"}),
+    {Conn, Ctrl}.
+
+%% A dialing controller never closes on early data: a legitimate peer may
+%% send as soon as it is up. The connection window bounds it instead, held
+%% at handshake size until the handshake completes.
 dialing_controller() ->
     Conn = fake_conn(self()),
     {ok, Ctrl} = quic_dist_controller:start_link(Conn, client),
@@ -290,62 +360,54 @@ dialing_controller() ->
     handshaking = wait_for_state(Ctrl, handshaking, 40),
     {Conn, Ctrl}.
 
-%% A legitimate peer may send as soon as it is up, before this side has
-%% finished: past the bound the stream is held back by its credit.
-dialing_data_stream_over_bound_is_held_test() ->
+%% Data past the bound, a stream that ends and one that is reset: none
+%% costs a call into the connection or closes it.
+dialing_early_data_is_buffered_without_calls_test() ->
     {Conn, Ctrl} = dialing_controller(),
     Sid = ?QUIC_DIST_DATA_STREAM_BASE + 1,
+    _ = conn_events(Conn),
     Ctrl ! {quic, Conn, {stream_data, Sid, filler(70000), false}},
-    ?assertEqual({flow, Sid, manual}, next_flow()),
+    Ctrl ! {quic, Conn, {stream_data, Sid + 4, filler(70000), true}},
+    Ctrl ! {quic, Conn, {stream_reset, Sid, 0}},
     ?assertEqual(handshaking, current_state(Ctrl)),
+    ?assertEqual([], conn_events(Conn)),
     gen_statem:stop(Ctrl),
     Conn ! stop.
 
-%% Once the handshake completes the held stream gets its credit back.
-dialing_held_stream_is_released_on_handshake_complete_test() ->
+%% The window is given back when the handshake completes.
+dialing_credit_is_released_on_handshake_complete_test() ->
     {Conn, Ctrl} = dialing_controller(),
-    Sid = ?QUIC_DIST_DATA_STREAM_BASE + 1,
-    Ctrl ! {quic, Conn, {stream_data, Sid, filler(70000), false}},
-    ?assertEqual({flow, Sid, manual}, next_flow()),
+    _ = conn_events(Conn),
     Ctrl ! {handshake_complete, 'b@host'},
-    ?assertEqual({flow, Sid, auto}, next_flow()),
+    ?assertEqual(connected, wait_for_state(Ctrl, connected, 40)),
+    ?assertEqual([release_credit], [C || {conn_cast, C} <- conn_events(Conn)]),
     gen_statem:stop(Ctrl),
     Conn ! stop.
 
-%% A held stream that is reset would hand its credit back while its
-%% bytes stay buffered.
-dialing_held_stream_that_is_reset_stops_test() ->
-    {Conn, Ctrl} = dialing_controller(),
-    Sid = ?QUIC_DIST_DATA_STREAM_BASE + 1,
-    MRef = erlang:monitor(process, Ctrl),
-    Ctrl ! {quic, Conn, {stream_data, Sid, filler(70000), false}},
-    ?assertEqual({flow, Sid, manual}, next_flow()),
-    Ctrl ! {quic, Conn, {stream_reset, Sid, 0}},
-    ?assertEqual(normal, down_reason(MRef)),
-    Conn ! stop.
-
-%% Under the bound nothing is held, and a reset changes nothing.
-dialing_reset_under_bound_is_ignored_test() ->
-    {Conn, Ctrl} = dialing_controller(),
-    Sid = ?QUIC_DIST_DATA_STREAM_BASE + 1,
-    Ctrl ! {quic, Conn, {stream_data, Sid, filler(1000), false}},
-    Ctrl ! {quic, Conn, {stream_reset, Sid, 0}},
-    ?assertEqual(handshaking, current_state(Ctrl)),
+%% The accepting side holds no credit back and has none to release.
+accepting_side_releases_nothing_test() ->
+    {Conn, Ctrl} = handshaking_controller(),
+    _ = conn_events(Conn),
+    Ctrl ! {handshake_complete, 'b@host'},
+    ?assertEqual(connected, wait_for_state(Ctrl, connected, 40)),
+    ?assertEqual([], [C || {conn_cast, C} <- conn_events(Conn)]),
     gen_statem:stop(Ctrl),
     Conn ! stop.
 
-%% A held stream that ends would release its credit.
-dialing_held_stream_that_ends_stops_test() ->
-    {Conn, Ctrl} = dialing_controller(),
-    MRef = erlang:monitor(process, Ctrl),
-    Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_DATA_STREAM_BASE + 1, filler(70000), true}},
-    ?assertEqual(normal, down_reason(MRef)),
-    Conn ! stop.
+%% What the controller has asked of the fake connection so far, in order.
+%% The controller must have handled what the test sent it. The round trip
+%% through the connection then puts all its reports in this mailbox.
+conn_events(Conn) ->
+    Sync = {sync, make_ref()},
+    ok = gen_statem:call(Conn, Sync),
+    conn_events_until({conn_call, Sync}).
 
-next_flow() ->
+conn_events_until(Last) ->
     receive
-        {flow, _, _} = Flow -> Flow
-    after 1000 -> none
+        Last -> [];
+        {conn_cast, _} = Cast -> [Cast | conn_events_until(Last)];
+        {conn_call, _} = Call -> [Call | conn_events_until(Last)]
+    after 2000 -> error(no_sync)
     end.
 
 dialing_data_stream_under_bound_is_buffered_test() ->

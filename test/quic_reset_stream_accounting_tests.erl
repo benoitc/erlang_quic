@@ -12,6 +12,8 @@
 -include_lib("quic/src/quic_connection_state.hrl").
 
 -define(STREAM, 0).
+-define(OTHER, 4).
+-define(UNI, 2).
 
 counts_the_unreceived_tail_test() ->
     S = reset(1000, server(100)),
@@ -63,6 +65,41 @@ reset_stream_at_before_any_data_test() ->
     ),
     ?assertEqual(1100, S#state.data_received).
 
+%% Out-of-order data on a stream whose receive side RESET_STREAM_AT ends
+%% is given back, on the stream and on the connection, and the data another
+%% stream holds stays counted.
+reset_stream_at_below_delivered_releases_buffered_data_test() ->
+    S = reset_at(1000, 50, buffered(?STREAM, 500, server_reset_at(100))),
+    ?assertEqual({0, 0}, held(?STREAM, S)),
+    ?assertEqual(held_by_other(S), S#state.recv_buffer_bytes).
+
+reset_stream_at_releases_a_reclaimed_stream_test() ->
+    S0 = quic_connection_test_support:add_recv_stream(server_reset_at(100), ?UNI, 100000),
+    S = quic_connection:process_frame(
+        app, {reset_stream_at, ?UNI, 0, 1000, 0}, buffered(?UNI, 500, S0)
+    ),
+    ?assertNot(maps:is_key(?UNI, S#state.streams)),
+    ?assertEqual(held_by_other(S), S#state.recv_buffer_bytes).
+
+lowered_reliable_size_releases_buffered_data_test() ->
+    S0 = reset_at(1000, 300, buffered(?STREAM, 500, server_reset_at(100))),
+    S = reset_at(1000, 100, S0),
+    ?assertEqual({0, 0}, held(?STREAM, S)),
+    ?assertEqual(held_by_other(S), S#state.recv_buffer_bytes).
+
+delivery_to_the_reliable_size_releases_buffered_data_test() ->
+    S0 = reset_at(1000, 200, buffered(?STREAM, 500, server_reset_at(100))),
+    S1 = quic_connection:process_frame(
+        app, {stream, ?STREAM, 100, binary:copy(<<0>>, 100), false}, S0
+    ),
+    ?assertEqual({0, 0}, held(?STREAM, S1)),
+    ?assertEqual(held_by_other(S1), S1#state.recv_buffer_bytes),
+    S = quic_connection:process_frame(
+        app, {stream, ?STREAM, 150, binary:copy(<<0>>, 50), false}, S1
+    ),
+    ?assertEqual({0, 0}, held(?STREAM, S)),
+    ?assertEqual(held_by_other(S), S#state.recv_buffer_bytes).
+
 reset(FinalSize, S) ->
     quic_connection:process_frame(app, {reset_stream, ?STREAM, 0, FinalSize}, S).
 
@@ -88,3 +125,25 @@ resets_notified() ->
         {quic, _, {stream_reset, ?STREAM, _}} = M -> [M | resets_notified()]
     after 0 -> []
     end.
+
+%% Out-of-order data on StreamId, and on a second stream that keeps it.
+buffered(StreamId, Offset, S0) ->
+    S1 = quic_connection_test_support:add_recv_stream(S0, ?OTHER, 100000),
+    lists:foldl(
+        fun(Id, S) ->
+            quic_connection:process_frame(
+                app, {stream, Id, Offset, binary:copy(<<0>>, 100), false}, S
+            )
+        end,
+        S1,
+        [StreamId, ?OTHER]
+    ).
+
+held(StreamId, #state{streams = Streams}) ->
+    #stream_state{recv_buffer = Buffer, recv_buffered = Buffered} = maps:get(StreamId, Streams),
+    {gb_trees:size(Buffer), Buffered}.
+
+held_by_other(S) ->
+    {1, Buffered} = held(?OTHER, S),
+    true = Buffered >= 100,
+    Buffered.

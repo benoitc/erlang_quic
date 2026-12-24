@@ -158,6 +158,33 @@ lost_fallback_path_response_is_not_resent_test() ->
     ?assertEqual([], held(S2)).
 
 %%====================================================================
+%% Identical frames
+%%====================================================================
+
+%% A packet can carry the same frame many times, when repairs of several
+%% lost packets were held and then packed together. Repairing each copy
+%% would multiply a frame the peer never acknowledges.
+identical_frames_of_a_lost_packet_are_resent_once_test() ->
+    Retire = {retire_connection_id, 1},
+    Frames = lists:duplicate(100, Retire) ++ [handshake_done, Retire, handshake_done],
+    ?assertEqual([Retire, handshake_done], resent(Frames, state())).
+
+%% STREAM frames that differ in anything are all resent.
+distinct_stream_frames_are_all_resent_test() ->
+    S = ?S:state_with_send_windows([{0, 3, 1000000}], 1000000),
+    Frames = [{stream, 0, 0, <<"ab">>, false}, {stream, 0, 2, <<"ab">>, false}],
+    ?assertEqual(Frames, [F || {stream, _, _, _, _} = F <- resent(Frames, S)]).
+
+probe_resends_identical_frames_once_test() ->
+    S0 = state(),
+    Retire = {retire_connection_id, 1},
+    LS = quic_loss:on_packet_sent(
+        app, ?S:loss_state(S0), 0, 400, true, lists:duplicate(100, Retire), 0
+    ),
+    S1 = quic_connection:send_probe_packet(app, S0#state{loss_state = LS}),
+    ?assertEqual([[Retire]], [[F || F <- Fs, F =/= immediate_ack] || Fs <- new_packets(S1, 0)]).
+
+%%====================================================================
 %% Helpers
 %%====================================================================
 

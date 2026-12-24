@@ -449,6 +449,8 @@
     %% Old path validation for anti-spoofing defense (RFC 9000 Section 9.3.2)
     %% When detecting apparent migration, probe both old and new paths
     old_path_validation :: #path_state{} | undefined,
+    %% The last challenge sent to an old path and when (monotonic ms)
+    old_path_probe :: {integer(), #path_state{}} | undefined,
     %% The last validated peer address, while sending to an unvalidated one
     validated_addr :: {inet:ip_address(), inet:port_number()} | undefined,
     %% and the CID sent to it
@@ -517,6 +519,9 @@
     credit_timer :: reference() | undefined,
     %% `auto' streams whose MAX_STREAM_DATA is waiting on credit_timer
     credit_withheld = sets:new([{version, 2}]) :: sets:set(non_neg_integer()),
+    %% Set while the owner holds all credit back (the hold_credit option):
+    %% the connection limit to grant when it lets go.
+    credit_hold :: non_neg_integer() | undefined,
     %% Cached max stream recv window (avoids O(n) scan for connection flow control)
     fc_max_stream_recv_window = ?DEFAULT_INITIAL_MAX_STREAM_DATA :: non_neg_integer(),
 
@@ -687,6 +692,9 @@
     %% Both connection ID pools and both active_connection_id_limits
     %% (RFC 9000 Section 5.1), owned by quic_cid.
     cid_pool_state = #cid_pool_state{} :: quic_cid:pool(),
+    %% Replacements issued for retired CIDs since cid_reissue_timer was armed
+    cid_reissued = 0 :: non_neg_integer(),
+    cid_reissue_timer :: reference() | undefined,
 
     %% PMTU Discovery (RFC 8899)
     pmtu_state :: #pmtu_state{} | undefined,

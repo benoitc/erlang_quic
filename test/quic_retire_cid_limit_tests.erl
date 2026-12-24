@@ -76,6 +76,23 @@ repeated_retire_on_arrival_retires_once_test() ->
     ?assertEqual(undefined, quic_connection_test_support:close_reason(S3)),
     ?assertEqual([0, 1], lists:sort([Seq || {retire_connection_id, Seq} <- retire_frames(S3)])).
 
+%% The peer replaces each CID a dropped path retires and acknowledges no
+%% RETIRE_CONNECTION_ID: paths stop getting a CID of their own.
+unacknowledged_path_retirements_are_bounded_test() ->
+    {S, Bound} = path_cycles(state(), 20, fun(S) -> S end),
+    ?assertEqual(undefined, quic_connection_test_support:close_reason(S)),
+    ?assertEqual(4, Bound),
+    ?assertEqual(4, retired(S)),
+    ?assertEqual(false, quic_connection:has_unused_cid(S)),
+    ?assertEqual(true, quic_connection:has_unused_cid(ack_retirements(S))).
+
+%% A peer that acknowledges them gets a CID for every path.
+acknowledged_path_retirements_keep_binding_test() ->
+    {S, Bound} = path_cycles(state(), 20, fun ack_retirements/1),
+    ?assertEqual(undefined, quic_connection_test_support:close_reason(S)),
+    ?assertEqual(20, Bound),
+    ?assertEqual(0, retired(S)).
+
 %%====================================================================
 %% Helpers
 %%====================================================================
@@ -87,6 +104,27 @@ rotate(S, _Seq, 0, _Between) ->
     S;
 rotate(S, Seq, N, Between) ->
     rotate(Between(new_cid(Seq, Seq, <<Seq:64>>, S)), Seq + 1, N - 1, Between).
+
+%% Each cycle the peer fills its CID allowance, a path takes a CID and is
+%% dropped. Returns how many paths got one.
+path_cycles(S, N, Between) ->
+    lists:foldl(
+        fun(I, {S0, Bound}) ->
+            S1 =
+                case active(S0) < 2 of
+                    true -> new_cid(I, 0, <<I:64>>, S0);
+                    false -> S0
+                end,
+            case quic_connection:bind_path_cid({{127, 0, 0, 1}, 5000 + I}, S1) of
+                {ok, S2, DCID, _Seq} ->
+                    {Between(quic_connection:retire_path_cid(DCID, S2)), Bound + 1};
+                none ->
+                    {Between(S1), Bound}
+            end
+        end,
+        {S, 0},
+        lists:seq(1, N)
+    ).
 
 new_cid(Seq, RetirePrior, CID, S) ->
     quic_connection:process_frame(
@@ -102,3 +140,6 @@ ack_retirements(S) ->
 
 retired(S) ->
     length([E || #cid_entry{status = retired} = E <- quic_connection_test_support:peer_cids(S)]).
+
+active(S) ->
+    length([E || #cid_entry{status = active} = E <- quic_connection_test_support:peer_cids(S)]).

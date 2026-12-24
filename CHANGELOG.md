@@ -171,6 +171,89 @@ All notable changes to this project will be documented in this file.
   allows. Both are exempt from the congestion window (Section 7.5) and
   count as one expiration for the backoff. With nothing to send again,
   the probe is still a single PING.
+- With `reset_stream_at` enabled, out-of-order data still buffered on a
+  stream when the peer's RESET_STREAM_AT
+  (draft-ietf-quic-reliable-stream-reset-11 Section 4) ended its
+  receive side stayed counted against the connection's receive buffer
+  limit, and was kept in memory while the send side of a bidirectional
+  stream was open. A long-lived connection was in the end closed with
+  FLOW_CONTROL_ERROR "recv buffer overflow" while it buffered nothing.
+  The data is now dropped and no longer counted.
+- A peer that retired each new connection ID as soon as it was issued
+  got a replacement for every RETIRE_CONNECTION_ID frame, hundreds from
+  one packet, each sent in a packet of its own. A connection now
+  replaces at most 32 retired connection IDs per second and issues the
+  rest when the second is over (RFC 9000 Section 5.1.1). A peer that
+  retires all eight of its connection IDs at once still gets eight new
+  ones at once.
+- A connection kept every peer connection ID it had retired when a path
+  was dropped or replaced, for as long as the peer left the
+  RETIRE_CONNECTION_ID unacknowledged, and a peer that kept supplying new
+  IDs made that list grow without limit. With twice
+  `active_connection_id_limit` retirements unacknowledged, a new path is
+  no longer given a connection ID of its own until one is acknowledged, as
+  when the peer has no spare one. `quic:migrate/1,2` then returns
+  `{error, no_available_connection_id}`, which a client calling it faster
+  than the peer's acknowledgements arrive can see; the next call after an
+  acknowledgement succeeds (RFC 9000 Section 5.1.2).
+- Handling an ACK frame no longer costs time in proportion to the
+  control frames waiting for the congestion window. Every ACK frame
+  used to take all of them out, pack them into packets and put them
+  back when the window had no room, so a packet of ACK frames could
+  keep a connection with many frames waiting busy for a second.
+- A PTO probe takes only the waiting control frames that fit it. It
+  used to pack all of them.
+- A PATH_RESPONSE that has to wait for the congestion window no longer
+  walks the waiting control frames, and it goes out before them.
+- When 16384 control frames wait, the ones a newer frame has replaced
+  are dropped first, and the connection is closed only if more than
+  12288 are left.
+- When the loss timer declares a packet lost, the waiting control
+  frames are sent with the room that gives. A retransmission used to
+  wait behind them for the next acknowledgement or PTO probe.
+- An ACK frame that acknowledges no packet, declares none lost and
+  shows no loss to have been spurious no longer tries to send the
+  waiting control frames. With the window partly open, each such frame
+  used to build the first waiting packet and put it back.
+- A control frame the peer never acknowledged was queued again by every
+  PTO probe and loss repair, in ever more copies, until the connection
+  closed with INTERNAL_ERROR. A packet now carries identical control
+  frames once, a lost or probed packet is repaired with each of its
+  frames once, and a full queue drops the repeats before the connection
+  is closed.
+- An ACK frame that acknowledges none of the packets in flight no
+  longer costs time in proportion to their number.
+- A server that sees its client's address change challenges the address
+  it was using before, as RFC 9000 Section 9.3.3 requires. It sent that
+  full-size packet for every change, however fast they came and without
+  regard to the congestion window. A challenge that is not yet answered
+  is now repeated at most once per retry interval, and the packet waits
+  for room in the window (RFC 9000 Section 8.2.1, RFC 9002 Section 7).
+  The new address is challenged at once, as before.
+- A distribution peer that closed its connection with an error code
+  before the distribution handshake completed made the node write a
+  state machine report and a crash report to the error log, on the
+  accepting side and on the dialing side. Such a close now ends the
+  connection attempt without a report and is logged at debug level. A
+  close with an error code on an established connection is reported as
+  before.
+- The status of a distribution controller, which those reports print,
+  shows the sizes of its handshake buffers instead of their contents,
+  which are what the peer sent before the cookie check.
+- A distribution connection could hold back messages the connection had
+  no room for until the node had something new to send to the same
+  peer. They are now sent as soon as there is room.
+- A node that dials another over distribution kept up to its whole
+  connection window, 256 MiB, of what the other side sent before the
+  distribution handshake had checked that side's cookie, instead of
+  64 KiB. A dial now advertises a connection window of 64 KiB and grants
+  nothing more until its handshake completes; the configured window
+  applies from then on. An accepting node with an `auth_callback` that
+  names the peer now keeps its 64 KiB limit until the cookie check too.
+- An accepting distribution node set no limit on the number of streams
+  a peer could send on before its cookie had been checked, only on their
+  bytes. It now closes the connection when data arrives on more than the
+  16 data streams a node uses.
 
 ## [3.4.0] - 2026-12-13
 

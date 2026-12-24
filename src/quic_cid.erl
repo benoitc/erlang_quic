@@ -224,10 +224,22 @@ add_active_peer_cid(#cid_pool_state{peer = Peer} = Pool, Entry, RetirePrior, Lim
 
 within_retire_limit(Pool, []) ->
     {ok, Pool, []};
-within_retire_limit(#cid_pool_state{peer = Peer, local_active_limit = Limit} = Pool, ToRetire) ->
-    case length([E || #cid_entry{status = retired} = E <- Peer]) > 2 * Limit of
+within_retire_limit(#cid_pool_state{local_active_limit = Limit} = Pool, ToRetire) ->
+    case retired_count(Pool) > 2 * Limit of
         true -> {error, retire_limit_exceeded};
         false -> {ok, Pool, ToRetire}
+    end.
+
+retired_count(#cid_pool_state{peer = Peer}) ->
+    length([E || #cid_entry{status = retired} = E <- Peer]).
+
+%% A CID for a new path. One given to a path is retired when the path
+%% goes, so none is given while twice our active_connection_id_limit
+%% retirements await acknowledgement (RFC 9000 Section 5.1.2).
+spare_for_path(#cid_pool_state{peer = Peer, local_active_limit = Limit} = Pool, CurrentDCID) ->
+    case retired_count(Pool) >= 2 * Limit of
+        true -> not_found;
+        false -> first_available(Peer, CurrentDCID)
     end.
 
 %% @doc Take the CID carried in the server's preferred_address transport
@@ -310,10 +322,11 @@ peer_active_count(#cid_pool_state{peer = Peer}) -> active_count(Peer).
 %% Choosing a destination CID
 %%====================================================================
 
-%% @doc An active, unbound peer CID other than the one in use.
+%% @doc An active, unbound peer CID other than the one in use, when a new
+%% path may take one.
 -spec fresh_dcid(pool(), binary()) -> {ok, binary()} | not_found.
-fresh_dcid(#cid_pool_state{peer = Peer}, CurrentDCID) ->
-    case first_available(Peer, CurrentDCID) of
+fresh_dcid(Pool, CurrentDCID) ->
+    case spare_for_path(Pool, CurrentDCID) of
         {ok, #cid_entry{cid = CID}} -> {ok, CID};
         not_found -> not_found
     end.
@@ -327,7 +340,7 @@ fresh_dcid(#cid_pool_state{peer = Peer}, CurrentDCID) ->
 -spec bind_peer_cid(pool(), term(), binary()) ->
     {ok, pool(), binary(), non_neg_integer()} | none.
 bind_peer_cid(#cid_pool_state{peer = Peer} = Pool, PathRef, CurrentDCID) ->
-    case first_available(Peer, CurrentDCID) of
+    case spare_for_path(Pool, CurrentDCID) of
         {ok, #cid_entry{seq_num = SeqNum, cid = CID}} ->
             Bound = [bind_matching(SeqNum, PathRef, E) || E <- Peer],
             {ok, Pool#cid_pool_state{peer = Bound}, CID, SeqNum};

@@ -610,14 +610,15 @@ newly_acked(_AckedList, Now, State) ->
 %%          MaxInFlight, TailQ} where TailQ is the remainder of
 %% the sent queue that was never touched (PN > LargestAcked or empty).
 classify_ack_head(Q, LargestAcked, Ranges, AckedAcc, KeptAcc, AckedBytes, MaxAE) ->
-    case queue:out(Q) of
-        {empty, _} ->
+    case queue:peek(Q) of
+        empty ->
             {AckedAcc, KeptAcc, AckedBytes, MaxAE, Q};
-        {{value, #sent_packet{pn = PN}}, _Q1} when PN > LargestAcked ->
+        {value, #sent_packet{pn = PN}} when PN > LargestAcked ->
             %% Stop: this packet (and everything after) can't be decided
-            %% by this ACK. Push back and return Q unchanged.
+            %% by this ACK.
             {AckedAcc, KeptAcc, AckedBytes, MaxAE, Q};
-        {{value, #sent_packet{pn = PN, size = Size, in_flight = InF, time_sent = TS} = P}, Q1} ->
+        {value, #sent_packet{pn = PN, size = Size, in_flight = InF, time_sent = TS} = P} ->
+            Q1 = queue:drop(Q),
             case pn_in_ranges(PN, Ranges) of
                 true ->
                     {NewBytes, NewMaxAE} = update_acked_stats(

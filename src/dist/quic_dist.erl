@@ -1283,6 +1283,10 @@ connect_to_node(Kernel, Node, IP, Port, MyNode, Type, Timer, Config) ->
                 %% Higher flow control limits for distribution to avoid blocking
                 %% during large message transfers (code loading, large terms)
                 max_data => ?DIST_INITIAL_MAX_DATA,
+                %% The peer has not shown its cookie yet: it gets a
+                %% connection window of handshake size, and max_data when
+                %% the controller completes the handshake.
+                hold_credit => ?QUIC_DIST_HANDSHAKE_BUFFER_MAX,
                 max_stream_data_bidi_local => ?DIST_INITIAL_MAX_STREAM_DATA,
                 max_stream_data_bidi_remote => ?DIST_INITIAL_MAX_STREAM_DATA,
                 max_stream_data_uni => ?DIST_INITIAL_MAX_STREAM_DATA,

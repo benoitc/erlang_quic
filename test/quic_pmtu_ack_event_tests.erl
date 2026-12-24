@@ -38,4 +38,4 @@ state(Strikes) ->
     }.
 
 acked(Size) ->
-    #sent_packet{pn = 1, size = Size}.
+    #sent_packet{pn = 1, size = Size, frames = []}.

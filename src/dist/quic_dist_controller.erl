@@ -147,6 +147,8 @@
 
     %% Remote node info
     node :: node() | undefined,
+    %% Accepting side: dist_util has checked the peer's cookie.
+    cookie_checked = false :: boolean(),
 
     %% Tick handling
     tick_time :: non_neg_integer() | undefined,
@@ -168,6 +170,8 @@
     %% Backpressure tuning (from quic_dist_config or defaults)
     max_pull = ?DEFAULT_MAX_PULL_PER_NOTIFICATION :: pos_integer(),
     backpressure_retry = ?DEFAULT_BACKPRESSURE_RETRY_MS :: pos_integer(),
+    %% The check_queue timer, armed while send_queues holds data.
+    queue_check :: reference() | undefined,
 
     %% Pending tick flag - set when tick send fails due to backpressure
     pending_tick = false :: boolean(),
@@ -520,9 +524,24 @@ format_status(Status) ->
     ).
 
 redact_status_data(data, #state{} = State) ->
-    quic_redact:fields(State, [#state.session_ticket]);
+    buffer_sizes(quic_redact:fields(State, [#state.session_ticket]));
 redact_status_data(_Key, Value) ->
     Value.
+
+%% The handshake buffers hold what the peer sent before the cookie check.
+buffer_sizes(State) ->
+    try
+        #state{recv_buffer = Buffer, pending_data_buffers = Buffers} = State,
+        Sizes = maps:map(fun(_StreamId, Data) -> {bytes, byte_size(Data)} end, Buffers),
+        setelement(
+            #state.pending_data_buffers,
+            setelement(#state.recv_buffer, State, {bytes, byte_size(Buffer)}),
+            Sizes
+        )
+    catch
+        _:_ ->
+            quic_redact:fields(State, [#state.recv_buffer, #state.pending_data_buffers])
+    end.
 
 %%====================================================================
 %% State: init_state
@@ -535,7 +554,7 @@ init_state(enter, _OldState, #state{role = client} = State) ->
         {ok, State1} ->
             {keep_state, State1, [{state_timeout, 0, start_handshake}]};
         {error, Reason} ->
-            {stop, {stream_setup_failed, Reason}}
+            {stop, stop_reason(init_state, {stream_setup_failed, Reason})}
     end;
 init_state(enter, _OldState, #state{role = server} = State) ->
     %% Server: the listener made us the owner before the connection saw
@@ -602,9 +621,9 @@ init_state({call, _From}, {recv, _Length}, State) ->
     {keep_state, State, [postpone]};
 %% Handle QUIC errors during init
 init_state(info, {quic, Conn, {closed, Reason}}, #state{conn = Conn}) ->
-    {stop, close_reason(Reason)};
+    {stop, stop_reason(init_state, close_reason(Reason))};
 init_state(info, {quic, Conn, {transport_error, Code, Reason}}, #state{conn = Conn}) ->
-    {stop, {transport_error, Code, Reason}};
+    {stop, stop_reason(init_state, {transport_error, Code, Reason})};
 init_state(EventType, Event, State) ->
     handle_common_event(EventType, Event, init_state, State).
 
@@ -841,7 +860,7 @@ connected(cast, tick, State) ->
 connected(
     info,
     dist_data,
-    #state{dhandle = DHandle, conn = Conn, backpressure_retry = RetryMs} = State
+    #state{dhandle = DHandle, conn = Conn} = State
 ) when
     DHandle =/= undefined
 ->
@@ -853,8 +872,7 @@ connected(
         {ok, #{congested := true}} ->
             %% Queue is congested - don't pull more data
             %% Re-check after a delay
-            erlang:send_after(RetryMs, self(), check_queue),
-            {keep_state, State2};
+            {keep_state, arm_queue_check(State2)};
         {ok, #{congested := false}} ->
             %% Queue has room - pull and send limited amount of data
             State3 = send_dist_data_limited(State2),
@@ -871,12 +889,12 @@ connected(
 connected(
     info,
     check_queue,
-    #state{dhandle = DHandle, conn = Conn, backpressure_retry = RetryMs} = State
+    #state{dhandle = DHandle, conn = Conn} = State
 ) when
     DHandle =/= undefined
 ->
     %% First drain any pending send queue
-    State1 = drain_send_queues(State),
+    State1 = drain_send_queues(State#state{queue_check = undefined}),
     %% Also retry pending tick if any
     State2 = maybe_retry_pending_tick(State1),
     case quic:get_send_queue_info(Conn) of
@@ -884,12 +902,14 @@ connected(
             %% Queue has room - pull and send data
             State3 = send_dist_data_limited(State2),
             erlang:dist_ctrl_get_data_notification(DHandle),
-            {keep_state, State3};
+            {keep_state, check_queue_while_pending(State3)};
         _ ->
             %% Still congested or error - retry later
-            erlang:send_after(RetryMs, self(), check_queue),
-            {keep_state, State2}
+            {keep_state, arm_queue_check(State2)}
     end;
+connected(info, check_queue, State) ->
+    State1 = drain_send_queues(State#state{queue_check = undefined}),
+    {keep_state, check_queue_while_pending(State1)};
 %% Handle connection migration notification
 connected(info, {quic, _Conn, {path_changed, OldPath, NewPath}}, State) ->
     ?LOG_INFO(
@@ -975,7 +995,7 @@ handle_common_event(
                 }
         end,
     %% dist_util asks once both cookies have been checked.
-    {keep_state, State#state{node = Node}, [{reply, From, {ok, Address}}]};
+    {keep_state, State#state{node = Node, cookie_checked = true}, [{reply, From, {ok, Address}}]};
 handle_common_event(cast, {set_supervisor, Pid}, _StateName, State) ->
     {keep_state, State#state{supervisor = Pid, kernel = Pid}};
 handle_common_event(
@@ -1057,14 +1077,14 @@ handle_common_event(
                             handle_stream_data(StreamId, Data, StateName, State)
                     end;
                 _ ->
-                    early_stream_data(StreamId, Data, Fin, State)
+                    early_stream_data(StreamId, Data, State)
             end
     end;
 %% Handle stream reset for user streams
 handle_common_event(
     info,
     {quic, Conn, {stream_reset, StreamId, ErrorCode}},
-    StateName,
+    _StateName,
     #state{conn = Conn, node = Node, user_streams = Streams} = State
 ) ->
     case maps:find(StreamId, Streams) of
@@ -1077,12 +1097,7 @@ handle_common_event(
             NewStreams = maps:remove(StreamId, Streams),
             {keep_state, State#state{user_streams = NewStreams}};
         error ->
-            %% A held stream that is reset would hand its credit back to
-            %% the peer while its bytes stay buffered, as one that ends.
-            case held_stream(StreamId, StateName, State) of
-                true -> handshake_buffer_exceeded(State);
-                false -> {keep_state, State}
-            end
+            {keep_state, State}
     end;
 handle_common_event(
     info,
@@ -1112,18 +1127,18 @@ handle_common_event(
 handle_common_event(
     info,
     {quic, Conn, {closed, Reason}},
-    _StateName,
+    StateName,
     #state{conn = Conn} = State
 ) ->
     %% Connection closed
-    stop_and_fail_reads(close_reason(Reason), State);
+    stop_and_fail_reads(stop_reason(StateName, close_reason(Reason)), State);
 handle_common_event(
     info,
     {quic, Conn, {transport_error, Code, Reason}},
-    _StateName,
+    StateName,
     #state{conn = Conn} = State
 ) ->
-    stop_and_fail_reads({transport_error, Code, Reason}, State);
+    stop_and_fail_reads(stop_reason(StateName, {transport_error, Code, Reason}), State);
 handle_common_event(
     info,
     {quic, _OtherRef, {stream_data, StreamId, Data, _Fin}},
@@ -1162,13 +1177,25 @@ stop_and_fail_reads(Reason, #state{recv_waiters = Waiters} = State) ->
 %% A node leaving is not a fault. A peer that closed the connection
 %% cleanly, which for distribution means an application close with error
 %% code 0, stops as a shutdown so no crash report is logged; anything
-%% else keeps a reason that is reported, because it is a real failure.
+%% else keeps a reason that is reported once the handshake has
+%% completed, see stop_reason/2.
 close_reason({peer_closed, application, 0, _Phrase} = Reason) ->
     {shutdown, {connection_closed, Reason}};
 close_reason(normal = Reason) ->
     {shutdown, {connection_closed, Reason}};
 close_reason(Reason) ->
     {connection_closed, Reason}.
+
+%% Until the handshake completes the peer has not passed the cookie
+%% check, and a connection it ends any way it likes is a failed
+%% connection attempt, not a failure of this node.
+stop_reason(connected, Reason) ->
+    Reason;
+stop_reason(_StateName, {shutdown, _} = Reason) ->
+    Reason;
+stop_reason(_StateName, Reason) ->
+    ?LOG_DEBUG(#{what => dist_handshake_connection_closed, reason => Reason}, ?QUIC_LOG_META),
+    {shutdown, Reason}.
 
 %%====================================================================
 %% Internal Functions - Streams
@@ -1516,7 +1543,19 @@ has_pending(StreamId, #state{send_queues = Qs}) ->
 %% @private
 enqueue(StreamId, Data, #state{send_queues = Qs} = State) ->
     Q = maps:get(StreamId, Qs, queue:new()),
-    State#state{send_queues = maps:put(StreamId, queue:in(Data, Q), Qs)}.
+    arm_queue_check(State#state{send_queues = maps:put(StreamId, queue:in(Data, Q), Qs)}).
+
+%% Queued data is retried on a timer: the VM announces only new data, so
+%% nothing else would send what waits here once it has none.
+arm_queue_check(#state{queue_check = undefined, backpressure_retry = RetryMs} = State) ->
+    State#state{queue_check = erlang:send_after(RetryMs, self(), check_queue)};
+arm_queue_check(State) ->
+    State.
+
+check_queue_while_pending(#state{send_queues = Qs} = State) when map_size(Qs) > 0 ->
+    arm_queue_check(State);
+check_queue_while_pending(State) ->
+    State.
 
 %% @private
 %% Drain every per-stream queue, head-first. A blocked head leaves
@@ -1877,45 +1916,31 @@ handle_stream_data(
 handle_stream_data(StreamId, Data, _StateName, State) ->
     buffer_stream_data(StreamId, Data, State).
 
-%% Until dist_util has checked both cookies at most 64 KiB is buffered.
-%% Past it the accepting side, whose peer is not named yet, closes. The
-%% dialing side, whose legitimate peer may send as soon as it is up,
-%% holds it back with stream credit until the handshake completes, and
-%% closes if a held stream ends, since that would release its credit.
-early_stream_data(StreamId, Data, Fin, #state{pending_data_buffers = Buffers} = State) ->
-    Over =
-        before_cookie_check(State) andalso
-            buffered_bytes(Buffers) + byte_size(Data) > ?QUIC_DIST_HANDSHAKE_BUFFER_MAX,
-    case {Over, State#state.role, Fin} of
-        {false, _, _} ->
-            buffer_stream_data(StreamId, Data, State);
-        {true, client, false} ->
-            _ = quic:set_stream_flow_control(State#state.conn, StreamId, manual),
-            buffer_stream_data(StreamId, Data, State);
-        {true, _, _} ->
-            handshake_buffer_exceeded(State)
+%% Until dist_util has checked the peer's cookie the accepting side
+%% buffers at most 64 KiB, on at most as many streams as a peer has data
+%% streams, and closes past either. The dialing side never closes: its
+%% legitimate peer may send as soon as it is up. Its bound is the
+%% connection window, which the dial holds at 64 KiB until the handshake
+%% completes (hold_credit in quic_dist:connect_to_node/8).
+early_stream_data(StreamId, Data, #state{pending_data_buffers = Buffers} = State) ->
+    case before_cookie_check(State) andalso over_handshake_bound(StreamId, Data, Buffers) of
+        true -> handshake_buffer_exceeded(State);
+        false -> buffer_stream_data(StreamId, Data, State)
     end.
 
-%% A stream the dialing side holds back: it buffered data before the
-%% handshake completed, past the bound.
-held_stream(StreamId, StateName, #state{role = client, pending_data_buffers = Buffers}) when
-    StateName =/= connected
+over_handshake_bound(StreamId, _Data, Buffers) when
+    not is_map_key(StreamId, Buffers), map_size(Buffers) >= ?QUIC_DIST_DATA_STREAMS
 ->
-    is_map_key(StreamId, Buffers) andalso
-        buffered_bytes(Buffers) > ?QUIC_DIST_HANDSHAKE_BUFFER_MAX;
-held_stream(_StreamId, _StateName, _State) ->
-    false.
+    true;
+over_handshake_bound(_StreamId, Data, Buffers) ->
+    buffered_bytes(Buffers) + byte_size(Data) > ?QUIC_DIST_HANDSHAKE_BUFFER_MAX.
 
-%% Streams held back during the handshake get their credit back once it
-%% has completed; for the others this changes nothing.
-release_handshake_credit(#state{conn = Conn, pending_data_buffers = Buffers}) ->
-    _ = [quic:set_stream_flow_control(Conn, Sid, auto) || Sid <- maps:keys(Buffers)],
+release_handshake_credit(#state{role = client, conn = Conn}) ->
+    quic_connection:release_credit(Conn);
+release_handshake_credit(_State) ->
     ok.
 
-%% Before the connected state: the accepting side until it names the
-%% peer, the dialing side until the handshake completes.
-before_cookie_check(#state{node = undefined}) -> true;
-before_cookie_check(#state{role = client}) -> true;
+before_cookie_check(#state{role = server, cookie_checked = Checked}) -> not Checked;
 before_cookie_check(_State) -> false.
 
 buffered_bytes(Buffers) ->

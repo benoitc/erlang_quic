@@ -73,6 +73,11 @@
 %% past this many the rest go unanswered.
 -define(MAX_PATH_RESPONSES, 64).
 
+%% Replacements issued for retired connection IDs per interval: four full
+%% rotations of what the peer may hold.
+-define(CID_REISSUE_BURST, 32).
+-define(CID_REISSUE_INTERVAL_MS, 1000).
+
 %% Delay from connected to the one-off fullsweep of the handshake garbage.
 -define(SETTLE_GC_MS, 5000).
 
@@ -109,6 +114,7 @@
     send_data_async/4,
     set_stream_flow_control/3,
     hold_peer_streams/1,
+    release_credit/1,
     stream_consumed/3,
     stream_flow_control/3,
     consume/3,
@@ -410,6 +416,16 @@ set_stream_flow_control(Conn, StreamId, Mode) ->
 -spec hold_peer_streams(pid()) -> ok.
 hold_peer_streams(Conn) ->
     gen_statem:cast(Conn, hold_peer_streams).
+
+%% @private End the hold a client asked for with the `hold_credit' option
+%% and grant what waited. Under the hold nothing the peer sends earns it
+%% credit: no MAX_DATA, no MAX_STREAMS, and no MAX_STREAM_DATA for an
+%% `auto' stream. The option's value is the connection window advertised
+%% in the handshake; `max_data' is granted at the release. A release
+%% before the connection is up takes effect when it is. Used by quic_dist.
+-spec release_credit(pid()) -> ok.
+release_credit(Conn) ->
+    gen_statem:cast(Conn, release_credit).
 
 %% @private After a send_queue_full refusal: send the owner
 %% `{quic, Conn, send_ready}' once, when the send queue is below half its
@@ -1372,6 +1388,8 @@ init_client_state(Host, Opts, Owner, SCID, DCID, RemoteAddr, Sock, LocalAddr) ->
             empty -> <<>>
         end,
 
+    {MaxDataLocal, CreditHold} = held_window(Opts),
+
     %% Initialize state
     State = #state{
         %% Sequence 0 is the handshake CID; see the server init path.
@@ -1388,7 +1406,8 @@ init_client_state(Host, Opts, Owner, SCID, DCID, RemoteAddr, Sock, LocalAddr) ->
         %% not stop a different owner's death from propagating through the link.
         owner_mon = maybe_monitor_owner(Opts, Owner, false),
         pn_app = PNSpace,
-        max_data_local = maps:get(max_data, Opts, ?DEFAULT_INITIAL_MAX_DATA),
+        max_data_local = MaxDataLocal,
+        credit_hold = CreditHold,
         max_data_remote = ?DEFAULT_INITIAL_MAX_DATA,
         fc_last_stream_update = undefined,
         fc_last_conn_update = undefined,
@@ -2328,7 +2347,8 @@ connected(
             path_validation_timer = undefined, path_validation_token = undefined
         }
     },
-    handle_path_validation_timeout(State1);
+    {keep_state, State2} = handle_path_validation_timeout(State1),
+    {keep_state, flush_event(State2, event)};
 connected(info, {path_validation_timeout, _StaleToken}, State) ->
     %% Stale token from canceled validation - ignore
     {keep_state, State};
@@ -2546,6 +2566,17 @@ handle_common_event(cast, notify_send_ready, _StateName, State) ->
     {keep_state, maybe_send_ready(State#state{send_ready_wanted = true})};
 handle_common_event(cast, hold_peer_streams, _StateName, State) ->
     {keep_state, State#state{hold_peer_streams = true}};
+handle_common_event(cast, release_credit, connected, #state{credit_hold = MaxData} = State) when
+    MaxData =/= undefined
+->
+    State1 = raise_max_data(MaxData, State#state{credit_hold = undefined}),
+    {keep_state, flush_after_grant(connected, release_withheld_credit(State1))};
+handle_common_event(cast, release_credit, _StateName, #state{credit_hold = Hold}) when
+    Hold =/= undefined
+->
+    {keep_state_and_data, postpone};
+handle_common_event(cast, release_credit, _StateName, _State) ->
+    keep_state_and_data;
 handle_common_event(cast, {set_stream_flow_control, StreamId, Mode}, StateName, State) ->
     {keep_state, flush_after_grant(StateName, set_recv_flow(StreamId, Mode, StateName, State))};
 handle_common_event(cast, {stream_consumed, StreamId, Offset}, StateName, State) ->
@@ -2660,6 +2691,16 @@ handle_common_event(
         _ -> {keep_state, State1}
     end;
 handle_common_event(info, {timeout, _StaleRef, credit_retry}, _StateName, State) ->
+    {keep_state, State};
+handle_common_event(
+    info, {timeout, Ref, cid_reissue}, StateName, #state{cid_reissue_timer = Ref} = State
+) ->
+    State1 = State#state{cid_reissue_timer = undefined, cid_reissued = 0},
+    case StateName of
+        connected -> {keep_state, flush_event(replace_retired_cids(State1), event)};
+        _ -> {keep_state, State1}
+    end;
+handle_common_event(info, {timeout, _StaleRef, cid_reissue}, _StateName, State) ->
     {keep_state, State};
 handle_common_event(info, {timeout, _StaleRef, disconnect_check}, _StateName, State) ->
     %% Stale disconnect timer (ref doesn't match or wrong state)
@@ -4388,7 +4429,10 @@ admit_in_flight(_Size, #state{cc_state = undefined} = State) ->
 %% Held control frames go first, so nothing overtakes them.
 admit_in_flight(_Size, #state{ctrl_queue = {Held, _}} = State) when Held > 0 ->
     {blocked, State};
-admit_in_flight(Size, State0) ->
+admit_in_flight(Size, State) ->
+    admit_window(Size, State).
+
+admit_window(Size, State0) ->
     #state{cc_state = CCState, cfg = #conn_cfg{pacing_enabled = Pacing}} =
         State = settle_pending(Size, State0),
     case cc_check(CCState, Size + ?PACKET_OVERHEAD, Pacing) of
@@ -4442,13 +4486,18 @@ hold_frame(Frame, #state{ctrl_queue = {_, Q}} = State) when
         false -> enqueue_ctrl(Frame, State)
     end;
 %% Not sent yet, so not a repeat: the one PATH_RESPONSE still goes out.
-%% Only the two latest are held.
+%% Only the two latest are held, at the head of the queue.
 hold_frame({path_response, _} = Frame, #state{ctrl_queue = {Held, Q}} = State) ->
-    case [F || {path_response, _} = F <- queue:to_list(Q)] of
-        [Oldest, _ | _] ->
-            enqueue_ctrl(Frame, State#state{ctrl_queue = {Held - 1, queue:delete(Oldest, Q)}});
+    case queue:out(Q) of
+        {{value, {path_response, _}}, Q1} ->
+            case queue:out(Q1) of
+                {{value, {path_response, _} = Second}, Q2} ->
+                    State#state{ctrl_queue = {Held, queue:in_r(Second, queue:in_r(Frame, Q2))}};
+                _ ->
+                    enqueue_ctrl(Frame, fun in_second/2, State)
+            end;
         _ ->
-            enqueue_ctrl(Frame, State)
+            enqueue_ctrl(Frame, fun queue:in_r/2, State)
     end;
 hold_frame(Frame, State) ->
     case quic_loss:retransmittable_frames([Frame]) of
@@ -4456,9 +4505,30 @@ hold_frame(Frame, State) ->
         [_] -> enqueue_ctrl(Frame, State)
     end.
 
-enqueue_ctrl(_Frame, #state{close_reason = Reason} = State) when Reason =/= undefined ->
+enqueue_ctrl(Frame, State) ->
+    enqueue_ctrl(Frame, fun queue:in/2, State).
+
+enqueue_ctrl(_Frame, _In, #state{close_reason = Reason} = State) when Reason =/= undefined ->
     State;
-enqueue_ctrl(_Frame, #state{ctrl_queue = {Held, _}} = State) when Held >= ?MAX_CTRL_QUEUE ->
+%% A full queue closes the connection only if dropping the superseded
+%% frames (RFC 9000 Section 13.3) and the repeated ones does not free a
+%% quarter of it.
+enqueue_ctrl(Frame, In, #state{ctrl_queue = {Held, Q}} = State) when Held >= ?MAX_CTRL_QUEUE ->
+    Kept = lists:uniq([F || F <- queue:to_list(Q), is_current_limit(F, State)]),
+    case length(Kept) of
+        N when N =< ?MAX_CTRL_QUEUE - ?MAX_CTRL_QUEUE div 4 ->
+            enqueue_ctrl(Frame, In, State#state{ctrl_queue = {N, queue:from_list(Kept)}});
+        _ ->
+            ctrl_queue_overflow(State)
+    end;
+enqueue_ctrl(Frame, In, #state{ctrl_queue = {Held, Q}} = State) ->
+    State#state{ctrl_queue = {Held + 1, In(Frame, Q)}}.
+
+in_second(Frame, Q) ->
+    {{value, First}, Q1} = queue:out(Q),
+    queue:in_r(First, queue:in_r(Frame, Q1)).
+
+ctrl_queue_overflow(#state{ctrl_queue = {Held, _}} = State) ->
     ?LOG_ERROR(#{what => control_queue_overflow, frames => Held}, ?QUIC_LOG_META),
     close_with_error(
         app,
@@ -4467,9 +4537,7 @@ enqueue_ctrl(_Frame, #state{ctrl_queue = {Held, _}} = State) when Held >= ?MAX_C
         0,
         <<"control frame queue overflow">>,
         State#state{ctrl_queue = {0, queue:new()}}
-    );
-enqueue_ctrl(Frame, #state{ctrl_queue = {Held, Q}} = State) ->
-    State#state{ctrl_queue = {Held + 1, queue:in(Frame, Q)}}.
+    ).
 
 %% Send the held control frames, oldest first, stopping at the first packet
 %% the window refuses; it and everything behind it stay held, in order.
@@ -4478,30 +4546,79 @@ flush_ctrl_queue(#state{ctrl_queue = {0, _}} = State) ->
     State;
 flush_ctrl_queue(#state{app_keys = undefined} = State) ->
     State;
-flush_ctrl_queue(#state{ctrl_queue = {_, Q}} = State) ->
-    Frames = [F || F <- queue:to_list(Q), is_current_limit(F, State)],
-    send_ctrl_packets(
-        pack_frames(Frames, get_max_stream_data_per_packet(State)),
-        State#state{ctrl_queue = {0, queue:new()}}
-    ).
+flush_ctrl_queue(#state{hs = #hs{hs_probe = false}, cc_state = CCState} = State) when
+    CCState =/= undefined
+->
+    case quic_cc:can_send(CCState, ?PACKET_OVERHEAD + 1) of
+        true -> send_ctrl_packets(State);
+        false -> State
+    end;
+flush_ctrl_queue(State) ->
+    send_ctrl_packets(State).
 
-send_ctrl_packets([], State) ->
-    State;
-send_ctrl_packets([Frames | Rest], State) ->
-    Payload = iolist_to_binary([quic_frame:encode(F) || F <- Frames]),
-    case app_admit(byte_size(Payload), Frames, State) of
-        {ok, State1, CCState} ->
-            send_ctrl_packets(Rest, send_app_packet_internal(Payload, Frames, State1, CCState));
-        {blocked, State1} ->
-            hold_frames(lists:append([Frames | Rest]), State1)
+send_ctrl_packets(#state{ctrl_queue = {Held, Q}} = State0) ->
+    Max = get_max_stream_data_per_packet(State0),
+    case take_ctrl_packet(Q, Held, Max, 0, [], [], State0) of
+        {[], _Payload, _Size, Left} ->
+            State0#state{ctrl_queue = Left};
+        {Frames, Payload, Size, Left} ->
+            case admit_held(Size, State0#state{ctrl_queue = Left}) of
+                {ok, State1, CCState} ->
+                    send_ctrl_packets(
+                        send_app_packet_internal(Payload, Frames, State1, CCState)
+                    );
+                {blocked, #state{ctrl_queue = {Held1, Q1}} = State1} ->
+                    State1#state{
+                        ctrl_queue = {
+                            Held1 + length(Frames), lists:foldr(fun queue:in_r/2, Q1, Frames)
+                        }
+                    }
+            end
     end.
+
+%% The current frames at the head of the queue that fit one packet, each
+%% once; a frame larger than that gets a packet of its own.
+take_ctrl_packet(Q, Held, Max, Size, Frames, Payload, State) ->
+    case queue:out(Q) of
+        {empty, _} ->
+            {lists:reverse(Frames), lists:reverse(Payload), Size, {Held, Q}};
+        {{value, F}, Q1} ->
+            case is_current_limit(F, State) andalso not lists:member(F, Frames) of
+                false ->
+                    take_ctrl_packet(Q1, Held - 1, Max, Size, Frames, Payload, State);
+                true ->
+                    Bin = iolist_to_binary(quic_frame:encode(F)),
+                    case Frames =/= [] andalso Size + byte_size(Bin) > Max of
+                        true ->
+                            {lists:reverse(Frames), lists:reverse(Payload), Size, {Held, Q}};
+                        false ->
+                            take_ctrl_packet(
+                                Q1,
+                                Held - 1,
+                                Max,
+                                Size + byte_size(Bin),
+                                [F | Frames],
+                                [Bin | Payload],
+                                State
+                            )
+                    end
+            end
+    end.
+
+%% admit_in_flight/2 for the held control frames themselves.
+admit_held(_Size, #state{hs = #hs{hs_probe = true}, cc_state = CCState} = State) ->
+    {ok, State, CCState};
+admit_held(_Size, #state{cc_state = undefined} = State) ->
+    {ok, State, undefined};
+admit_held(Size, State) ->
+    admit_window(Size, State).
 
 %% The window may have opened: held control frames go before stream data.
 send_held(#state{app_keys = undefined} = State) ->
     State;
 send_held(State) ->
     case flush_ctrl_queue(State) of
-        #state{ctrl_queue = {0, _}} = State1 -> process_send_queue(State1);
+        #state{ctrl_queue = {0, _}} = State1 -> process_send_queue(probe_old_path(State1));
         State1 -> State1
     end.
 
@@ -7206,7 +7323,8 @@ process_frame(Level, {ack, Ranges, AckDelay, _ECN}, State0) ->
             LateAcked = maps:get(late_acked, AckMeta, []),
             case Level of
                 app ->
-                    app_ack_tail(AckedPackets, LostPackets, LateAcked, State1);
+                    Spurious = maps:get(spurious_congestion, AckMeta, false),
+                    app_ack_tail(AckedPackets, LostPackets, LateAcked, Spurious, State1);
                 _ ->
                     handshake_ack_tail(Level, LostPackets, LateAcked, State1)
             end
@@ -7512,8 +7630,7 @@ process_frame(
                             %% Valid RESET_STREAM_AT - update stream state. The recv side
                             %% is terminal once the reliable bytes are already delivered.
                             Delivered = Stream#stream_state.recv_offset >= ReliableSize,
-                            NewStreams = maps:put(
-                                StreamId,
+                            {Reset, StateFl} = release_done_recv_buffer(
                                 Stream#stream_state{
                                     state = reset,
                                     final_size = FinalSize,
@@ -7522,10 +7639,10 @@ process_frame(
                                     recv_done = Delivered orelse Stream#stream_state.recv_done,
                                     recv_highest = FinalSize
                                 },
-                                Streams
+                                flush_pending_delivery(State)
                             ),
+                            NewStreams = maps:put(StreamId, Reset, Streams),
                             %% Notify owner - same message as RESET_STREAM
-                            StateFl = flush_pending_delivery(State),
                             notify_stream_reset(StreamId, ErrorCode, FinalSize, State),
                             maybe_reclaim_stream(
                                 StreamId,
@@ -7925,7 +8042,7 @@ peer_takes_ack_frequency(#state{transport_params = TP}) ->
 %% application space has streams, PMTU probes and a send queue, so the
 %% handshake spaces take the short path: replay what was lost, at their
 %% own encryption level.
-app_ack_tail(AckedPackets, LostPackets0, LateAcked, State0) ->
+app_ack_tail(AckedPackets, LostPackets0, LateAcked, Spurious, State0) ->
     {LostPackets, State1} = drop_late_acked(app, LateAcked, LostPackets0, State0),
     %% Handle PMTU probe ACKs. Only walk the acked list when a
     %% probe is actually outstanding - the common bulk-ACK case
@@ -7987,7 +8104,9 @@ app_ack_tail(AckedPackets, LostPackets0, LateAcked, State0) ->
 
     %% cwnd may have reopened: held handshake packets, then held control
     %% frames, then the send queue, retransmit_stream entries included.
-    State7 = send_held(drain_pending_hs(State4b)),
+    News =
+        AckedPackets =/= [] orelse LostPackets =/= [] orelse LateAcked =/= [] orelse Spurious,
+    State7 = send_held_after_ack(News, drain_pending_hs(State4b)),
     %% Finish the parked streams this ACK carried data of.
     State8 = complete_parked(AckedPackets, LateAcked, State7),
     %% The PTO is re-armed once per receive pass, not once per ACK frame:
@@ -7997,6 +8116,13 @@ app_ack_tail(AckedPackets, LostPackets0, LateAcked, State0) ->
         #state{recv_pass = true} -> State8#state{pto_dirty = true};
         _ -> flush_event(State8, rearm)
     end.
+
+%% An ACK frame that acknowledged nothing new and undid no window cut made
+%% no room for the held control frames.
+send_held_after_ack(false, #state{ctrl_queue = {Held, _}} = State) when Held > 0 ->
+    State;
+send_held_after_ack(_News, State) ->
+    send_held(State).
 
 handshake_ack_tail(Level, LostPackets0, LateAcked, State0) ->
     {LostPackets, State1} = drop_late_acked(Level, LateAcked, LostPackets0, State0),
@@ -10055,7 +10181,7 @@ process_stream_data_slow(StreamId, Offset, Data, Fin, State) ->
                                 deliver_stream_data(StreamId, DeliverData, DeliverFin, State)
                         end,
 
-                    NewStream = Stream#stream_state{
+                    NewStream0 = Stream#stream_state{
                         recv_offset = NewRecvOffset,
                         recv_fin = Stream#stream_state.recv_fin orelse DeliverFin,
                         recv_buffer = NewBuffer,
@@ -10080,10 +10206,12 @@ process_stream_data_slow(StreamId, Offset, Data, Fin, State) ->
                     %% holding nothing.
                     NewRecvBufferBytes = max(0, RecvBufferBytes + BufferedDelta),
 
-                    State1 = State#state{
+                    {NewStream, State0} = release_done_recv_buffer(
+                        NewStream0, State#state{recv_buffer_bytes = NewRecvBufferBytes}
+                    ),
+                    State1 = State0#state{
                         streams = maps:put(StreamId, NewStream, Streams),
                         data_received = NewDataReceivedVal,
-                        recv_buffer_bytes = NewRecvBufferBytes,
                         pend_deliver = PendDeliver1
                     },
                     %% The stream is reclaimed at the end of this clause (after the
@@ -10169,7 +10297,10 @@ send_auto_stream_credit(
     send_frame({max_stream_data, StreamId, NewMaxStreamData}, State1).
 
 %% Credit waits while the owner is behind on its mailbox: what the peer
-%% sends next would only pile up there. A timer re-checks.
+%% sends next would only pile up there. A timer re-checks. It also waits
+%% while the owner holds it (release_credit/1).
+credit_allowed(#state{credit_hold = Hold} = State) when Hold =/= undefined ->
+    {false, State};
 credit_allowed(#state{credit_timer = Ref} = State) when Ref =/= undefined ->
     {false, State};
 credit_allowed(State) ->
@@ -10251,6 +10382,25 @@ send_conn_credit(#state{max_data_local = MaxDataLocal, data_received = Received}
         _ ->
             State1
     end.
+
+%% The connection window to advertise, and the one to grant when a hold
+%% ends (release_credit/1).
+held_window(Opts) ->
+    MaxData = maps:get(max_data, Opts, ?DEFAULT_INITIAL_MAX_DATA),
+    case maps:get(hold_credit, Opts, undefined) of
+        undefined -> {MaxData, undefined};
+        Held -> {min(Held, MaxData), MaxData}
+    end.
+
+%% What a client's receiver queue is sized from: under a hold, the window
+%% the release will grant.
+recv_queue_window(#state{credit_hold = undefined, max_data_local = MaxData}) -> MaxData;
+recv_queue_window(#state{credit_hold = MaxData}) -> MaxData.
+
+raise_max_data(MaxData, #state{max_data_local = Local} = State) when MaxData > Local ->
+    send_frame({max_data, MaxData}, State#state{max_data_local = MaxData});
+raise_max_data(_MaxData, State) ->
+    State.
 
 %% Bytes manual streams have delivered but not had consumed, dropping ids
 %% whose stream is gone.
@@ -10856,12 +11006,13 @@ note_app_limited(
 note_app_limited(State) ->
     State.
 
-%% Acknowledged packets from an earlier path leave the window as they
-%% are and only stop counting as in flight (RFC 9000 Section 9.4).
+%% Acknowledged packets from an earlier path, and a challenge sent to
+%% the old one, leave the window as they are and only stop counting as
+%% in flight (RFC 9000 Section 9.4).
 cc_after_ack(CCState, _AckedBytes, _SentTime, false, _AckedPackets, _Level, _LossState) ->
     CCState;
 cc_after_ack(CCState, AckedBytes, SentTime, true, AckedPackets, app, LossState) ->
-    case quic_loss:earlier_path_bytes(LossState, AckedPackets) of
+    case other_path_bytes(LossState, AckedPackets) of
         0 ->
             quic_cc:on_packets_acked(CCState, AckedBytes, SentTime);
         AckedBytes ->
@@ -10872,6 +11023,15 @@ cc_after_ack(CCState, AckedBytes, SentTime, true, AckedPackets, app, LossState) 
     end;
 cc_after_ack(CCState, AckedBytes, SentTime, true, _AckedPackets, _Level, _LossState) ->
     quic_cc:on_packets_acked(CCState, AckedBytes, SentTime).
+
+other_path_bytes(LossState, Packets) ->
+    quic_loss:earlier_path_bytes(LossState, Packets) +
+        lists:sum([
+            Sz
+         || #sent_packet{size = Sz, in_flight = true, frames = Frames} = P <- Packets,
+            lists:keymember(path_challenge, 1, Frames),
+            not quic_loss:on_earlier_path(LossState, P)
+        ]).
 
 %% A lost PMTU probe leaves the flight without being a congestion signal
 %% (RFC 9000 Section 14.4, RFC 8899 Section 3).
@@ -10892,7 +11052,8 @@ cc_after_loss(app, CCState, LostBytes, LargestLostSentTime, Lost, LossState) ->
 cc_after_loss(Space, CCState, LostBytes, LargestLostSentTime, Lost, LossState) ->
     loss_response(Space, CCState, LostBytes, LargestLostSentTime, Lost, LossState).
 
-%% In the application space only a PMTU probe carries PADDING.
+%% In the application space only a PMTU probe and the challenge to an
+%% old path carry PADDING.
 is_pmtu_probe(#sent_packet{frames = Frames}) ->
     lists:member(padding, Frames).
 
@@ -11805,14 +11966,29 @@ lower_recv_reset_at(StreamId, ReliableSize, #stream_state{recv_reset_at = R} = S
     is_integer(R), ReliableSize < R
 ->
     Delivered = (Stream#stream_state.recv_offset >= ReliableSize),
-    Lowered = Stream#stream_state{
-        recv_reset_at = ReliableSize, recv_done = Delivered orelse Stream#stream_state.recv_done
-    },
-    maybe_reclaim_stream(StreamId, State#state{
-        streams = maps:put(StreamId, Lowered, State#state.streams)
+    {Lowered, State1} = release_done_recv_buffer(
+        Stream#stream_state{
+            recv_reset_at = ReliableSize,
+            recv_done = Delivered orelse Stream#stream_state.recv_done
+        },
+        State
+    ),
+    maybe_reclaim_stream(StreamId, State1#state{
+        streams = maps:put(StreamId, Lowered, State1#state.streams)
     });
 lower_recv_reset_at(_StreamId, _ReliableSize, _Stream, State) ->
     State.
+
+%% Chunks left when RESET_STREAM_AT ends the receive side are never delivered.
+release_done_recv_buffer(
+    #stream_state{recv_done = true, recv_buffered = Buffered} = Stream, State
+) when Buffered > 0 ->
+    {
+        Stream#stream_state{recv_buffer = gb_trees:empty(), recv_buffered = 0},
+        State#state{recv_buffer_bytes = max(0, State#state.recv_buffer_bytes - Buffered)}
+    };
+release_done_recv_buffer(Stream, State) ->
+    {Stream, State}.
 
 %% The owner hears of a peer's reset; with stream_reset_final_size it is
 %% also told the stream's final size, the bytes the peer counts against
@@ -14438,10 +14614,10 @@ retransmit_lost_packets([#sent_packet{frames = Frames} | Rest], State) ->
     retransmit_lost_packets(Rest, State1).
 
 %% The frames of a lost packet that are still worth sending
-%% (RFC 9000 Section 13.3).
+%% (RFC 9000 Section 13.3), identical ones once.
 repair_frames(Frames, State) ->
     Filtered = filter_reset_stream_at_data(quic_loss:retransmittable_frames(Frames), State),
-    [F || F <- Filtered, is_current_limit(F, State)].
+    lists:uniq([F || F <- Filtered, is_current_limit(F, State)]).
 
 %% Whether a lost or held frame still carries current information
 %% (RFC 9000 Section 13.3). A MAX_DATA, MAX_STREAM_DATA or MAX_STREAMS is
@@ -14935,7 +15111,7 @@ handle_loss_timeout(#state{loss_state = LossState, pto_space = Space} = State) -
     LargestAcked = quic_loss:largest_acked(LossState, Space),
     {NewLossState, Lost} = quic_loss:detect_lost_packets(Space, LossState, LargestAcked),
     State1 = State#state{loss_state = NewLossState},
-    State2 = apply_lost_packets(Space, Lost, State1),
+    State2 = send_held(apply_lost_packets(Space, Lost, State1)),
     flush_event(State2#state{pto_dirty = true}, event).
 
 %% The congestion response, the retransmission and the qlog record that
@@ -15060,7 +15236,7 @@ send_probe_packet(Space, State) ->
 app_probe_frames(#state{ctrl_queue = {_, Q}} = State) ->
     Oldest =
         case get_oldest_unacked_frames(app, State) of
-            {ok, Frames} -> [F || F <- Frames, is_current_limit(F, State)];
+            {ok, Frames} -> lists:uniq([F || F <- Frames, is_current_limit(F, State)]);
             none -> []
         end,
     {Oldest, [F || F <- queue:to_list(Q), is_current_limit(F, State)]}.
@@ -15094,16 +15270,21 @@ send_app_probe([], [], State) ->
 send_app_probe(Oldest, Held, State) ->
     Budget = get_current_mtu(State) - ?RETRANSMIT_OVERHEAD,
     {Probes, Left} = probe_packets(Oldest, Held, Budget),
-    hold_frames(Left, lists:foldl(fun send_retransmit_packet/2, State, Probes)).
+    case lists:foldl(fun send_retransmit_packet/2, State, Probes) of
+        #state{close_reason = undefined, ctrl_queue = {N, Q}} = State1 ->
+            State1#state{ctrl_queue = {N + length(Left), queue:join(Q, queue:from_list(Left))}};
+        State1 ->
+            State1
+    end.
 
-probe_packets([], Held, Budget) ->
-    [First | Rest] = pack_frames(Held, Budget),
-    {[First], lists:append(Rest)};
+probe_packets([], [First | Held], Budget) ->
+    {Fit, Left} = take_fitting(Held, Budget - frames_size([First]), []),
+    {[lists:uniq([First | Fit])], Left};
 probe_packets(Oldest, Held, Budget) ->
     Packets = fit_to_mtu(Oldest, Budget),
     {Init, [Last]} = lists:split(length(Packets) - 1, Packets),
     {Fit, Left} = take_fitting(Held, Budget - frames_size(Last), []),
-    {Init ++ [Last ++ Fit], Left}.
+    {Init ++ [lists:uniq(Last ++ Fit)], Left}.
 
 %% The frames from the head of the list that fit in Room bytes, in order.
 take_fitting([F | Rest] = Frames, Room, Acc) ->
@@ -16631,8 +16812,7 @@ rebind_client_socket_otp(
     #state{
         remote_addr = {RemoteIP, _},
         socket_state = OldSocketState,
-        client_receiver = OldReceiver,
-        max_data_local = MaxData
+        client_receiver = OldReceiver
     } = State
 ) ->
     OpenOpts = #{backend => socket},
@@ -16640,7 +16820,7 @@ rebind_client_socket_otp(
         {ok, NewSocketState} ->
             case
                 quic_socket:start_client_receiver(
-                    NewSocketState, self(), quic_socket:recv_queue_max(MaxData)
+                    NewSocketState, self(), quic_socket:recv_queue_max(recv_queue_window(State))
                 )
             of
                 {ok, NewReceiver} ->
@@ -17055,18 +17235,7 @@ start_peer_path_validation(NewAddr, Via, IsNATRebinding, DataSize, NewDCID, NewS
     %% RFC 9000 Section 9.3.2: Also probe the old path to defend against spoofing
     %% An attacker on-path could copy a packet with spoofed source address
     OldAddr = State#state.remote_addr,
-    OldChallengeData = crypto:strong_rand_bytes(8),
-    OldPathState = #path_state{
-        remote_addr = OldAddr,
-        status = validating,
-        challenge_data = OldChallengeData,
-        challenge_count = 1,
-        bytes_sent = 0,
-        bytes_received = 0,
-        dcid = State#state.dcid,
-        is_nat_rebinding = false,
-        via = current_via(State)
-    },
+    OldPathState = old_path_state(OldAddr, State),
 
     %% RFC 9000 §9.3: follow the highest-numbered non-probing packet
     %% immediately (the caller gates on non-probing) and validate in the
@@ -17097,8 +17266,7 @@ start_peer_path_validation(NewAddr, Via, IsNATRebinding, DataSize, NewDCID, NewS
             },
             %% Send PATH_CHALLENGE to both addresses, each under its own path's CID
             State2 = send_path_challenge_to_addr(NewAddr, NewChallengeData, NewDCID, State1),
-            State3 = send_path_challenge_to_old_addr(OldAddr, OldChallengeData, State2),
-            start_path_validation_timer(State3);
+            start_path_validation_timer(probe_old_path(State2));
         false ->
             %% RFC 9000 Section 9.6.2: a client moving to the preferred
             %% address is answered from the original one until the new
@@ -17133,36 +17301,64 @@ path_cid_for(Addr, false, State) ->
         none -> {State, State#state.dcid, undefined}
     end.
 
-%% @doc Send PATH_CHALLENGE to old path address for anti-spoofing validation.
--spec send_path_challenge_to_old_addr(
-    {inet:ip_address(), inet:port_number()},
-    binary(),
-    #state{}
-) -> #state{}.
-send_path_challenge_to_old_addr(Addr, ChallengeData, State) ->
-    Via =
-        case (State#state.mig)#mig.old_path_validation of
-            #path_state{via = V} -> V;
-            undefined -> current_via(State)
-        end,
-    DCID =
-        case (State#state.mig)#mig.old_path_validation of
-            #path_state{dcid = D} when D =/= undefined -> D;
-            _ -> State#state.dcid
-        end,
-    State1 = send_path_challenge(Addr, ChallengeData, DCID, Via, State),
-    %% Update old path bytes_sent for tracking
-    case (State1#state.mig)#mig.old_path_validation of
-        #path_state{} = PathState ->
-            % Padded probe packet
-            PacketSize = 1200,
-            NewPath = PathState#path_state{
-                bytes_sent = PathState#path_state.bytes_sent + PacketSize
-            },
-            State1#state{mig = (State1#state.mig)#mig{old_path_validation = NewPath}};
-        undefined ->
-            State1
+%% RFC 9000 Section 8.2.1: an old address whose challenge is unanswered
+%% and within the retry interval is not challenged again.
+old_path_state(Addr, #state{mig = #mig{old_path_probe = Probe}} = State) ->
+    Via = current_via(State),
+    Since = erlang:monotonic_time(millisecond) - path_validation_timeout(State),
+    case Probe of
+        {SentAt, #path_state{remote_addr = Addr, via = Via} = Path} when SentAt > Since ->
+            Path;
+        _ ->
+            #path_state{
+                remote_addr = Addr,
+                status = validating,
+                challenge_data = crypto:strong_rand_bytes(8),
+                dcid = State#state.dcid,
+                via = Via
+            }
     end.
+
+%% In flight under the window; one it refuses is tried again while the
+%% validation lasts. Tracked with its PADDING, so that losing it is no
+%% congestion signal (RFC 9000 Section 9.4).
+probe_old_path(
+    #state{
+        mig = #mig{
+            old_path_validation =
+                #path_state{
+                    challenge_count = 0,
+                    remote_addr = Addr,
+                    via = Via,
+                    challenge_data = Data,
+                    dcid = DCID
+                } = Path
+        }
+    } = State0
+) ->
+    case hs_amp_allows(1200, State0) andalso admit_in_flight(1200 - ?PACKET_OVERHEAD, State0) of
+        {ok, #state{pn_app = PNSpace} = State1, CCState} ->
+            Frames = [{path_challenge, Data}, padding],
+            State = State1#state{cc_state = CCState},
+            case send_path_frames(Addr, Via, DCID, Frames, true, State) of
+                #state{pn_app = PNSpace} ->
+                    State1;
+                #state{mig = Mig} = State2 ->
+                    Sent = Path#path_state{challenge_count = 1, bytes_sent = 1200},
+                    amp_charge(1200, State2#state{
+                        mig = Mig#mig{
+                            old_path_validation = Sent,
+                            old_path_probe = {erlang:monotonic_time(millisecond), Sent}
+                        }
+                    })
+            end;
+        {blocked, State1} ->
+            State1;
+        false ->
+            State0
+    end;
+probe_old_path(State) ->
+    State.
 
 %% @doc Send PATH_CHALLENGE to a specific address for peer validation.
 %% Similar to send_path_challenge but used for validating peer's new address.
@@ -17247,7 +17443,7 @@ handle_path_validation_timeout(#state{mig = #mig{pending_peer_validation = PathS
                 path_dcid(PathState, State1),
                 State1
             ),
-            State3 = start_path_validation_timer(State2),
+            State3 = start_path_validation_timer(probe_old_path(State2)),
             {keep_state, State3};
         false ->
             {keep_state, abandon_peer_validation(State)}
@@ -17318,8 +17514,16 @@ handle_path_response(ResponseData, State) ->
         {address_validated, State1} ->
             release_held(State1);
         no_match ->
-            handle_alt_path_response(ResponseData, State)
+            handle_alt_path_response(ResponseData, forget_answered_probe(ResponseData, State))
     end.
+
+%% An answer that arrives after the validation it belonged to has ended.
+forget_answered_probe(
+    Data, #state{mig = #mig{old_path_probe = {_, #path_state{challenge_data = Data}}} = Mig} = State
+) ->
+    State#state{mig = Mig#mig{old_path_probe = undefined}};
+forget_answered_probe(_Data, State) ->
+    State.
 
 handle_alt_path_response(ResponseData, State) ->
     case
@@ -17392,7 +17596,9 @@ check_peer_validation_response(ResponseData, #state{mig = Mig} = State) ->
         {_, #path_state{challenge_data = ResponseData} = OldPath} ->
             %% Old path validated - confirms peer is real (anti-spoofing signal)
             ValidatedOldPath = OldPath#path_state{status = validated, challenge_data = undefined},
-            {old_path_validated, State#state{mig = Mig#mig{old_path_validation = ValidatedOldPath}}};
+            {old_path_validated, State#state{
+                mig = Mig#mig{old_path_validation = ValidatedOldPath, old_path_probe = undefined}
+            }};
         _ ->
             no_match
     end.
@@ -17471,6 +17677,7 @@ handle_peer_path_validated(PendingPath, #state{mig = #mig{path_validation_timer 
         mig = (State2#state.mig)#mig{
             pending_peer_validation = undefined,
             old_path_validation = undefined,
+            old_path_probe = undefined,
             validated_addr = undefined,
             validated_dcid = undefined,
             migration_state = idle,
@@ -17734,6 +17941,22 @@ send_retire_connection_ids(SeqNums, State) ->
 -spec issue_new_connection_ids(#state{}) -> #state{}.
 issue_new_connection_ids(#state{cid_pool_state = Pool} = State) ->
     issue_cids(quic_cid:replenish_needed(Pool), State).
+
+%% Replace retired CIDs (RFC 9000 Section 5.1.1), at most ?CID_REISSUE_BURST
+%% per ?CID_REISSUE_INTERVAL_MS. The timer issues what was held back.
+replace_retired_cids(#state{cid_pool_state = Pool, cid_reissued = Used} = State) ->
+    case quic_cid:replenish_needed(Pool) of
+        0 ->
+            State;
+        Needed ->
+            N = min(Needed, max(0, ?CID_REISSUE_BURST - Used)),
+            arm_cid_reissue_timer(issue_cids(N, State#state{cid_reissued = Used + N}))
+    end.
+
+arm_cid_reissue_timer(#state{cid_reissue_timer = undefined} = State) ->
+    State#state{cid_reissue_timer = start_timer(?CID_REISSUE_INTERVAL_MS, cid_reissue)};
+arm_cid_reissue_timer(State) ->
+    State.
 
 %% Issue N CIDs, then register each with the listener before advertising it,
 %% so the peer can use one as a Destination CID the moment the frame lands.
@@ -18190,8 +18413,7 @@ handle_retire_connection_id(SeqNum, #state{cid_pool_state = Pool} = State) ->
                     undefined -> ok;
                     _ -> maybe_retire_cid(RetiredCID, State)
                 end,
-            %% Replenish the peer's usable CID supply after a retirement.
-            issue_new_connection_ids(State#state{cid_pool_state = NewPool})
+            replace_retired_cids(State#state{cid_pool_state = NewPool})
     end.
 
 %%====================================================================
@@ -18414,8 +18636,7 @@ handle_pmtu_ack_event([], State) ->
 handle_pmtu_ack_event(Acked, #state{pmtu_state = PMTUState} = State) ->
     case quic_pmtu:has_black_hole_strikes(PMTUState) of
         true ->
-            Sizes = [Size || #sent_packet{size = Size} <- Acked],
-            State#state{pmtu_state = quic_pmtu:on_ack_event(Sizes, PMTUState)};
+            State#state{pmtu_state = quic_pmtu:on_ack_event(current_path_sizes(Acked), PMTUState)};
         false ->
             State
     end.
@@ -18432,8 +18653,7 @@ handle_pmtu_loss_event(Lost, #state{pmtu_state = PMTUState, cc_state = CCState} 
     case quic_pmtu:get_state(PMTUState) of
         search_complete ->
             OldMTU = quic_pmtu:current_mtu(PMTUState),
-            Sizes = [Size || #sent_packet{size = Size} <- Lost],
-            NewPMTUState = quic_pmtu:on_loss_event(Sizes, PMTUState),
+            NewPMTUState = quic_pmtu:on_loss_event(current_path_sizes(Lost), PMTUState),
             NewMTU = quic_pmtu:current_mtu(NewPMTUState),
             NewCCState =
                 case NewMTU < OldMTU of
@@ -18447,6 +18667,14 @@ handle_pmtu_loss_event(Lost, #state{pmtu_state = PMTUState, cc_state = CCState} 
         _ ->
             State
     end.
+
+%% The challenge to an old path says nothing about the current one.
+current_path_sizes(Packets) ->
+    [
+        Size
+     || #sent_packet{size = Size, frames = Frames} <- Packets,
+        not lists:keymember(path_challenge, 1, Frames)
+    ].
 
 %% @doc Get the current MTU for sending.
 -spec get_current_mtu(#state{}) -> pos_integer().
