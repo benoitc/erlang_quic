@@ -171,21 +171,6 @@ All notable changes to this project will be documented in this file.
   allows. Both are exempt from the congestion window (Section 7.5) and
   count as one expiration for the backoff. With nothing to send again,
   the probe is still a single PING.
-- With `verify_peer`, a distribution node that accepts a connection
-  checks the dialing node's certificate against the host part of the
-  node name it announces, as the dialing node already did for the node
-  it dialed and as the documentation said of both. It used to check the
-  certificate against the CA only, so a node with any certificate from
-  the CA, and the cookie, could connect under any node name. A dialing
-  node whose certificate has no subjectAltName entry for the host in its
-  node name is now refused. So is one asking for a dynamic node name on
-  a host its certificate does not name: `-name undefined`, and
-  `erl -remsh` without a name flag, now need a certificate for the host
-  they run on. On a listener with a certificate, `verify_peer` and PSKs,
-  a node dialing with a PSK is refused too, since it presents no
-  certificate; it used to be admitted. Not checked against the host: a
-  node an `auth_callback` named with `{authenticated_node, Node}`, which
-  is held to that name instead.
 - The documentation said that distributed nodes reconnect with 0-RTT.
   They never did: every connection between nodes makes a full handshake,
   and the documentation now says so. `quic_dist_tickets`, which nothing
@@ -193,6 +178,22 @@ All notable changes to this project will be documented in this file.
   server gave it.
 
 ### Security
+- With `verify_peer`, a distribution node that accepted a connection
+  checked the dialing node's certificate against the CA only, so a node
+  with any certificate from the CA, and the cookie, could connect under
+  any node name. The certificate must now name the host part of the node
+  name in its subjectAltName, as the dialing node already required of
+  the node it dialed. **Before you upgrade a cluster that uses
+  `verify_peer`**, make sure every node's certificate does, or that node
+  is refused. This also concerns:
+  - a node that asks for a dynamic node name (`-name undefined`, or
+    `erl -remsh` without a name flag): its certificate must name the host
+    it runs on;
+  - a node that dials with a PSK a listener that has a certificate,
+    `verify_peer` and PSKs: it presents no certificate, so it is refused.
+
+  A node an `auth_callback` named with `{authenticated_node, Node}` is
+  held to that name instead of the host.
 - A key log created through `SSLKEYLOGFILE` got the permissions the
   process umask allowed. A file the library creates is now readable by
   its owner only; an existing file keeps its mode.
