@@ -1,0 +1,127 @@
+# Documentation and maintainability review, 2026-12-28
+
+The pre-release items of section 14 are applied with this plan.
+
+Scope: `main` at `5963c736`. This plan gates the release that follows
+3.4.0. It updates the review of 2026-12-12 (`DOCS_REVIEW_2026-12-12.md`);
+the next review should update this file instead of starting over.
+
+## What it found, in a few lines
+
+The reading path still works, and the new options and events of #703 and
+#704 came with their guides. Four gaps stand before the release, all
+docs-only:
+
+1. **When a session ticket is offered:** `docs/CLIENT_GUIDE.md` lists the
+   conditions, and two new ones are missing.
+2. **The `verify_peer` change for distribution** sits under Fixed in the
+   CHANGELOG. It is about peer authentication, and it can stop a working
+   cluster from connecting after the upgrade.
+3. **`docs/MODULE_MAP.md`:** sizes, counts and one wrong statement.
+4. **`AGENTS.md`:** the "Last checked" date.
+
+The version is settled: 3.5.0 (question 1).
+
+## 1 to 3 and 6. Structure, starting point, concepts
+
+Unchanged. A new developer starts at `docs/GETTING_STARTED.md`, a
+contributor at `docs/MODULE_MAP.md`, then `docs/DESIGN.md`. No new concept
+needs a page of its own.
+
+## 4 and 5. Per-document verdicts
+
+Only the documents that need work are listed. No document is missing.
+
+| Document | Verdict | Reason |
+|---|---|---|
+| `docs/CLIENT_GUIDE.md` | **update, pre-release** | "The ticket is offered only when..." names the server name, ALPN and cipher. Add: the connection verifies the server the same way as the one that got the ticket, and the server's certificate has not ended, with seven days at most. |
+| `docs/QUIC_DIST.md`, `docs/features.md`, `README.md` | **update, pre-release** | They promise 0-RTT reconnection between nodes, which does not exist (section 8). In a pull request of its own. |
+| `CHANGELOG.md` | **update, pre-release** | Move the `verify_peer` entry from Fixed to Security, and say first who has to act: each node's certificate must name the host in its node name before the upgrade. |
+| `docs/MODULE_MAP.md` | **update, pre-release** | See section 7. |
+| `AGENTS.md` | **update, pre-release** | "Last checked" to 2026-12-28. No other change (section 6b). |
+| `docs/HTTP3.md` | small fix, can wait | The client's `verify` row shows no default. |
+| `docs/HTTP3.md`, `docs/QUIC_DIST.md` | split, section map | As before. |
+
+## 6b. Specification list (checked 2026-12-28)
+
+No RFC in the tables is obsoleted, and the `updated_by` entries are the
+known ones. Every draft is at the revision the code follows. Happy
+Eyeballs v3 is still at -06, as Pending updates says. Errata were not read;
+the release audit does that.
+
+## 7. Navigation: what `docs/MODULE_MAP.md` must say
+
+Measured with `xref` on `5963c736`:
+
+| Module | Lines, map | Lines, now | Called by, map | Called by, now | Calls, map | Calls, now |
+|---|---:|---:|---:|---:|---:|---:|
+| `quic_cert` | 495 | 596 | 6 | 9 | 0 | 0 |
+| `quic_connection` | 18,307 | 18,606 | 7 | 7 | 28 | 29 |
+| `quic` | 1,208 | 1,274 | 7 | 7 | 7 | 7 |
+| `quic_listener` | 1,872 | 2,156 | 6 | 6 | 12 | 14 |
+| `quic_h3` | 1,243 | 1,252 | 4 | 4 | 3 | 3 |
+| `quic_h3_connection` | 6,301 | 6,731 | | | | |
+
+- 70 modules and about 60,000 lines, not 69 and 58,000.
+- `quic_log` is listed among the modules with no caller. Four modules call
+  it now, so the list has fifteen entries.
+
+## 8 to 10. Module size and complexity findings
+
+- **`src/h3/quic_h3.erl` counts 499 lines of code, against a lint limit of
+  500** (491 at the last review). The next function added there fails the
+  lint. Primary problem: **module organisation**. Question 2.
+- **`src/quic_listener.erl`: 2,156 lines, 111 functions (+284 lines).** It
+  gained the datagram filter, the per-Initial Retry decision, the stateless
+  reset limit and the process limit. Its header still lists four duties.
+  Primary problem: **documentation**. The header section proposed last time
+  ("what the listener decides", one line per rule) is now worth more. A
+  later split could take out address validation, which already has its own
+  record and `test/quic_listener_unvalidated_tests.erl`.
+- **`src/quic_connection.erl`: 18,606 lines, 892 functions, 101 fields in
+  `#state{}` and 53 in `#conn_cfg{}`.** Unchanged finding.
+- **`src/h3/quic_h3_connection.erl`: 6,731 lines, 396 functions, 73
+  fields.** `quic_h3_buffer` came out of it, which is the right direction.
+- **One order-dependent test.**
+  `resuming_keeps_the_end_of_the_server_authentication_test_` in
+  `quic_resumption_tests` fails when the tests before it leave more than
+  1,000 messages in the shared EUnit process: a client does not send a
+  ticket to an owner that far behind. The full `rebar3 eunit` passes. The
+  test should set `max_owner_queue => infinity`.
+- **Distribution does not resume sessions, though the docs say it does.**
+  Nothing stores a ticket in `quic_dist_tickets` or reads one when dialing:
+  the table is empty on both nodes after a connect and a reconnect. The
+  module also misreads a ticket's lifetime, which has no effect while it is
+  unused. Primary problem: **documentation**. Question 5.
+
+## 11 and 12. Contributor workflows, diagrams
+
+Adequate. Nothing new.
+
+## 13. Questions for the maintainer
+
+1. **Version: 3.5.0** (confirmed). There is a new public function
+   (`quic:notify_stream_acked/2`), a new option (`datagram_filter`) and a
+   new form of `address_validation`, so it is not a patch. Some setups must
+   change before they upgrade: distribution with `verify_peer`, and servers
+   with a misspelled `verify`, with `fail_if_no_peer_cert`, or that relied
+   on PSKs next to `require_client_cert`. 3.4.0 already carried breaking
+   entries, so 3.5.0 fits.
+2. **`quic_h3.erl` at 499 of 500.** Split it, or add it to the ignore list?
+   It can wait for this release, not for the next HTTP/3 change.
+3. **Is #716 in this release?**
+4. Still open: renaming `docs/DEVELOPER_GUIDE.md`, the tshark note in
+   `interop/README.md`, and `scripts/run_docker_dist_bench.sh`. The tshark
+   crash came back twice in this round's interop runs.
+5. **Session resumption for distribution: build it, or drop
+   `quic_dist_tickets`?** For this release, correct the docs and the lifetime
+   in a pull request of their own.
+
+## 14. Implementation order
+
+1. **Pre-release, one pull request:** the four
+   gaps above, the test fix and this plan.
+2. **The release audit** on the resulting commit.
+3. **The release:** version bump, CHANGELOG section, tag, GitHub release.
+4. **After the release:** the `quic_listener` header, `quic_h3.erl`, the
+   `verify` default in `docs/HTTP3.md`, question 4.

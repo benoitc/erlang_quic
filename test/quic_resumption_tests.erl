@@ -551,7 +551,11 @@ resuming_keeps_the_end_of_the_server_authentication_test_() ->
     end}.
 
 received_ticket(Port, Extra) ->
-    Opts = Extra#{alpn => [<<"h3">>], server_name => <<"localhost">>},
+    %% Earlier tests can leave this process a long mailbox, and an owner
+    %% that is behind gets no ticket.
+    Opts = Extra#{
+        alpn => [<<"h3">>], server_name => <<"localhost">>, max_owner_queue => infinity
+    },
     {ok, Conn} = quic:connect(<<"127.0.0.1">>, Port, Opts, self()),
     receive
         {quic, Conn, {session_ticket, Ticket}} ->

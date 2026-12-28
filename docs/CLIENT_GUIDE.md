@@ -419,6 +419,17 @@ host you dial) is the one it was issued for, its ALPN is among those you
 offer, and one of your `ciphers` has its hash. Otherwise the connection
 makes a full handshake.
 
+A resumed handshake carries no certificate, so the ticket stands for the
+check made when you got it. This adds two conditions:
+
+- With `verify` on, the ticket must come from a connection that checked the
+  server against the same `cacerts`. One you got with `verify => false`, or
+  from an external PSK connection, is not offered.
+- The check must still hold: a ticket is not offered more than seven days
+  after the full handshake it goes back to, or, when that handshake checked
+  the server's certificate, past the certificate's end. Resuming does not
+  extend this.
+
 ### Connection Information
 
 ```erlang
