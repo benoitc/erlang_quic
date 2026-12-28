@@ -110,8 +110,7 @@ Adequate. Nothing new.
    entries, so 3.5.0 fits.
 2. **`quic_h3.erl` at 499 of 500.** Split it, or add it to the ignore list?
    It can wait for this release, not for the next HTTP/3 change.
-3. **Is #716 in this release?** It still leaves out a path challenge that
-   RFC 9000 Section 9.3.3 requires.
+3. **Is #716 in this release?**
 4. Still open: renaming `docs/DEVELOPER_GUIDE.md`, the tshark note in
    `interop/README.md`, and `scripts/run_docker_dist_bench.sh`. The tshark
    crash came back twice in this round's interop runs.
