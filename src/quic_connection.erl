@@ -4692,7 +4692,7 @@ send_held(#state{app_keys = undefined} = State) ->
     State;
 send_held(State) ->
     case flush_ctrl_queue(State) of
-        #state{ctrl_queue = {0, _}} = State1 -> process_send_queue(probe_old_path(State1));
+        #state{ctrl_queue = {0, _}} = State1 -> process_send_queue(State1);
         State1 -> State1
     end.
 
@@ -17450,11 +17450,13 @@ old_path_state(Addr, #state{mig = #mig{old_path_probe = Probe}} = State) ->
             }
     end.
 
-%% In flight under the window; one it refuses is tried again while the
-%% validation lasts. Tracked with its PADDING, so that losing it is no
-%% congestion signal (RFC 9000 Section 9.4).
+%% RFC 9000 Section 9.3.3 requires it, so like a PTO probe it is sent
+%% whatever the window says, and counts as in flight. A failed send is
+%% tried again while the validation lasts. Tracked with its PADDING, so
+%% that losing it is no congestion signal (Section 9.4).
 probe_old_path(
     #state{
+        pn_app = PNSpace,
         mig = #mig{
             old_path_validation =
                 #path_state{
@@ -17467,26 +17469,22 @@ probe_old_path(
         }
     } = State0
 ) ->
-    case hs_amp_allows(1200, State0) andalso admit_in_flight(1200 - ?PACKET_OVERHEAD, State0) of
-        {ok, #state{pn_app = PNSpace} = State1, CCState} ->
-            Frames = [{path_challenge, Data}, padding],
-            State = State1#state{cc_state = CCState},
-            case send_path_frames(Addr, Via, DCID, Frames, true, State) of
-                #state{pn_app = PNSpace} ->
-                    State1;
-                #state{mig = Mig} = State2 ->
-                    Sent = Path#path_state{challenge_count = 1, bytes_sent = 1200},
-                    amp_charge(1200, State2#state{
-                        mig = Mig#mig{
-                            old_path_validation = Sent,
-                            old_path_probe = {erlang:monotonic_time(millisecond), Sent}
-                        }
-                    })
-            end;
-        {blocked, State1} ->
-            State1;
+    Frames = [{path_challenge, Data}, padding],
+    case
+        hs_amp_allows(1200, State0) andalso send_path_frames(Addr, Via, DCID, Frames, true, State0)
+    of
         false ->
-            State0
+            State0;
+        #state{pn_app = PNSpace} ->
+            State0;
+        #state{mig = Mig} = State ->
+            Sent = Path#path_state{challenge_count = 1, bytes_sent = 1200},
+            amp_charge(1200, State#state{
+                mig = Mig#mig{
+                    old_path_validation = Sent,
+                    old_path_probe = {erlang:monotonic_time(millisecond), Sent}
+                }
+            })
     end;
 probe_old_path(State) ->
     State.
