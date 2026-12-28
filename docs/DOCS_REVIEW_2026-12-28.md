@@ -35,7 +35,7 @@ Only the documents that need work are listed. No document is missing.
 | Document | Verdict | Reason |
 |---|---|---|
 | `docs/CLIENT_GUIDE.md` | **update, pre-release** | "The ticket is offered only when..." names the server name, ALPN and cipher. Add: the connection verifies the server the same way as the one that got the ticket, and the server's certificate has not ended, with seven days at most. |
-| `docs/QUIC_DIST.md` | **update, pre-release** | The session resumption section says a ticket lasts as long as the server advertised. Add the end of the certificate and the seven days. |
+| `docs/QUIC_DIST.md`, `docs/features.md`, `README.md` | **update, pre-release** | They promise 0-RTT reconnection between nodes, which does not exist (section 8). In a pull request of its own. |
 | `CHANGELOG.md` | **update, pre-release** | Move the `verify_peer` entry from Fixed to Security, and say first who has to act: each node's certificate must name the host in its node name before the upgrade. |
 | `docs/MODULE_MAP.md` | **update, pre-release** | See section 7. |
 | `AGENTS.md` | **update, pre-release** | "Last checked" to 2026-12-28. No other change (section 6b). |
@@ -88,12 +88,11 @@ Measured with `xref` on `5963c736`:
   1,000 messages in the shared EUnit process: a client does not send a
   ticket to an owner that far behind. The full `rebar3 eunit` passes. The
   test should set `max_owner_queue => infinity`.
-- **`src/dist/quic_dist_tickets.erl` never reads a ticket's lifetime.**
-  `get_ticket_expiry` matches the ticket record by position, with the wrong size
-  and the wrong field, so every ticket is kept for seven days instead of the
-  24 hours the server advertises. It was already so in 3.4.0. After 24 hours
-  a node offers a ticket the server no longer takes. The fix is to match the
-  record itself, with a test. Primary problem: **code**. Question 5.
+- **Distribution does not resume sessions, though the docs say it does.**
+  Nothing stores a ticket in `quic_dist_tickets` or reads one when dialing:
+  the table is empty on both nodes after a connect and a reconnect. The
+  module also misreads a ticket's lifetime, which has no effect while it is
+  unused. Primary problem: **documentation**. Question 5.
 
 ## 11 and 12. Contributor workflows, diagrams
 
@@ -114,9 +113,9 @@ Adequate. Nothing new.
 4. Still open: renaming `docs/DEVELOPER_GUIDE.md`, the tshark note in
    `interop/README.md`, and `scripts/run_docker_dist_bench.sh`. The tshark
    crash came back twice in this round's interop runs.
-5. **Fix the ticket lifetime in `quic_dist_tickets` in this release?** It is
-   small, and until then `docs/QUIC_DIST.md` describes what should happen,
-   not what does.
+5. **Session resumption for distribution: build it, or drop
+   `quic_dist_tickets`?** For this release, correct the docs and the lifetime
+   in a pull request of their own.
 
 ## 14. Implementation order
 
