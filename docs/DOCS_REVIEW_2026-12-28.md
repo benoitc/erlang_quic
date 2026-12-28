@@ -2,12 +2,9 @@
 
 The pre-release items of section 14 are applied with this plan.
 
-Scope: `cfe1ec10`, which is `main` at `9cea1374` plus the fixes waiting on
-the advisory page. This plan gates the release that follows 3.4.0. It
-updates the review of 2026-12-12 (`DOCS_REVIEW_2026-12-12.md`); the next
-review should update this file instead of starting over.
-
-Keep this file off the public repository until those fixes are on `main`.
+Scope: `main` at `5963c736`. This plan gates the release that follows
+3.4.0. It updates the review of 2026-12-12 (`DOCS_REVIEW_2026-12-12.md`);
+the next review should update this file instead of starting over.
 
 ## What it found, in a few lines
 
@@ -23,7 +20,7 @@ docs-only:
 3. **`docs/MODULE_MAP.md`:** sizes, counts and one wrong statement.
 4. **`AGENTS.md`:** the "Last checked" date.
 
-One question blocks the release: the version (question 1).
+The version is settled: 3.5.0 (question 1).
 
 ## 1 to 3 and 6. Structure, starting point, concepts
 
@@ -54,7 +51,7 @@ the release audit does that.
 
 ## 7. Navigation: what `docs/MODULE_MAP.md` must say
 
-Measured with `xref` on `cfe1ec10`:
+Measured with `xref` on `5963c736`:
 
 | Module | Lines, map | Lines, now | Called by, map | Called by, now | Calls, map | Calls, now |
 |---|---:|---:|---:|---:|---:|---:|
@@ -104,7 +101,7 @@ Adequate. Nothing new.
 
 ## 13. Questions for the maintainer
 
-1. **Version: 3.5.0?** There is a new public function
+1. **Version: 3.5.0** (confirmed). There is a new public function
    (`quic:notify_stream_acked/2`), a new option (`datagram_filter`) and a
    new form of `address_validation`, so it is not a patch. Some setups must
    change before they upgrade: distribution with `verify_peer`, and servers
@@ -124,7 +121,7 @@ Adequate. Nothing new.
 
 ## 14. Implementation order
 
-1. **Pre-release, one pull request after the fixes are on `main`:** the four
+1. **Pre-release, one pull request:** the four
    gaps above, the test fix and this plan.
 2. **The release audit** on the resulting commit.
 3. **The release:** version bump, CHANGELOG section, tag, GitHub release.
