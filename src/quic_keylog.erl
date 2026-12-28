@@ -53,11 +53,23 @@ log(Label, ClientRandom, Secret) when
                 hex(Secret),
                 $\n
             ],
+            ok = create_private(Path),
             _ = file:write_file(Path, Line, [append]),
             ok
     end;
 log(_Label, _ClientRandom, _Secret) ->
     ok.
+
+%% A key log this module creates is readable by its owner only, whatever
+%% the umask. One that already exists keeps the mode it was given.
+create_private(Path) ->
+    case file:open(Path, [write, exclusive, raw]) of
+        {ok, Fd} ->
+            _ = file:change_mode(Path, 8#600),
+            file:close(Fd);
+        {error, _} ->
+            ok
+    end.
 
 label_text(client_handshake) -> ?CLIENT_HANDSHAKE;
 label_text(server_handshake) -> ?SERVER_HANDSHAKE;

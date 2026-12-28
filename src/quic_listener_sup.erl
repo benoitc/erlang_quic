@@ -92,7 +92,9 @@ init({Port, Sealed}) ->
         Name when is_atom(Name) ->
             %% Ignore errors in case registry isn't started (standalone listener_sup usage)
             try
-                quic_server_registry:register(Name, Self, Port, Opts)
+                %% The registry is read by any process and returned by
+                %% quic:get_server_info/1, so it gets no key or PSK.
+                quic_server_registry:register(Name, Self, Port, quic_redact:term(Opts))
             catch
                 _:_ -> ok
             end

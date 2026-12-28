@@ -22,8 +22,15 @@
     negotiate_alpn/2,
     extract_group_key/2,
     group_atom/1,
-    select_key_share_group/3
+    select_key_share_group/3,
+    default_sig_algs/0
 ]).
+
+%% @doc The signature schemes offered in signature_algorithms when the
+%% `signature_algs' option is not set.
+-spec default_sig_algs() -> [atom()].
+default_sig_algs() ->
+    [ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256, rsa_pkcs1_sha256, ed25519].
 
 %% @doc Server: select a cipher suite from the client's list.
 %%
@@ -79,9 +86,11 @@ find_known_psk([{Identity, _Age} | Rest], Idx, PskConfig) ->
         not_found -> find_known_psk(Rest, Idx + 1, PskConfig)
     end.
 
+%% An empty secret is no credential: anyone can compute its binder. The
+%% client refuses to offer one (quic_tls:psk_offer_from_external/1).
 lookup_psk_secret(Identity, #{psk_callback := Fn} = Config) when is_function(Fn, 1) ->
     case safe_callback(Fn, Identity) of
-        {ok, Secret} when is_binary(Secret) ->
+        {ok, Secret} when is_binary(Secret), byte_size(Secret) > 0 ->
             {ok, Secret};
         _ ->
             lookup_in_psk_map(Identity, Config)
@@ -91,7 +100,7 @@ lookup_psk_secret(Identity, Config) ->
 
 lookup_in_psk_map(Identity, #{psks := Map}) when is_map(Map) ->
     case maps:find(Identity, Map) of
-        {ok, Secret} when is_binary(Secret) -> {ok, Secret};
+        {ok, Secret} when is_binary(Secret), byte_size(Secret) > 0 -> {ok, Secret};
         _ -> not_found
     end;
 lookup_in_psk_map(_Identity, _) ->

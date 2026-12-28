@@ -14,8 +14,9 @@
 
 -include_lib("public_key/include/public_key.hrl").
 
+-export([verify_hostname/2]).
 -export([validate_server/4, validate_client/3, cacerts_from_file/1, resolve_cacerts/1]).
--export([requests_client_cert/1, check_client_auth/1, host_address/1, dns_name/1]).
+-export([not_after/1, requests_client_cert/1, check_client_auth/1, host_address/1, dns_name/1]).
 
 -define(MAX_PATH_LENGTH, 10).
 
@@ -26,6 +27,9 @@
 %% Paths validated before giving up. Each can cost a signature check per
 %% certificate.
 -define(MAX_VALIDATIONS, 32).
+
+%% 1970-01-01T00:00:00Z in gregorian seconds.
+-define(UNIX_EPOCH, 62167219200).
 
 %% @doc Validate a server's certificate chain and identity.
 %%
@@ -75,6 +79,27 @@ validate_client(Leaf, Intermediates, CaCerts) when is_binary(Leaf) ->
         {error, _} = Error -> Error
     end.
 
+%% @doc When a certificate's validity ends, in seconds of Unix time.
+-spec not_after(binary()) -> {ok, integer()} | error.
+not_after(Cert) ->
+    try
+        #'OTPCertificate'{tbsCertificate = #'OTPTBSCertificate'{validity = Validity}} =
+            public_key:pkix_decode_cert(Cert, otp),
+        {ok, unix_time(Validity#'Validity'.notAfter)}
+    catch
+        _:_ -> error
+    end.
+
+%% RFC 5280 Section 4.1.2.5: a two-digit year of 50 or more is in the
+%% 20th century.
+unix_time({utcTime, [Y1, Y2 | _] = Time}) when [Y1, Y2] >= "50" ->
+    unix_time({generalTime, "19" ++ Time});
+unix_time({utcTime, Time}) ->
+    unix_time({generalTime, "20" ++ Time});
+unix_time({generalTime, Time}) ->
+    {ok, [Y, Mo, D, H, Mi, S], "Z"} = io_lib:fread("~4d~2d~2d~2d~2d~2d", Time),
+    calendar:datetime_to_gregorian_seconds({{Y, Mo, D}, {H, Mi, S}}) - ?UNIX_EPOCH.
+
 %% @doc Whether a server with these options asks the client for a
 %% certificate: `verify' (`true' or `verify_peer') asks and accepts a
 %% client without one; `require_client_cert' asks and refuses one
@@ -86,10 +111,13 @@ requests_client_cert(Opts) ->
         {Verify, _} -> lists:member(Verify, [true, verify_peer])
     end.
 
-%% @doc Check, where a server starts, that a listener asking for client
-%% certificates has trust anchors to check them against. Without
-%% `cacerts' or `cacertfile' every client certificate would be checked
-%% against the OS store, so any publicly issued one would authenticate.
+%% @doc Check, where a server starts, the options that decide about client
+%% certificates. A value that is not one of those documented would ask for
+%% none, and so would `fail_if_no_peer_cert', which is `ssl''s name for
+%% `require_client_cert'. A listener asking for client certificates also
+%% needs trust anchors to check them against: without `cacerts' or
+%% `cacertfile' every client certificate would be checked against the OS
+%% store, so any publicly issued one would authenticate.
 -spec check_client_auth(map()) -> ok | {error, term()}.
 check_client_auth(Opts) ->
     Anchors =
@@ -97,10 +125,21 @@ check_client_auth(Opts) ->
             [_ | _] -> true;
             _ -> maps:get(cacertfile, Opts, undefined) =/= undefined
         end,
-    case {maps:get(require_client_cert, Opts, false), requests_client_cert(Opts), Anchors} of
-        {Require, _, _} when not is_boolean(Require) -> {error, {bad_option, require_client_cert}};
-        {_, true, false} -> {error, client_auth_needs_cacerts};
-        _ -> ok
+    Known = lists:member(
+        maps:get(verify, Opts, false), [true, false, verify_peer, verify_none, none]
+    ),
+    case {Opts, maps:get(fail_if_no_peer_cert, Opts, false)} of
+        {#{verify := _}, _} when not Known ->
+            {error, {bad_option, verify}};
+        {#{require_client_cert := Require}, _} when not is_boolean(Require) ->
+            {error, {bad_option, require_client_cert}};
+        {_, false} ->
+            case requests_client_cert(Opts) andalso not Anchors of
+                true -> {error, client_auth_needs_cacerts};
+                false -> ok
+            end;
+        {_, _} ->
+            {error, {bad_option, {fail_if_no_peer_cert, use_require_client_cert}}}
     end.
 
 %% @doc Turn a `cacertfile' option into the DER `cacerts' the rest of the
@@ -108,19 +147,20 @@ check_client_auth(Opts) ->
 %%
 %% Called once where a connection or server starts, so the file is read
 %% once and a bad path fails the call that named it. An explicit
-%% `cacerts' is what the caller already resolved, so it wins.
+%% `cacerts' is what the caller already resolved, so it wins; one set to
+%% `undefined' is no `cacerts' at all.
 -spec resolve_cacerts(map()) -> {ok, map()} | {error, term()}.
 resolve_cacerts(Opts) ->
-    case {maps:is_key(cacerts, Opts), maps:get(cacertfile, Opts, undefined)} of
-        {true, _} ->
+    case {maps:get(cacerts, Opts, undefined), maps:get(cacertfile, Opts, undefined)} of
+        {undefined, undefined} ->
             {ok, Opts};
-        {false, undefined} ->
-            {ok, Opts};
-        {false, File} ->
+        {undefined, File} ->
             case cacerts_from_file(File) of
                 {ok, Ders} -> {ok, Opts#{cacerts => Ders}};
                 {error, _} = Error -> Error
-            end
+            end;
+        {_CaCerts, _} ->
+            {ok, Opts}
     end.
 
 %% @doc Read trust anchors from a PEM file as DER.
@@ -202,11 +242,17 @@ path_cert(Der) ->
 %% head is the pairing the single-anchor lookup would have chosen (lets
 %% the server send extra or cross-signed certs above the cert that
 %% actually chains); the tail anchors lower in the served chain, or at a
-%% different trust anchor for the same cert.
+%% different trust anchor for the same cert. An anchor that is not a CA
+%% anchors only a path that is the anchor itself.
 candidate_anchorings([], _Anchors) ->
     [];
 candidate_anchorings([Cert | Rest] = SubPath, Anchors) ->
-    [{Anchor, SubPath} || Anchor <- Anchors, is_issuer(Cert, Anchor)] ++
+    [
+        {Anchor, SubPath}
+     || Anchor <- Anchors,
+        is_issuer(Cert, Anchor),
+        is_anchor_itself(SubPath, Anchor) orelse may_issue(Anchor)
+    ] ++
         candidate_anchorings(Rest, Anchors).
 
 %% The first anchoring that validates wins. Two failures say that the
@@ -280,6 +326,23 @@ is_issuer(#cert{otp = Cert}, #cert{otp = Anchor}) ->
 is_issuer(_Undecodable, _Anchor) ->
     false.
 
+is_anchor_itself([#cert{der = Der}], #cert{der = Der}) -> true;
+is_anchor_itself(_SubPath, _Anchor) -> false.
+
+%% RFC 5280 Sections 4.2.1.3 and 4.2.1.9: only a CA certificate, with
+%% keyCertSign when it has a Key Usage, signs certificates.
+may_issue(#cert{otp = Anchor}) ->
+    Extensions = extensions(Anchor),
+    case extension(?'id-ce-basicConstraints', Extensions) of
+        #'BasicConstraints'{cA = true} ->
+            case extension(?'id-ce-keyUsage', Extensions) of
+                none -> true;
+                Usage -> lists:member(keyCertSign, Usage)
+            end;
+        _ ->
+            false
+    end.
+
 %%====================================================================
 %% Key usage
 %%====================================================================
@@ -328,8 +391,9 @@ role_name(server) -> server_auth;
 role_name(client) -> client_auth.
 
 leaf_extensions(Leaf) ->
-    #'OTPCertificate'{tbsCertificate = #'OTPTBSCertificate'{extensions = Extensions}} =
-        public_key:pkix_decode_cert(Leaf, otp),
+    extensions(public_key:pkix_decode_cert(Leaf, otp)).
+
+extensions(#'OTPCertificate'{tbsCertificate = #'OTPTBSCertificate'{extensions = Extensions}}) ->
     case Extensions of
         asn1_NOVALUE -> [];
         _ -> Extensions
@@ -345,6 +409,10 @@ extension(Id, Extensions) ->
 %% Hostname validation
 %%====================================================================
 
+%% @doc Whether a certificate names a host (binary hostname or IP
+%% literal) in its subjectAltName, by the rules of RFC 9525.
+-spec verify_hostname(binary(), binary() | undefined) ->
+    ok | {error, {hostname_mismatch, binary()}}.
 verify_hostname(_Leaf, undefined) ->
     ok;
 verify_hostname(Leaf, ServerName) when is_binary(ServerName) ->

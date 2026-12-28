@@ -496,13 +496,32 @@ The input handler:
 | `cert` | binary | - | DER-encoded certificate (alternative to file) |
 | `key` | term | - | Private key term (alternative to file) |
 | `cacert` | binary \| [binary] | - | DER-encoded CA certificates (alternative to `cacert_file`) |
-| `verify` | atom | `verify_none` | `verify_peer`: each node presents its certificate and checks the other's against the CA and the host part of its node name. `verify_none`: no certificate check |
+| `verify` | atom | `verify_none` | `verify_peer`: each node presents its certificate and checks the other's against the CA and the host part of its node name, as described below this table. `verify_none`: no certificate check |
 
 The CA applies whichever way the certificate is given: `cacert` and
 `cacert_file` can each go with `cert`/`key` or `cert_file`/`key_file`,
 and when both are set both are trusted. With `verify_peer` a listener
 needs a CA: without one, it does not start and `listen` returns
 `{error, client_auth_needs_cacerts}`.
+
+The host part is checked against the DNS names and IP addresses in the
+certificate's subjectAltName, never its common name. The dialing node
+checks the certificate of the node it dials during the TLS handshake.
+The accepting node checks the dialing node's certificate when that node
+announces its name in the distribution handshake, and refuses it before
+it is marked pending or up; the refusal is logged at debug level as
+`dist_cert_host_mismatch`.
+
+A node that asks for a dynamic node name (`-name undefined`, and
+`erl -remsh` without a name flag) sends the host it wants in that name,
+and its certificate is checked against that host in the same way. Such
+a tool needs a certificate that names the host it runs on. `erl -remsh`
+without a name flag uses the short host name, so that is the name its
+certificate has to carry.
+
+A dialing node without a certificate is refused. On a listener that has
+a certificate, `verify_peer` and PSKs, that includes a node dialing
+with a PSK, since a PSK handshake carries no certificate.
 
 ### Boot Flags and Malformed Settings
 
@@ -591,6 +610,12 @@ is refused too. The mismatch is logged at debug level as
 On the client it checks that `Node` is the node being dialed, and
 `net_kernel:connect_node/1` returns `false` otherwise. Any other
 `{ok, Info}` admits the peer without the check.
+
+With `verify_peer` a node your callback named is held to that name and
+its certificate to the CA only: on the accepting side the name replaces
+the check of the certificate against the host part of the node name,
+so the callback can take the node name from any field of the
+certificate. Any other `{ok, Info}` leaves that check in place.
 
 On the server the callback runs in the dist controller, which owns the
 connection from the first packet; the acceptor is notified only once

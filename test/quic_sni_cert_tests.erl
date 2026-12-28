@@ -44,6 +44,22 @@ sni_callback_rejects_unknown_host_test() ->
         end
     end).
 
+%% A server presenting a certificate whose key it does not hold fails the
+%% CertificateVerify check even on a client that skips chain validation.
+cert_without_its_key_refused_without_verify_test() ->
+    with_two_certs(fun(C1, _K1, _C2, K2) ->
+        SniCb = sni_map_callback(#{<<"host1.test">> => {C1, K2}}),
+        Name = start_server(#{sni_callback => SniCb}),
+        try
+            ?assertEqual(
+                {error, {certificate_invalid, bad_signature}},
+                connect(Name, <<"host1.test">>)
+            )
+        after
+            stop(Name)
+        end
+    end).
+
 %%====================================================================
 %% Helpers
 %%====================================================================

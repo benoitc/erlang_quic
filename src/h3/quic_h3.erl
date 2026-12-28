@@ -357,6 +357,13 @@
     %% TLS (required)
     cert := binary(),
     key := term(),
+    %% Client certificates, as for quic:start_server/3: `verify' asks for one
+    %% and validates it, `require_client_cert' refuses a client without one.
+    %% Either needs `cacerts' or `cacertfile'.
+    verify => boolean() | verify_none | verify_peer,
+    require_client_cert => boolean(),
+    cacerts => [binary()],
+    cacertfile => file:filename_all(),
     %% Handler
     handler => fun((conn(), stream_id(), binary(), binary(), headers()) -> any()) | module(),
     %% HTTP/3 settings
@@ -1126,7 +1133,9 @@ build_server_quic_opts(Opts) ->
         stream_reset_final_size => true
     }),
     %% TLS options (required for server)
-    TlsOpts = maps:with([cert, key, cacerts, cacertfile], Opts),
+    %% quic:start_server/3 refuses fail_if_no_peer_cert.
+    ClientAuth = [verify, require_client_cert, fail_if_no_peer_cert],
+    TlsOpts = maps:with([cert, key, cacerts, cacertfile | ClientAuth], Opts),
     %% Custom QUIC options
     QuicOpts = maps:get(quic_opts, Opts, #{}),
     Merged = maps:merge(maps:merge(BaseOpts, TlsOpts), QuicOpts),

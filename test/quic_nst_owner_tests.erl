@@ -23,7 +23,23 @@ ticket_skips_an_owner_behind_test() ->
     ?assertEqual([], tickets(Owner)),
     ?assertMatch({ok, _}, quic_ticket:lookup_ticket(<<"example">>, (S#state.hs)#hs.ticket_store)).
 
+%% An external PSK authenticated the server, and no certificate was
+%% checked, so the ticket must not resume on a connection that checks one.
+ticket_of_a_psk_connection_is_unverified_test() ->
+    Psk = {<<"id">>, binary:copy(<<2>>, 32)},
+    ?assertEqual(unverified, verified_by(#{external_psk => Psk})),
+    ?assertEqual(system, verified_by(#{external_psk => undefined})).
+
+verified_by(#{external_psk := Psk}) ->
+    Owner = owner(0),
+    _ = receive_ticket(Owner, Psk),
+    [#session_ticket{verified_by = VerifiedBy}] = tickets(Owner),
+    VerifiedBy.
+
 receive_ticket(Owner) ->
+    receive_ticket(Owner, undefined).
+
+receive_ticket(Owner, Psk) ->
     Body = <<7200:32, 0:32, 4, "nonc", 4:16, "tick", 0:16>>,
     S0 = quic_connection_test_support:with_keys_and_socket(
         quic_connection_test_support:state_for_role(client)
@@ -33,7 +49,7 @@ receive_ticket(Owner) ->
         app, <<4, (byte_size(Body)):24, Body/binary>>, S0#state{
             owner = Owner,
             alpn = <<"h3">>,
-            cfg = Cfg#conn_cfg{max_owner_queue = 1},
+            cfg = Cfg#conn_cfg{max_owner_queue = 1, verify = true, external_psk = Psk},
             hs = HS#hs{
                 tls_state = handshake_complete,
                 server_name = <<"example">>,

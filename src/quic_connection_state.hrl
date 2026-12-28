@@ -390,6 +390,12 @@
     %% Peer certificate (received during TLS handshake)
     peer_cert :: binary() | undefined,
     peer_cert_chain = [] :: [binary()],
+    %% Until when the peer's authentication holds for the tickets of this
+    %% connection. Resuming takes it over from the ticket. In a full
+    %% handshake a client sets it when it checks the server's certificate,
+    %% since tickets can come at any later time; a server issues its ticket
+    %% as the handshake completes and leaves it undefined.
+    authenticated_until :: integer() | undefined,
     server_cert :: binary() | undefined,
     server_cert_chain = [] :: [binary()],
     server_private_key :: term() | undefined,
@@ -411,7 +417,8 @@
             identity_idx => non_neg_integer(),
             secret => binary(),
             mode => psk_dhe_ke | psk_ke,
-            source => external | ticket
+            source => external | ticket,
+            authenticated_until => integer()
         },
 
     %% 0-RTT / Early Data (RFC 9001 Section 4.6)

@@ -9,6 +9,7 @@
 -module(quic_dist_auth_gate_tests).
 
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("public_key/include/public_key.hrl").
 -include("quic_dist.hrl").
 
 %%====================================================================
@@ -194,6 +195,130 @@ claim_creates_no_atom({_, Name} = Claim) ->
     handshaking = wait_for_state(Ctrl, handshaking, 40),
     ?assertEqual(ok, quic_dist_controller:claim_node(Ctrl, Claim)),
     ?assertError(badarg, list_to_existing_atom(Name)),
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
+%%====================================================================
+%% Certificate against the host of the announced name (verify_peer)
+%%====================================================================
+
+%% A connection that answers `peercert' with Reply.
+cert_conn(Reply) ->
+    spawn(fun() -> cert_conn_loop(Reply) end).
+
+cert_conn_loop(Reply) ->
+    receive
+        {'$gen_call', From, peercert} ->
+            gen_statem:reply(From, Reply),
+            cert_conn_loop(Reply);
+        {'$gen_call', From, _Other} ->
+            gen_statem:reply(From, ok),
+            cert_conn_loop(Reply);
+        stop ->
+            ok;
+        _ ->
+            cert_conn_loop(Reply)
+    end.
+
+cert_with_san(Names) ->
+    Key = {key, {namedCurve, secp256r1}},
+    San = #'Extension'{extnID = ?'id-ce-subjectAltName', extnValue = Names, critical = false},
+    Extensions = [San || Names =/= []],
+    Conf = public_key:pkix_test_data(#{
+        root => [Key], peer => [Key, {extensions, Extensions}]
+    }),
+    proplists:get_value(cert, Conf).
+
+verifying_controller(Conn, Auth) ->
+    {ok, Ctrl} = quic_dist_controller:start_link(Conn, server, Auth, true),
+    Auth =:= undefined orelse (Ctrl ! {quic, Conn, {connected, #{}}}),
+    handshaking = wait_for_state(Ctrl, handshaking, 40),
+    Ctrl.
+
+claim_with_cert(PeerCert, Auth, Claim) ->
+    Conn = cert_conn(PeerCert),
+    Ctrl = verifying_controller(Conn, Auth),
+    MRef = erlang:monitor(process, Ctrl),
+    Reply = quic_dist_controller:claim_node(Ctrl, Claim),
+    Stopped =
+        case Reply of
+            ok ->
+                _ = quic_dist_controller:get_node(Ctrl),
+                gen_statem:stop(Ctrl),
+                running;
+            {error, _} ->
+                receive
+                    {'DOWN', MRef, process, Ctrl, Reason} -> {stopped, Reason}
+                after 2000 -> running
+                end
+        end,
+    Conn ! stop,
+    {Reply, Stopped}.
+
+claim_host_is_checked_against_cert_test_() ->
+    Ip = {ok, cert_with_san([{iPAddress, <<127, 0, 0, 1>>}])},
+    Dns = {ok, cert_with_san([{dNSName, "*.example.com"}])},
+    NoSan = {ok, cert_with_san([])},
+    Admitted = {ok, running},
+    Refused = fun(Claimed) -> {{error, {cert_host_mismatch, Claimed}}, {stopped, normal}} end,
+    Static = fun(Name) -> {static, Name} end,
+    [
+        {Title, ?_assertEqual(Expected, claim_with_cert(PeerCert, undefined, Claim))}
+     || {Title, Expected, PeerCert, Claim} <- [
+            {"IP address in the certificate", Admitted, Ip, Static("a@127.0.0.1")},
+            {"another IP address", Refused("a@127.0.0.2"), Ip, Static("a@127.0.0.2")},
+            {"host name in the certificate", Admitted, Dns, Static("a@N1.example.com")},
+            {"another host name", Refused("a@elsewhere.test"), Dns, Static("a@elsewhere.test")},
+            {"host name against an IP certificate", Refused("a@localhost"), Ip,
+                Static("a@localhost")},
+            {"certificate without subjectAltName", Refused("a@127.0.0.1"), NoSan,
+                Static("a@127.0.0.1")},
+            {"no certificate", Refused("a@127.0.0.1"), {error, no_peercert}, Static("a@127.0.0.1")},
+            {"connection not up", Refused("a@127.0.0.1"), {error, {invalid_state, handshaking}},
+                Static("a@127.0.0.1")},
+            {"two hosts", Refused("a@127.0.0.1@x"), Ip, Static("a@127.0.0.1@x")},
+            {"no host", Refused("127.0.0.1"), Ip, Static("127.0.0.1")},
+            {"no name", Refused("@127.0.0.1"), Ip, Static("@127.0.0.1")},
+            {"malformed", Refused(malformed), Ip, malformed},
+            {"dynamic name on a host in the certificate", Admitted, Ip, {dynamic, "127.0.0.1"}},
+            {"dynamic name on another host", Refused({dynamic, "elsewhere.test"}), Ip,
+                {dynamic, "elsewhere.test"}},
+            {"dynamic name without a certificate", Refused({dynamic, "127.0.0.1"}),
+                {error, no_peercert}, {dynamic, "127.0.0.1"}},
+            {"dynamic name with a node part", Refused({dynamic, "a@127.0.0.1"}), Ip,
+                {dynamic, "a@127.0.0.1"}},
+            {"dynamic name without a host", Refused({dynamic, ""}), Ip, {dynamic, ""}}
+        ]
+    ].
+
+%% A node the callback named is held to that name, not to the
+%% certificate; a callback that names none leaves the certificate check.
+claim_with_cert_and_callback_test_() ->
+    Dns = {ok, cert_with_san([{dNSName, "elsewhere.test"}])},
+    Named = {fun(_C, _Side, _T) -> {ok, {authenticated_node, 'a@127.0.0.1'}} end, 5000},
+    Unnamed = {fun(_C, _Side, _T) -> {ok, anything} end, 5000},
+    [
+        ?_assertEqual({ok, running}, claim_with_cert(Dns, Named, {static, "a@127.0.0.1"})),
+        ?_assertEqual(
+            {
+                {error, {auth_identity_mismatch, 'a@127.0.0.1', "a@elsewhere.test"}},
+                {stopped, normal}
+            },
+            claim_with_cert(Dns, Named, {static, "a@elsewhere.test"})
+        ),
+        ?_assertEqual(
+            {{error, {cert_host_mismatch, "a@127.0.0.1"}}, {stopped, normal}},
+            claim_with_cert(Dns, Unnamed, {static, "a@127.0.0.1"})
+        ),
+        ?_assertEqual({ok, running}, claim_with_cert(Dns, Unnamed, {static, "a@elsewhere.test"}))
+    ].
+
+%% Without verify_peer no certificate is asked for and none is looked at.
+claim_without_verify_ignores_cert_test() ->
+    Conn = cert_conn({error, no_peercert}),
+    {ok, Ctrl} = quic_dist_controller:start_link(Conn, server, undefined),
+    handshaking = wait_for_state(Ctrl, handshaking, 40),
+    ?assertEqual(ok, quic_dist_controller:claim_node(Ctrl, {static, "a@127.0.0.1"})),
     gen_statem:stop(Ctrl),
     Conn ! stop.
 

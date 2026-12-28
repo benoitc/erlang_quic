@@ -1310,12 +1310,19 @@ init_client_state(Host, Opts, Owner, SCID, DCID, RemoteAddr, Sock, LocalAddr) ->
     LossState = quic_loss:new(),
 
     %% A ticket is offered only to the server, ALPN and hash it was
-    %% issued for (RFC 9846 Section 4.7.1).
-    SessionTicket = offered_ticket(
-        upgrade_ticket(maps:get(session_ticket, Opts, undefined)),
-        ServerName,
-        AlpnList,
-        maps:get(ciphers, Opts, default_cipher_preference())
+    %% issued for (RFC 9846 Section 4.7.1), and only under the
+    %% verification it was issued under.
+    Ciphers = maps:get(ciphers, Opts, default_cipher_preference()),
+    SessionTicket = ticket_for_ciphers(
+        offered_ticket(
+            ticket_for_trust(
+                upgrade_ticket(maps:get(session_ticket, Opts, undefined)), ticket_trust(Opts)
+            ),
+            ServerName,
+            AlpnList,
+            Ciphers
+        ),
+        Ciphers
     ),
 
     %% Extract external PSK (RFC 9846 §4.3.11). Mutually exclusive
@@ -3088,24 +3095,66 @@ offered_ticket(Ticket, ServerName, AlpnList, Ciphers) ->
     end.
 
 %% RFC 9846 Section 4.7.1: the same server name, an offered ALPN and an
-%% offered suite with the ticket's hash.
+%% offered suite with the ticket's hash, while the server's authentication
+%% holds.
 -spec resumable(term(), binary(), [binary()], [atom()]) -> boolean().
 resumable(
-    #session_ticket{server_name = ServerName, alpn = Alpn, cipher = Cipher},
+    #session_ticket{server_name = ServerName, alpn = Alpn, cipher = Cipher} = Ticket,
     ServerName,
     AlpnList,
     Ciphers
 ) ->
     Hash = quic_crypto:cipher_to_hash(Cipher),
-    ((Alpn =:= undefined) orelse lists:member(Alpn, AlpnList)) andalso
+    quic_ticket:is_authenticated(Ticket) andalso
+        ((Alpn =:= undefined) orelse lists:member(Alpn, AlpnList)) andalso
         lists:any(fun(C) -> quic_crypto:cipher_to_hash(C) =:= Hash end, Ciphers);
 resumable(_Ticket, _ServerName, _AlpnList, _Ciphers) ->
     false.
 
-%% A ticket stored before tickets kept transport parameters.
+%% 0-RTT data is protected with the cipher of the connection that got
+%% the ticket. When that cipher is no longer one this connection
+%% allows, the ticket still resumes, under a suite of the same hash,
+%% but carries no early data.
+ticket_for_ciphers(#session_ticket{cipher = Cipher} = Ticket, Ciphers) ->
+    case lists:member(Cipher, Ciphers) of
+        true -> Ticket;
+        false -> Ticket#session_ticket{max_early_data = 0}
+    end;
+ticket_for_ciphers(undefined, _Ciphers) ->
+    undefined.
+
+%% A resumed handshake carries no certificate, so a ticket stands in
+%% for the authentication of the connection that got it. When the
+%% server is to be verified, it is offered only under the same trust
+%% anchors.
+ticket_for_trust(#session_ticket{} = Ticket, unverified) ->
+    Ticket;
+ticket_for_trust(#session_ticket{verified_by = Trust} = Ticket, Trust) ->
+    Ticket;
+ticket_for_trust(_Ticket, _Trust) ->
+    undefined.
+
+%% What a connection with these options checks the server against, as
+%% recorded in the tickets it receives.
+ticket_trust(Opts) ->
+    case normalize_verify(maps:get(verify, Opts, true)) of
+        false -> unverified;
+        true -> trust_digest(maps:get(cacerts, Opts, undefined))
+    end.
+
+trust_digest(undefined) -> system;
+trust_digest(CaCerts) -> crypto:hash(sha256, term_to_binary(lists:usort(CaCerts))).
+
+connection_trust(#state{cfg = #conn_cfg{verify = false}}) -> unverified;
+%% An external PSK authenticated the server, not a certificate.
+connection_trust(#state{cfg = #conn_cfg{external_psk = Psk}}) when Psk =/= undefined -> unverified;
+connection_trust(#state{cfg = #conn_cfg{cacerts = CaCerts}}) -> trust_digest(CaCerts).
+
+%% A ticket stored before the record got its last fields.
 upgrade_ticket(Ticket) when is_tuple(Ticket), element(1, Ticket) =:= session_ticket ->
-    case tuple_size(Ticket) =:= record_info(size, session_ticket) - 1 of
-        true -> erlang:append_element(Ticket, undefined);
+    Missing = record_info(size, session_ticket) - tuple_size(Ticket),
+    case Missing >= 1 andalso Missing =< 4 of
+        true -> list_to_tuple(tuple_to_list(Ticket) ++ lists:duplicate(Missing, undefined));
         false -> Ticket
     end;
 upgrade_ticket(Ticket) ->
@@ -3172,12 +3221,14 @@ resume_ticket(
     end.
 
 %% A ticket resumes in psk_dhe_ke only, so the client has to allow that
-%% mode (RFC 9846 Section 4.3.9).
+%% mode (RFC 9846 Section 4.3.9), and only while the authentication it
+%% stands in for holds (Section 4.7.1).
 ticket_matches(
-    #session_ticket{server_name = SNI, alpn = ALPN, cipher = Issued}, Cipher, Info, State
+    #session_ticket{server_name = SNI, alpn = ALPN, cipher = Issued} = Ticket, Cipher, Info, State
 ) ->
     ClientALPN = maps:get(alpn_protocols, Info, []),
-    lists:member(psk_dhe_ke, maps:get(psk_key_exchange_modes, Info, [])) andalso
+    quic_ticket:is_authenticated(Ticket) andalso
+        lists:member(psk_dhe_ke, maps:get(psk_key_exchange_modes, Info, [])) andalso
         (SNI =:= sni_or_empty(maps:get(server_name, Info, undefined))) andalso
         (ALPN =:=
             quic_tls_negotiation:negotiate_alpn(ClientALPN, (State#state.cfg)#conn_cfg.alpn_list)) andalso
@@ -3191,7 +3242,7 @@ check_resumption_binder(Identity, Ticket, Binder, Cipher, {Prefix, Msg}, Info, T
     case quic_tls:verify_resumption_binder(PSK, Cipher, Prefix, Msg, Binders, Binder) of
         true ->
             case quic_ticket:take_issued(Tab, Identity) of
-                {ok, _} -> {ok, PSK, ResumptionSecret};
+                {ok, _} -> {ok, PSK, Ticket};
                 error -> error
             end;
         false ->
@@ -3254,7 +3305,12 @@ validate_client_psk_selection(
             %% Single-identity resumption offer: index 0 is the only valid
             %% choice. Re-derive the PSK the binder/early secret used.
             PSK = quic_ticket:derive_psk(Ticket#session_ticket.resumption_secret, Ticket),
-            {ok, #{identity => Ticket#session_ticket.ticket, secret => PSK, mode => psk_dhe_ke}};
+            {ok, #{
+                identity => Ticket#session_ticket.ticket,
+                secret => PSK,
+                mode => psk_dhe_ke,
+                authenticated_until => quic_ticket:authenticated_until(Ticket)
+            }};
         _ ->
             {error, illegal_parameter}
     end;
@@ -3273,6 +3329,9 @@ validate_client_psk_selection(0, Mode, Identity, Secret, Modes) ->
     end;
 validate_client_psk_selection(_Idx, _Mode, _Identity, _Secret, _Modes) ->
     {error, illegal_parameter}.
+
+psk_authenticated_until(#{authenticated_until := Until}) -> Until;
+psk_authenticated_until(_ExternalPskOrNone) -> undefined.
 
 %% @private
 %% Notify the connection owner of a handshake failure so quic:connect/4
@@ -3814,7 +3873,9 @@ send_new_session_ticket(
         hs = #hs{
             resumption_secret = ResumptionSecret,
             server_name = ServerName,
-            max_early_data = MaxEarlyData
+            max_early_data = MaxEarlyData,
+            peer_cert = PeerCert,
+            authenticated_until = Resumed
         }
     } = State
 ) ->
@@ -3823,7 +3884,7 @@ send_new_session_ticket(
     Cipher = ClientAppKeys#crypto_keys.cipher,
 
     %% Create a session ticket
-    Ticket = quic_ticket:create_ticket(
+    Ticket0 = quic_ticket:create_ticket(
         case ServerName of
             undefined -> <<"">>;
             Name -> Name
@@ -3834,8 +3895,21 @@ send_new_session_ticket(
         ALPN
     ),
 
-    quic_ticket:store_issued(TicketTable, Ticket),
+    %% A ticket issued on a resumed connection ends when the first one did.
+    Until =
+        case Resumed of
+            undefined -> quic_ticket:authentication_end(PeerCert);
+            _ -> Resumed
+        end,
+    case quic_ticket:bind_authentication(Ticket0, Until, PeerCert) of
+        {ok, Ticket} ->
+            quic_ticket:store_issued(TicketTable, Ticket),
+            send_new_session_ticket_message(Ticket, State);
+        expired ->
+            State
+    end.
 
+send_new_session_ticket_message(Ticket, State) ->
     %% Build NewSessionTicket TLS message
     TicketMsg = quic_ticket:build_new_session_ticket(Ticket),
 
@@ -8356,7 +8430,7 @@ process_tls_message(
             ),
             %% Server's order, steered to SHA-256 by a known external PSK.
             #conn_cfg{cipher_preference = CipherPref, psk_config = PskConfig} = State#state.cfg,
-            KnownPsk = quic_tls_negotiation:known_external_psk(ClientHelloInfo, PskConfig),
+            KnownPsk = offered_external_psk(ClientHelloInfo, PskConfig, State),
             Cipher = quic_tls_negotiation:select_cipher(
                 CipherSuites, CipherPref, external_psk_hash(KnownPsk)
             ),
@@ -8543,7 +8617,8 @@ process_tls_message(
                             server_hs_secret = ServerHsSecret,
                             handshake_keys = {ClientHsKeys, ServerHsKeys},
                             negotiated_group = (State#state.hs)#hs.tls_group,
-                            selected_psk = ClientSelectedPsk
+                            selected_psk = ClientSelectedPsk,
+                            authenticated_until = psk_authenticated_until(ClientSelectedPsk)
                         }
                     },
                     send_initial_ack(State1)
@@ -8632,8 +8707,13 @@ process_tls_message(
     #state{cfg = #conn_cfg{role = client}, hs = #hs{tls_state = ?TLS_AWAITING_CERT_VERIFY}} = State
 ) ->
     case quic_tls:parse_certificate_verify(Body) of
-        {ok, #{algorithm := Alg}} -> server_certificate_verify(Alg, Body, OriginalMsg, State);
-        {error, Reason} -> refuse_message(Reason, State)
+        {ok, #{algorithm := Alg}} ->
+            case cert_verify_scheme_offered(Alg, State) of
+                true -> server_certificate_verify(Alg, Body, OriginalMsg, State);
+                false -> unoffered_signature_scheme(Alg, State)
+            end;
+        {error, Reason} ->
+            refuse_message(Reason, State)
     end;
 %% Client receives server's Finished
 process_tls_message(
@@ -8913,7 +8993,9 @@ process_tls_message(
                 received_at = erlang:system_time(second),
                 cipher = Cipher,
                 alpn = ALPN,
-                transport_params = remembered_transport_params(State#state.transport_params)
+                transport_params = remembered_transport_params(State#state.transport_params),
+                verified_by = connection_trust(State),
+                authenticated_until = (State#state.hs)#hs.authenticated_until
             },
 
             %% Store ticket
@@ -9041,8 +9123,11 @@ process_tls_message(
     case quic_tls:parse_certificate_verify(Body) of
         {error, Reason} ->
             refuse_message(Reason, State);
-        {ok, _} ->
-            case quic_tls:verify_certificate_verify(Body, PeerCert, TranscriptHash, client) of
+        {ok, #{algorithm := Alg}} ->
+            case
+                cert_verify_scheme_offered(Alg, State) andalso
+                    quic_tls:verify_certificate_verify(Body, PeerCert, TranscriptHash, client)
+            of
                 true ->
                     Transcript = <<
                         ((State#state.hs)#hs.tls_transcript)/binary, OriginalMsg/binary
@@ -9095,6 +9180,19 @@ server_certificate(Certs, Transcript, State) ->
             State1
     end.
 
+%% RFC 9846 Section 4.5.2: the scheme of a CertificateVerify is one the
+%% receiver offered in signature_algorithms: the configured list, or
+%% the default when none is configured.
+cert_verify_scheme_offered(Alg, #state{cfg = #conn_cfg{tls_sig_algs = undefined}}) ->
+    lists:member(code_to_sig_alg(Alg), quic_tls_negotiation:default_sig_algs());
+cert_verify_scheme_offered(Alg, #state{cfg = #conn_cfg{tls_sig_algs = SigAlgs}}) ->
+    lists:member(code_to_sig_alg(Alg), SigAlgs).
+
+unoffered_signature_scheme(Alg, State) ->
+    ?LOG_ERROR(#{what => cert_verify_scheme_not_offered, scheme => Alg}, ?QUIC_LOG_META),
+    notify_owner({error, {tls_alert, illegal_parameter}}, State),
+    send_tls_alert(?TLS_ALERT_ILLEGAL_PARAMETER, State).
+
 %% Client: the server's CertificateVerify, decoded, signed with Alg.
 server_certificate_verify(Alg, Body, OriginalMsg, State) ->
     %% The signature is over the transcript up to and including
@@ -9103,19 +9201,21 @@ server_certificate_verify(Alg, Body, OriginalMsg, State) ->
     Cipher = ClientHsKeys#crypto_keys.cipher,
     TranscriptHash = quic_crypto:transcript_hash(Cipher, (State#state.hs)#hs.tls_transcript),
     Transcript = <<((State#state.hs)#hs.tls_transcript)/binary, OriginalMsg/binary>>,
+    %% Without `verify' the certificate's validity is not looked at.
+    CheckedCert =
+        case (State#state.cfg)#conn_cfg.verify of
+            true -> (State#state.hs)#hs.peer_cert;
+            false -> undefined
+        end,
     Advance = State#state{
         hs = (State#state.hs)#hs{
             tls_state = ?TLS_AWAITING_FINISHED,
             tls_transcript = Transcript,
+            authenticated_until = quic_ticket:authentication_end(CheckedCert),
             negotiated_scheme = code_to_sig_alg(Alg)
         }
     },
-    case (State#state.cfg)#conn_cfg.verify of
-        false ->
-            Advance;
-        true ->
-            verify_server_authentication(Body, TranscriptHash, Advance, State)
-    end.
+    verify_server_authentication(Body, TranscriptHash, Advance, State).
 
 %% A handshake message the parser refused, answered with the alert it
 %% names; anything that does not decode is a decode_error (RFC 9846
@@ -9135,6 +9235,16 @@ parse_alert({duplicate_extension, _}) -> {?TLS_ALERT_ILLEGAL_PARAMETER, illegal_
 parse_alert(psk_not_last) -> {?TLS_ALERT_ILLEGAL_PARAMETER, illegal_parameter};
 parse_alert(missing_extension) -> {?TLS_ALERT_MISSING_EXTENSION, missing_extension};
 parse_alert(_) -> {?TLS_ALERT_DECODE_ERROR, decode_error}.
+
+%% A PSK handshake has no client certificate (RFC 9846 Section 4.4.2),
+%% so a listener that requires one takes no external PSK: it answers
+%% with a full handshake that asks for the certificate.
+offered_external_psk(_ClientHelloInfo, _PskConfig, #state{
+    cfg = #conn_cfg{require_client_cert = true}
+}) ->
+    none;
+offered_external_psk(ClientHelloInfo, PskConfig, _State) ->
+    quic_tls_negotiation:known_external_psk(ClientHelloInfo, PskConfig).
 
 %% External PSKs are SHA-256 (RFC 9846 §4.3.11).
 external_psk_hash({ok, _KnownPsk}) -> sha256;
@@ -9216,7 +9326,7 @@ do_server_client_hello_cont(
 
     %% Derive early secret. External-PSK selection wins over
     %% resumption-PSK, which wins over the standard zero-PSK path.
-    {EarlyKeys, EarlySecret, SelectedPsk} =
+    {EarlyKeys, EarlySecret, SelectedPsk, ResumedTicket} =
         case ExternalPskResult of
             {ok, #{secret := PSKSecret, mode := Mode} = Sel} ->
                 Selected = #{
@@ -9229,7 +9339,8 @@ do_server_client_hello_cont(
                 {
                     undefined,
                     quic_crypto:derive_early_secret(Cipher, PSKSecret),
-                    Selected
+                    Selected,
+                    undefined
                 };
             none ->
                 case PSKInfo of
@@ -9244,7 +9355,7 @@ do_server_client_hello_cont(
                                 State
                             )
                         of
-                            {ok, PSK, ResumptionSecret} ->
+                            {ok, PSK, Ticket} ->
                                 ES = quic_crypto:derive_early_secret(Cipher, PSK),
                                 %% The ticket's PSK carries the whole
                                 %% handshake (psk_dhe_ke), so the cert
@@ -9280,11 +9391,11 @@ do_server_client_hello_cont(
                                                 hp = HP,
                                                 cipher = Cipher
                                             },
-                                            {EKeys, ResumptionSecret};
+                                            {EKeys, Ticket#session_ticket.resumption_secret};
                                         false ->
                                             undefined
                                     end,
-                                {EK, ES, Selected};
+                                {EK, ES, Selected, Ticket};
                             bad_binder ->
                                 ?LOG_DEBUG(
                                     #{what => resumption_psk_binder_failed},
@@ -9295,10 +9406,11 @@ do_server_client_hello_cont(
                                 %% Unknown or expired ticket: fall back to a
                                 %% full handshake (RFC 9846 §4.3.11).
                                 {undefined, quic_crypto:derive_early_secret(Cipher, ZeroPSK),
-                                    undefined}
+                                    undefined, undefined}
                         end;
                     _ ->
-                        {undefined, quic_crypto:derive_early_secret(Cipher, ZeroPSK), undefined}
+                        {undefined, quic_crypto:derive_early_secret(Cipher, ZeroPSK), undefined,
+                            undefined}
                 end;
             {error, bad_binder} ->
                 %% Bail out via exit/1; the handler returning
@@ -9310,6 +9422,19 @@ do_server_client_hello_cont(
                     ?QUIC_LOG_META
                 ),
                 alert_and_exit(?TLS_ALERT_DECRYPT_ERROR, State, decrypt_error)
+        end,
+
+    %% A resumed client sends no certificate: it is still the one that
+    %% authenticated when the first ticket was issued.
+    {ResumedCert, ResumedUntil} =
+        case ResumedTicket of
+            undefined ->
+                {undefined, undefined};
+            _ ->
+                {
+                    ResumedTicket#session_ticket.peer_cert,
+                    quic_ticket:authenticated_until(ResumedTicket)
+                }
         end,
 
     %% Server side of the key exchange for the negotiated group: an
@@ -9410,6 +9535,8 @@ do_server_client_hello_cont(
             handshake_keys = {ClientHsKeys, ServerHsKeys},
             early_keys = EarlyKeys,
             early_data_accepted = (EarlyKeys =/= undefined andalso WantsEarlyData),
+            peer_cert = ResumedCert,
+            authenticated_until = ResumedUntil,
             selected_psk = SelectedPsk
         }
     },
@@ -14372,40 +14499,44 @@ normalize_verify(none) -> false;
 normalize_verify(_) -> true.
 
 %% Verify the server's authentication: the CertificateVerify signature
-%% (proof of leaf private-key possession), then the certificate chain
-%% and the hostname. `Advance' is the post-message state to return when
-%% authentication succeeds; on failure we close from `State' so the
-%% catch-all ignores the trailing Finished.
+%% (proof of leaf private-key possession, RFC 9846 Section 4.5.2) always,
+%% then, when `verify' is set, the certificate chain and the hostname.
+%% `Advance' is the post-message state to return when authentication
+%% succeeds; on failure we close from `State' so the catch-all ignores
+%% the trailing Finished.
 verify_server_authentication(Body, TranscriptHash, Advance, State) ->
     PeerCert = (State#state.hs)#hs.peer_cert,
     case quic_tls:verify_certificate_verify(Body, PeerCert, TranscriptHash, server) of
         true ->
-            case
-                quic_cert:validate_server(
-                    PeerCert,
-                    (State#state.hs)#hs.peer_cert_chain,
-                    (State#state.cfg)#conn_cfg.cacerts,
-                    (State#state.hs)#hs.server_name
-                )
-            of
-                ok ->
-                    Advance;
-                {error, Reason} ->
-                    ?LOG_DEBUG(
-                        #{what => server_cert_invalid, reason => Reason}, ?QUIC_LOG_META
-                    ),
-                    notify_owner({error, {certificate_invalid, Reason}}, State),
-                    %% Synchronous close event so callers waiting on
-                    %% `{closed, _}' fail fast, not after the alert
-                    %% round-trips through the state machine.
-                    notify_owner({closed, {certificate_invalid, Reason}}, State),
-                    send_tls_alert(cert_alert_code(Reason), State)
-            end;
+            verify_server_certificate(PeerCert, Advance, State);
         false ->
             ?LOG_DEBUG(#{what => server_cert_verify_failed}, ?QUIC_LOG_META),
             notify_owner({error, {certificate_invalid, bad_signature}}, State),
             notify_owner({closed, {certificate_invalid, bad_signature}}, State),
             send_tls_alert(?TLS_ALERT_DECRYPT_ERROR, State)
+    end.
+
+verify_server_certificate(_PeerCert, Advance, #state{cfg = #conn_cfg{verify = false}}) ->
+    Advance;
+verify_server_certificate(PeerCert, Advance, State) ->
+    case
+        quic_cert:validate_server(
+            PeerCert,
+            (State#state.hs)#hs.peer_cert_chain,
+            (State#state.cfg)#conn_cfg.cacerts,
+            (State#state.hs)#hs.server_name
+        )
+    of
+        ok ->
+            Advance;
+        {error, Reason} ->
+            ?LOG_DEBUG(#{what => server_cert_invalid, reason => Reason}, ?QUIC_LOG_META),
+            notify_owner({error, {certificate_invalid, Reason}}, State),
+            %% Synchronous close event so callers waiting on
+            %% `{closed, _}' fail fast, not after the alert
+            %% round-trips through the state machine.
+            notify_owner({closed, {certificate_invalid, Reason}}, State),
+            send_tls_alert(cert_alert_code(Reason), State)
     end.
 
 %% Reject a client certificate (mutual TLS) the way verify_server_authentication

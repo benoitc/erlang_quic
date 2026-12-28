@@ -21,6 +21,7 @@
 
 %% Used by quic_interop_server_batch_SUITE.
 -export([spawn_handler/4]).
+-export([read_www_file/2]).
 
 %% Suppress dialyzer warnings for escript functions that call halt()
 -dialyzer({nowarn_function, [main/1, run_server/4]}).
@@ -144,8 +145,7 @@ serve_h3_request(Conn, StreamId, Path, WwwDir) ->
             <<"/", Rest/binary>> -> Rest;
             _ -> Path
         end,
-    FilePath = filename:join(WwwDir, binary_to_list(CleanPath)),
-    case file:read_file(FilePath) of
+    case read_www_file(WwwDir, binary_to_list(CleanPath)) of
         {ok, Content} ->
             io:format("h3: 200 ~s (~p bytes)~n", [Path, byte_size(Content)]),
             quic_h3:respond(Conn, StreamId, 200, [], Content);
@@ -381,9 +381,8 @@ serve_request(Conn, StreamId, Data, WwwDir, TestCase) ->
             end,
 
             %% Serve file
-            FilePath = filename:join(WwwDir, Path),
-            io:format("Reading file: ~p~n", [FilePath]),
-            case file:read_file(FilePath) of
+            io:format("Reading file: ~p~n", [Path]),
+            case read_www_file(WwwDir, Path) of
                 {ok, Content} ->
                     io:format("Sending ~p bytes on stream ~p~n", [byte_size(Content), StreamId]),
                     Content;
@@ -394,6 +393,13 @@ serve_request(Conn, StreamId, Data, WwwDir, TestCase) ->
         error ->
             io:format("Parse error, sending 400~n"),
             <<"400 Bad Request">>
+    end.
+
+-spec read_www_file(file:name_all(), file:name_all()) -> {ok, binary()} | {error, term()}.
+read_www_file(WwwDir, Path) ->
+    case filelib:safe_relative_path(Path, WwwDir) of
+        unsafe -> {error, eacces};
+        Safe -> file:read_file(filename:join(WwwDir, Safe))
     end.
 
 parse_request(Data) ->

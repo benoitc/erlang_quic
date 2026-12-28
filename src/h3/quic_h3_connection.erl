@@ -800,10 +800,36 @@ clean_stop(_) -> false.
 code_change(_OldVsn, StateName, State, _Extra) ->
     {ok, StateName, State}.
 
-%% Crash reports and sys:get_status/1 show no key, secret or PSK.
+%% Crash reports and sys:get_status/1 show no key, secret or PSK, and
+%% nothing the application sent or received: field values, paths and
+%% body data appear as their size.
 -spec format_status(gen_statem:format_status()) -> gen_statem:format_status().
 format_status(Status) ->
-    quic_redact:status(Status, [data, queue, postponed, log]).
+    Keys = [data, queue, postponed, log],
+    quic_redact:status(
+        maps:map(
+            fun(K, V) ->
+                case lists:member(K, Keys) of
+                    true -> sizes(V);
+                    false -> V
+                end
+            end,
+            Status
+        ),
+        Keys
+    ).
+
+%% Every binary in a term replaced by its size.
+sizes(B) when is_binary(B) ->
+    {bytes, byte_size(B)};
+sizes([H | T]) ->
+    [sizes(H) | sizes(T)];
+sizes(T) when is_tuple(T) ->
+    list_to_tuple([sizes(E) || E <- tuple_to_list(T)]);
+sizes(M) when is_map(M) ->
+    maps:from_list([{sizes(K), sizes(V)} || K := V <- M]);
+sizes(Other) ->
+    Other.
 
 %%====================================================================
 %% State: bootstrapping

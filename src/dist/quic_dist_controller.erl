@@ -55,6 +55,7 @@
 -export([
     start_link/2,
     start_link/3,
+    start_link/4,
     adopt_owner_events/2,
     send/2,
     recv/3,
@@ -191,7 +192,10 @@
     auth = undefined :: undefined | {quic_dist:auth_callback(), timeout()},
     %% Node the auth callback authenticated (server role); the peer's
     %% dist name must match it.
-    auth_node = undefined :: node() | undefined
+    auth_node = undefined :: node() | undefined,
+    %% Server role under verify_peer: the peer's certificate must name
+    %% the host part of its dist name.
+    verify_host = false :: boolean()
 }).
 
 %%====================================================================
@@ -215,8 +219,20 @@ start_link(Conn, Role) ->
     Auth :: undefined | {quic_dist:auth_callback(), timeout()}
 ) ->
     {ok, pid()} | {error, term()}.
-start_link(Conn, Role, Auth) when Role =:= client; Role =:= server ->
-    gen_statem:start_link(?MODULE, {Conn, Role, Auth}, []).
+start_link(Conn, Role, Auth) ->
+    start_link(Conn, Role, Auth, false).
+
+%% @doc Start a controller that, with `VerifyHost', also holds a peer it
+%% accepts to a certificate naming the host part of its node name.
+-spec start_link(
+    Conn :: pid(),
+    Role :: client | server,
+    Auth :: undefined | {quic_dist:auth_callback(), timeout()},
+    VerifyHost :: boolean()
+) ->
+    {ok, pid()} | {error, term()}.
+start_link(Conn, Role, Auth, VerifyHost) when Role =:= client; Role =:= server ->
+    gen_statem:start_link(?MODULE, {Conn, Role, Auth, VerifyHost}, []).
 
 %% @doc Hand QUIC events buffered by a previous owner to a controller.
 %%
@@ -317,11 +333,13 @@ set_node(Controller, Node) ->
 %% @doc Record the node name the peer announced in the dist handshake,
 %% as read by `quic_dist_auth:peer_name/1'. When the auth callback
 %% authenticated a node, any other name stops the controller, closing
-%% the connection, and is returned as an error.
+%% the connection, and is returned as an error. So is, under
+%% `verify_peer' and with no node authenticated, a name, or a request
+%% for a dynamic name, with a host the peer's certificate does not name.
 -spec claim_node(
     Controller :: pid(),
     Claim :: {static, string()} | {dynamic, string()} | malformed
-) -> ok | {error, {auth_identity_mismatch, node(), term()}}.
+) -> ok | {error, {auth_identity_mismatch, node(), term()} | {cert_host_mismatch, term()}}.
 claim_node(Controller, Claim) ->
     gen_statem:call(Controller, {claim_node, Claim}).
 
@@ -435,7 +453,7 @@ callback_mode() ->
 %% which the connection still delivers to a process that has stopped
 %% reading. Swapping in `init/1' makes the setup process's drain final.
 %% The forward cannot reorder dist data: we open stream 0 after the swap.
-init({Conn, client, _Auth}) ->
+init({Conn, client, _Auth, _VerifyHost}) ->
     case quic:set_owner_sync(Conn, self()) of
         ok ->
             State = init_backpressure_config(#state{
@@ -453,11 +471,12 @@ init({Conn, client, _Auth}) ->
 %% Initialize for server role. The listener installs us as the connection
 %% owner before it hands the connection its first packet, so there is
 %% nothing to take over here.
-init({Conn, server, Auth}) ->
+init({Conn, server, Auth, VerifyHost}) ->
     State = init_backpressure_config(#state{
         conn = Conn,
         role = server,
-        auth = Auth
+        auth = Auth,
+        verify_host = VerifyHost
     }),
     {ok, init_state, State}.
 
@@ -609,8 +628,14 @@ init_state(EventType, Event, State) ->
     handle_common_event(EventType, Event, init_state, State).
 
 %% @private
-%% Without an authenticated node there is nothing to check, and no atom
-%% is made from an unauthenticated name; dist_util names the peer.
+%% No atom is made from an unauthenticated name; dist_util names the
+%% peer. A node the auth callback authenticated is held to that name
+%% alone; otherwise, under verify_peer, to the host its certificate names.
+handle_claim_node(From, Claim, #state{auth_node = undefined, verify_host = true} = State) ->
+    case peer_cert_names_host(claimed_host(Claim), State#state.conn) of
+        true -> {keep_state, State, [{reply, From, ok}]};
+        false -> refuse_cert_host(From, claimed(Claim), State)
+    end;
 handle_claim_node(From, _Claim, #state{auth_node = undefined} = State) ->
     {keep_state, State, [{reply, From, ok}]};
 handle_claim_node(From, {static, Name}, #state{auth_node = AuthNode} = State) when
@@ -639,6 +664,41 @@ refuse_claim(From, Claimed, #state{conn = Conn, auth_node = AuthNode} = State) -
     %% down on the error before the peer is marked pending or up.
     Reply = {error, {auth_identity_mismatch, AuthNode, Claimed}},
     {stop_and_reply, normal, [{reply, From, Reply}], State}.
+
+%% The host as dist_util:is_name_ok/2 reads it: the part after the one
+%% `@' of a static name, or all of a dynamic name request, which the
+%% accepting node puts after a name it makes up.
+claimed_host({static, Name}) ->
+    case string:split(Name, "@", all) of
+        [[_ | _], [_ | _] = Host] -> Host;
+        _ -> none
+    end;
+claimed_host({dynamic, Host}) ->
+    case string:split(Host, "@", all) of
+        [[_ | _]] -> Host;
+        _ -> none
+    end;
+claimed_host(malformed) ->
+    none.
+
+claimed({static, Name}) -> Name;
+claimed(Claim) -> Claim.
+
+%% Matched as the dialing side matches `server_name'.
+peer_cert_names_host(none, _Conn) ->
+    false;
+peer_cert_names_host(Host, Conn) ->
+    case quic:peercert(Conn) of
+        {ok, Cert} -> quic_cert:verify_hostname(Cert, list_to_binary(Host)) =:= ok;
+        {error, _} -> false
+    end.
+
+refuse_cert_host(From, Claimed, #state{conn = Conn} = State) ->
+    ?LOG_DEBUG(
+        #{what => dist_cert_host_mismatch, conn => Conn, claimed => Claimed},
+        ?QUIC_LOG_META
+    ),
+    {stop_and_reply, normal, [{reply, From, {error, {cert_host_mismatch, Claimed}}}], State}.
 
 %% @private
 %% Set up control and data streams once connection is ready.
@@ -1555,13 +1615,8 @@ pending_total(SendQueues) ->
 
 %% @private
 log_routing_fatal(Reason, Data) ->
-    Head = binary:part(Data, 0, min(32, byte_size(Data))),
     ?LOG_WARNING(
-        #{
-            what => dist_routing_fatal,
-            reason => Reason,
-            first_bytes => Head
-        },
+        #{what => dist_routing_fatal, reason => Reason, size => byte_size(Data)},
         ?QUIC_LOG_META
     ).
 
@@ -1690,14 +1745,7 @@ deliver_complete_messages(DHandle, Buffer, Remaining, Deliver, Sid) ->
         <<Length:32/big-unsigned, Rest/binary>> when byte_size(Rest) >= Length ->
             %% We have a complete message - extract payload only
             <<Payload:Length/binary, Tail/binary>> = Rest,
-            logger:debug(
-                #{
-                    what => complete_message,
-                    length => Length,
-                    payload_first_bytes => binary:part(Payload, 0, min(16, byte_size(Payload)))
-                },
-                ?QUIC_LOG_META
-            ),
+            logger:debug(#{what => complete_message, length => Length}, ?QUIC_LOG_META),
             try
                 %% Pass ONLY the payload (no length header) to the
                 %% delivery fn. Production default is
@@ -1739,7 +1787,6 @@ deliver_complete_messages(DHandle, Buffer, Remaining, Deliver, Sid) ->
                 #{
                     what => unexpected_buffer_state,
                     buffer_size => byte_size(Buffer),
-                    first_bytes => binary:part(Buffer, 0, min(20, byte_size(Buffer))),
                     looks_like_etf => (byte_size(Buffer) >= 1 andalso binary:first(Buffer) =:= 131)
                 },
                 ?QUIC_LOG_META
@@ -1817,12 +1864,7 @@ handle_control_data(
             %% In connected state, control stream should only have tick frames
             %% Any other data is unexpected - log and ignore to avoid corruption
             ?LOG_WARNING(
-                #{
-                    what => unexpected_control_data,
-                    size => byte_size(Data),
-                    first_bytes => binary:part(Data, 0, min(20, byte_size(Data)))
-                },
-                ?QUIC_LOG_META
+                #{what => unexpected_control_data, size => byte_size(Data)}, ?QUIC_LOG_META
             ),
             {keep_state, State};
         _ when byte_size(Buffer) + byte_size(Data) > ?QUIC_DIST_HANDSHAKE_BUFFER_MAX ->

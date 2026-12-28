@@ -773,6 +773,30 @@ has_early_keys_true_with_ticket_test() ->
     quic_connection:close(Pid, normal),
     timer:sleep(100).
 
+%% A ticket from a connection that did not verify the server is not
+%% used by one that does: the resumed handshake would carry no
+%% certificate to check.
+ticket_from_an_unverified_connection_is_not_used_test() ->
+    Ticket = (make_test_session_ticket(<<"127.0.0.1">>))#session_ticket{verified_by = unverified},
+    Opts = #{session_ticket => Ticket, server_name => <<"127.0.0.1">>},
+    {ok, Pid} = quic_connection:start_link("127.0.0.1", quic_test_silent_peer:port(), Opts, self()),
+    ?assertEqual(false, quic_connection:has_early_keys(Pid)),
+    quic_connection:close(Pid, normal),
+    timer:sleep(100).
+
+%% No early keys are derived under a cipher the connection excludes.
+ticket_cipher_no_longer_allowed_gives_no_early_keys_test() ->
+    Ticket = make_test_session_ticket(<<"127.0.0.1">>),
+    Opts = #{
+        session_ticket => Ticket,
+        server_name => <<"127.0.0.1">>,
+        ciphers => [aes_256_gcm, chacha20_poly1305]
+    },
+    {ok, Pid} = quic_connection:start_link("127.0.0.1", quic_test_silent_peer:port(), Opts, self()),
+    ?assertEqual(false, quic_connection:has_early_keys(Pid)),
+    quic_connection:close(Pid, normal),
+    timer:sleep(100).
+
 %% Before the handshake completes the connection can't know whether the
 %% server accepted early data; the accessor returns `unknown`.
 early_data_accepted_unknown_pre_handshake_test() ->
@@ -796,7 +820,9 @@ make_test_session_ticket(ServerName) ->
         received_at = erlang:system_time(second),
         cipher = aes_128_gcm,
         alpn = <<"h3">>,
-        transport_params = #{initial_max_data => 65536, initial_max_streams_bidi => 4}
+        transport_params = #{initial_max_data => 65536, initial_max_streams_bidi => 4},
+        %% The tests connect with the default verification.
+        verified_by = system
     }.
 
 %%====================================================================

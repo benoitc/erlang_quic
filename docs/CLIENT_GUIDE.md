@@ -605,7 +605,10 @@ Extended Key Usage extension, that must list `serverAuth` (or
 as code signing, is refused with `{bad_cert, {extended_key_usage, server_auth}}`
 or `{bad_cert, key_usage}`. A certificate you list yourself in `cacerts`,
 such as a pinned self-signed one, is taken as you configured it and not
-checked for usage.
+checked for usage. Such a certificate vouches for itself only: a
+certificate in `cacerts` is the issuer of other certificates only when it
+is a CA (`basicConstraints` with `cA` set, and `keyCertSign` when it has
+a Key Usage).
 
 ### 2. Connection Pooling
 

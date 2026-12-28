@@ -8,7 +8,9 @@
 -module(quic_client_cert_tests).
 
 -include_lib("eunit/include/eunit.hrl").
--include("quic.hrl").
+-include_lib("quic/include/quic.hrl").
+-include_lib("quic/include/quic_qlog.hrl").
+-include_lib("quic/src/quic_connection_state.hrl").
 
 %%====================================================================
 %% Test Setup
@@ -611,23 +613,107 @@ client_auth_without_cacerts_fails_at_start_test() ->
         quic:start_server(no_cacerts_server, 0, Base#{require_client_cert => yes, cacerts => [Cert]})
     ).
 
+%% An option that would leave client certificates unchecked is refused
+%% whichever way the server is started.
+unusable_client_auth_options_fail_at_start_test_() ->
+    ensure_started(),
+    {Cert, Key} = quic_test_echo_server:cert_and_key(),
+    Base = #{cert => Cert, key => Key, cacerts => [Cert], alpn => [<<"h3">>]},
+    BadVerify = {bad_option, verify},
+    BadFail = {bad_option, {fail_if_no_peer_cert, use_require_client_cert}},
+    [
+        {lists:flatten(io_lib:format("~p", [Extra])), fun() ->
+            Opts = maps:merge(Base, Extra),
+            Name = bad_client_auth_server,
+            ?assertEqual({error, Reason}, quic:start_server(Name, 0, Opts)),
+            ?assertEqual({error, Reason}, quic:start_server(Name, 0, Opts#{pool_size => 2})),
+            ?assertEqual({error, Reason}, quic_h3:start_server(Name, 0, #{quic_opts => Opts})),
+            ?assertEqual({error, Reason}, quic_listener:start(0, Opts)),
+            ?assertError(Reason, quic:server_spec(Name, 0, Opts))
+        end}
+     || {Extra, Reason} <- [
+            {#{verify => peer}, BadVerify},
+            {#{verify => "verify_peer"}, BadVerify},
+            {#{verify => undefined}, BadVerify},
+            {#{verify => peer, require_client_cert => true}, BadVerify},
+            {#{fail_if_no_peer_cert => true}, BadFail},
+            {#{verify => verify_peer, fail_if_no_peer_cert => true}, BadFail}
+        ]
+    ].
+
+usable_client_auth_options_start_test_() ->
+    ensure_started(),
+    {Cert, Key} = quic_test_echo_server:cert_and_key(),
+    Base = #{cert => Cert, key => Key, cacerts => [Cert], alpn => [<<"h3">>]},
+    [
+        {lists:flatten(io_lib:format("~p", [Extra])), fun() ->
+            Name = client_auth_server,
+            {ok, _} = quic:start_server(Name, 0, maps:merge(Base, Extra)),
+            ?assertEqual(ok, quic:stop_server(Name))
+        end}
+     || Extra <- [
+            #{},
+            #{verify => true},
+            #{verify => false},
+            #{verify => verify_peer},
+            #{verify => verify_none},
+            #{verify => none},
+            #{fail_if_no_peer_cert => false}
+        ]
+    ].
+
 %% A resumed connection skips the certificate exchange: with a ticket
 %% from an authenticated connection, a client without a certificate
-%% comes up, where a full handshake without one is refused.
+%% comes up, where a full handshake without one is refused. The server
+%% still knows the certificate, also after resuming twice.
 resumption_skips_the_cert_exchange_test() ->
     with_require_server(#{}, fun(Port, Certs) ->
         #{client_cert := ClientCert, client_key := ClientKey} = Certs,
         {ok, First} = client(Port, #{cert => ClientCert, key => ClientKey}),
-        Ticket =
-            receive
-                {quic, First, {session_ticket, T}} -> T
-            after 5000 -> ct:fail(no_session_ticket)
-            end,
-        quic:close(First, normal),
-        {ok, Resumed} = client(Port, #{session_ticket => Ticket}),
-        expect_connected_and_stable(Resumed),
-        quic:close(Resumed, normal)
+        Again = fun(Conn) ->
+            Ticket = session_ticket(Conn),
+            expect_connected_and_stable(Conn),
+            ?assertEqual({ok, ClientCert}, quic:peercert(server_conn())),
+            quic:close(Conn, normal),
+            {ok, Resumed} = client(Port, #{session_ticket => Ticket}),
+            Resumed
+        end,
+        Last = Again(Again(First)),
+        expect_connected_and_stable(Last),
+        ?assertEqual({ok, ClientCert}, quic:peercert(server_conn())),
+        quic:close(Last, normal)
     end).
+
+%% Once the authentication a ticket stands in for has ended, the client
+%% has to authenticate again.
+ended_authentication_needs_a_certificate_again_test() ->
+    with_require_server(#{}, fun(Port, Certs) ->
+        Client = maps:from_list([
+            {cert, maps:get(client_cert, Certs)}, {key, maps:get(client_key, Certs)}
+        ]),
+        {ok, First} = client(Port, Client),
+        Ticket = session_ticket(First),
+        expect_connected_and_stable(First),
+        {connected, #state{cfg = #conn_cfg{ticket_table = Tab}}} = sys:get_state(server_conn()),
+        [{Id, Issued, StoredAt}] = ets:tab2list(Tab),
+        Ended = Issued#session_ticket{authenticated_until = erlang:system_time(second)},
+        true = ets:insert(Tab, {Id, Ended, StoredAt}),
+        quic:close(First, normal),
+
+        {ok, Without} = client(Port, #{session_ticket => Ticket}),
+        ?assertMatch({peer_closed, transport, 16#174, _, _}, wait_for_rejection(Without)),
+        _ = server_conn(),
+        {ok, With} = client(Port, Client#{session_ticket => Ticket}),
+        expect_connected_and_stable(With),
+        ?assertEqual({ok, maps:get(cert, Client)}, quic:peercert(server_conn())),
+        quic:close(With, normal)
+    end).
+
+session_ticket(Conn) ->
+    receive
+        {quic, Conn, {session_ticket, T}} -> T
+    after 5000 -> ct:fail(no_session_ticket)
+    end.
 
 with_require_server(Extra, Fun) ->
     with_server(Extra#{require_client_cert => true}, Fun).

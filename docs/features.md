@@ -171,6 +171,8 @@ rather than from its own timer.
 - [x] PSK-based resumption
 - [x] 0-RTT early data
 - [x] A server accepts a ticket for the lifetime it advertised (24 hours), not longer
+- [x] Resuming extends a certificate handshake for 7 days at most, and not past the end of the client's certificate; after that the server does a full handshake (RFC 9846 Section 4.7.1). `quic:peercert/1` returns the client's certificate on a resumed connection too
+- [x] The same limit on the client, with the server's certificate when `verify` is on: an older ticket is not offered
 - [x] A HelloRetryRequest is the rejection of 0-RTT: the owner gets `early_data_rejected` when it arrives (RFC 9001 Section 4.6.2)
 - [x] After a Retry the client sends the same ClientHello again (RFC 9000 Section 17.2.5.3)
 
@@ -373,9 +375,9 @@ ok = quic:set_stream_reliable_size(Conn, StreamId, byte_size(Header)).
   on inbound NEW_CONNECTION_ID; exceeding it closes with
   CONNECTION_ID_LIMIT_ERROR
 - `alpn` - ALPN protocols list
-- `verify` - Server certificate verification on the client (default: `true`; verifies the CertificateVerify signature, the chain, and the hostname). The hostname check follows RFC 9525: it matches the subjectAltName only, never the subject CN, and a wildcard SAN such as `*.example.com` matches one leftmost label, so `host.example.com` but not `example.com` or `a.b.example.com`. Set `false` to accept any certificate, e.g. a self-signed test server.
+- `verify` - Server certificate verification on the client (default: `true`; verifies the CertificateVerify signature, the chain, and the hostname). The hostname check follows RFC 9525: it matches the subjectAltName only, never the subject CN, and a wildcard SAN such as `*.example.com` matches one leftmost label, so `host.example.com` but not `example.com` or `a.b.example.com`. Set `false` to accept any certificate, e.g. a self-signed test server; the server must still prove with its CertificateVerify that it holds the key of the certificate it presents.
 - `cacerts` - Trust anchors for chain validation, as a list of DER-encoded certificates. On a client, for the server's chain (default: the operating system trust store). On a server that asks for client certificates, for the client's chain: required there, with `cacertfile` as the alternative, and the start fails with `{error, client_auth_needs_cacerts}` without either
-- `require_client_cert` - On a server: ask the client for a certificate and refuse one that sends none (`certificate_required`), whatever `verify` says (default: `false`). A server with `verify => true` (or `verify_peer`) alone asks for a certificate, validates one if sent, and still accepts a client without one. `quic:peercert/1` returns the client's DER leaf once validated. A client certificate with an Extended Key Usage must list `clientAuth`, and one with a Key Usage must set `digitalSignature`
+- `require_client_cert` - On a server: ask the client for a certificate and refuse one that sends none (`certificate_required`), whatever `verify` says (default: `false`). A server with `verify => true` (or `verify_peer`) alone asks for a certificate, validates one if sent, and still accepts a client without one. A server takes `true`, `false`, `verify_peer`, `verify_none` and `none` for `verify`; any other value fails the start with `{error, {bad_option, verify}}`, and so does `ssl`'s `fail_if_no_peer_cert`, for which this is the option to use. `quic:peercert/1` returns the client's DER leaf once validated. A client certificate with an Extended Key Usage must list `clientAuth`, and one with a Key Usage must set `digitalSignature`
 - `cacertfile` - Path to a PEM file holding those anchors, read once when the connection or server starts. Ignored when `cacerts` is given; an unreadable file, or one with no certificate in it, fails the call
 - `preferred_ipv4` - Server preferred IPv4 address
 - `preferred_ipv6` - Server preferred IPv6 address

@@ -983,7 +983,10 @@ get_peer_transport_params(Conn) when is_pid(Conn) ->
 %%   <li>`verify' - `true' or `verify_peer': request a client certificate
 %%       (mutual TLS) and validate any presented chain against `cacerts'
 %%       (RFC 9846 §4.5.1.3). A client that sends no certificate still
-%%       connects. `false' or `verify_none' (the default) requests none.</li>
+%%       connects. `false', `verify_none' or `none' (the default)
+%%       requests none.
+%%       Any other value fails the start with
+%%       `{error, {bad_option, verify}}'.</li>
 %%   <li>`cacerts' - Trust anchors (list of DER CA certs) for validating a
 %%       client certificate. Required, or `cacertfile', when `verify' or
 %%       `require_client_cert' is set: the start fails with
@@ -993,7 +996,8 @@ get_peer_transport_params(Conn) when is_pid(Conn) ->
 %%       fails the start. Ignored when `cacerts' is given.</li>
 %%   <li>`require_client_cert' - Request a client certificate and refuse
 %%       a client that presents none (`certificate_required'), making mutual
-%%       TLS mandatory whatever `verify' says (default `false').</li>
+%%       TLS mandatory whatever `verify' says (default `false'). This is
+%%       what `ssl' calls `fail_if_no_peer_cert', which is refused here.</li>
 %%   <li>`psks' - `#{Identity :: binary() => Secret :: binary()}'
 %%       static PSK table</li>
 %%   <li>`psk_callback' - `fun((Identity :: binary()) -> {ok, Secret} | not_found)';

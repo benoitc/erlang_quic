@@ -30,6 +30,56 @@ ticket_store_roundtrip_test() ->
     {ok, Retrieved} = quic_ticket:lookup_ticket(<<"example.com">>, Store1),
     ?assertEqual(<<"example.com">>, Retrieved#session_ticket.server_name).
 
+%% A ticket stands in for the authentication of the connection that
+%% got it, so one from an unverified connection, or from one checked
+%% against other trust anchors, is not offered where the server is to
+%% be verified.
+ticket_from_an_unverified_connection_test() ->
+    Ticket = (create_test_ticket(<<"example.com">>))#session_ticket{verified_by = unverified},
+    ?assertEqual(undefined, usable(Ticket, #{})),
+    ?assertEqual(undefined, usable(Ticket, #{cacerts => [<<"ca">>]})),
+    ?assertEqual(Ticket, usable(Ticket, #{verify => false})).
+
+ticket_from_a_verified_connection_test() ->
+    System = (create_test_ticket(<<"example.com">>))#session_ticket{verified_by = system},
+    ?assertEqual(System, usable(System, #{})),
+    ?assertEqual(undefined, usable(System, #{cacerts => [<<"ca">>]})),
+    Private = System#session_ticket{
+        verified_by = quic_connection:ticket_trust(#{cacerts => [<<"ca">>]})
+    },
+    ?assertEqual(Private, usable(Private, #{cacerts => [<<"ca">>]})),
+    ?assertEqual(undefined, usable(Private, #{cacerts => [<<"other">>]})),
+    ?assertEqual(undefined, usable(Private, #{})).
+
+%% A ticket stored before it recorded how the server was verified.
+ticket_without_a_verification_record_test() ->
+    Old = erlang:delete_element(
+        record_info(size, session_ticket), create_test_ticket(<<"example.com">>)
+    ),
+    Upgraded = quic_connection:upgrade_ticket(Old),
+    ?assertEqual(undefined, Upgraded#session_ticket.verified_by),
+    ?assertEqual(undefined, usable(Upgraded, #{})),
+    ?assertEqual(Upgraded, usable(Upgraded, #{verify => false})).
+
+%% 0-RTT data would go out under the ticket's cipher, so a ticket whose
+%% cipher the connection no longer allows resumes without early data.
+ticket_with_a_cipher_no_longer_allowed_test() ->
+    Ticket = (create_test_ticket(<<"example.com">>))#session_ticket{verified_by = unverified},
+    ?assertEqual(aes_128_gcm, Ticket#session_ticket.cipher),
+    Opts = #{verify => false},
+    ?assertEqual(Ticket, usable(Ticket, Opts)),
+    ?assertEqual(Ticket, usable(Ticket, Opts#{ciphers => [aes_256_gcm, aes_128_gcm]})),
+    ?assertEqual(
+        Ticket#session_ticket{max_early_data = 0},
+        usable(Ticket, Opts#{ciphers => [aes_256_gcm, chacha20_poly1305]})
+    ).
+
+usable(Ticket, Opts) ->
+    quic_connection:ticket_for_ciphers(
+        quic_connection:ticket_for_trust(Ticket, quic_connection:ticket_trust(Opts)),
+        maps:get(ciphers, Opts, quic_connection:default_cipher_preference())
+    ).
+
 %% RFC 9846 Section 4.7.1: a client uses a ticket for 7 days at most,
 %% whatever lifetime the server gave it.
 ticket_used_for_seven_days_at_most_test_() ->
@@ -76,6 +126,33 @@ issued_ticket_ends_with_its_lifetime_test() ->
     after
         ets:delete(Tab)
     end.
+
+%% An entry left by a version with another record is dropped.
+issued_ticket_of_another_version_test() ->
+    Tab = ets:new(issued, [set, public]),
+    try
+        Old = erlang:delete_element(record_info(size, session_ticket), issued_ticket()),
+        ets:insert(Tab, {<<"id">>, Old, erlang:monotonic_time(millisecond)}),
+        ?assertEqual(error, quic_ticket:lookup_issued(Tab, <<"id">>)),
+        ?assertEqual([], ets:tab2list(Tab))
+    after
+        ets:delete(Tab)
+    end.
+
+%% Tickets an application kept from earlier versions: without transport
+%% parameters, and without what says how long they are good for.
+ticket_of_an_earlier_version_is_upgraded_test() ->
+    Ticket = create_test_ticket(<<"example.com">>),
+    Fields = tuple_to_list(Ticket),
+    [
+        ?assertEqual(
+            Ticket, quic_connection:upgrade_ticket(list_to_tuple(lists:sublist(Fields, Size)))
+        )
+     || Size <- lists:seq(#session_ticket.transport_params - 1, length(Fields))
+    ],
+    ?assertEqual(
+        Ticket#session_ticket.received_at + 7 * 86400, quic_ticket:authenticated_until(Ticket)
+    ).
 
 %% Must match quic_ticket.
 -define(MAX_TICKETS, 10000).

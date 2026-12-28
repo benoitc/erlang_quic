@@ -9,6 +9,7 @@
 -module(quic_resumption_tests).
 
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("public_key/include/public_key.hrl").
 -include("quic.hrl").
 
 %%====================================================================
@@ -494,6 +495,70 @@ ticket_offered_only_with_a_suite_of_its_hash_test() ->
     Opts = #{server_name => <<"example.com">>},
     ?assertNot(offered(T, Opts#{ciphers => [aes_128_gcm]})),
     ?assert(offered(T, Opts#{ciphers => [aes_128_gcm, aes_256_gcm]})).
+
+ticket_not_offered_after_the_authentication_ended_test() ->
+    {ok, _} = application:ensure_all_started(quic),
+    Now = erlang:system_time(second),
+    Until = fun(T) -> (ticket(16384))#session_ticket{authenticated_until = T} end,
+    Opts = #{server_name => <<"example.com">>},
+    ?assertNot(offered(Until(Now), Opts)),
+    ?assert(offered(Until(Now + 60), Opts)).
+
+%% The end is that of the server's certificate when the client checks it,
+%% and a ticket from a resumed connection does not move it.
+resuming_keeps_the_end_of_the_server_authentication_test_() ->
+    {timeout, 30, fun() ->
+        {ok, _} = application:ensure_all_started(quic),
+        Ec = {key, {namedCurve, secp256r1}},
+        San = #'Extension'{
+            extnID = ?'id-ce-subjectAltName',
+            critical = false,
+            extnValue = [{dNSName, "localhost"}]
+        },
+        {Today, _} = calendar:universal_time(),
+        Days = fun(N) ->
+            calendar:gregorian_days_to_date(calendar:date_to_gregorian_days(Today) + N)
+        end,
+        #{server_config := Config, client_config := Trust} = public_key:pkix_test_data(#{
+            server_chain => #{
+                root => [Ec],
+                intermediates => [],
+                peer => [Ec, {extensions, [San]}, {validity, {Days(-1), Days(3)}}]
+            },
+            client_chain => #{root => [Ec], intermediates => [], peer => [Ec]}
+        }),
+        Cert = proplists:get_value(cert, Config),
+        {KeyType, KeyDer} = proplists:get_value(key, Config),
+        {ok, _} = quic:start_server(authentication_end, 0, #{
+            cert => Cert, key => public_key:der_decode(KeyType, KeyDer), alpn => [<<"h3">>]
+        }),
+        try
+            {ok, Port} = quic:get_server_port(authentication_end),
+            {ok, NotAfter} = quic_cert:not_after(Cert),
+            Checked = #{verify => true, cacerts => proplists:get_value(cacerts, Trust)},
+            First = received_ticket(Port, Checked),
+            ?assertEqual(NotAfter, First#session_ticket.authenticated_until),
+            Second = received_ticket(Port, Checked#{session_ticket => First}),
+            ?assertNotEqual(First#session_ticket.ticket, Second#session_ticket.ticket),
+            ?assertEqual(NotAfter, Second#session_ticket.authenticated_until),
+
+            Unchecked = received_ticket(Port, #{verify => false}),
+            Week = erlang:system_time(second) + 7 * 86400,
+            ?assert(abs(Unchecked#session_ticket.authenticated_until - Week) =< 5)
+        after
+            quic:stop_server(authentication_end)
+        end
+    end}.
+
+received_ticket(Port, Extra) ->
+    Opts = Extra#{alpn => [<<"h3">>], server_name => <<"localhost">>},
+    {ok, Conn} = quic:connect(<<"127.0.0.1">>, Port, Opts, self()),
+    receive
+        {quic, Conn, {session_ticket, Ticket}} ->
+            quic:close(Conn, normal),
+            Ticket
+    after 5000 -> error(no_session_ticket)
+    end.
 
 offered(#session_ticket{ticket = Id} = Ticket, Extra) ->
     {ok, Silent} = gen_udp:open(0, [binary, {active, false}]),

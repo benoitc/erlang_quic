@@ -171,6 +171,114 @@ All notable changes to this project will be documented in this file.
   allows. Both are exempt from the congestion window (Section 7.5) and
   count as one expiration for the backoff. With nothing to send again,
   the probe is still a single PING.
+- With `verify_peer`, a distribution node that accepts a connection
+  checks the dialing node's certificate against the host part of the
+  node name it announces, as the dialing node already did for the node
+  it dialed and as the documentation said of both. It used to check the
+  certificate against the CA only, so a node with any certificate from
+  the CA, and the cookie, could connect under any node name. A dialing
+  node whose certificate has no subjectAltName entry for the host in its
+  node name is now refused. So is one asking for a dynamic node name on
+  a host its certificate does not name: `-name undefined`, and
+  `erl -remsh` without a name flag, now need a certificate for the host
+  they run on. On a listener with a certificate, `verify_peer` and PSKs,
+  a node dialing with a PSK is refused too, since it presents no
+  certificate; it used to be admitted. Not checked against the host: a
+  node an `auth_callback` named with `{authenticated_node, Node}`, which
+  is held to that name instead.
+
+### Security
+- A key log created through `SSLKEYLOGFILE` got the permissions the
+  process umask allowed. A file the library creates is now readable by
+  its owner only; an existing file keeps its mode.
+- A listener with `require_client_cert` and external PSKs let a client
+  holding a PSK in without a certificate. A PSK handshake carries no
+  client certificate, so such a listener no longer takes external
+  PSKs: the client is asked for its certificate in a full handshake.
+- `cacertfile` was ignored when the options also held
+  `cacerts => undefined`, and certificates were then checked against
+  the operating system's trust store instead of the file. `undefined`
+  now counts as no `cacerts`.
+- A refused `external_psk` or `psks` setting for QUIC distribution was
+  repeated, secret included, in the error the node stops with. The
+  error now names the setting and what is wrong with it.
+- A peer's CertificateVerify was accepted in any signature scheme the
+  library supports, also one `signature_algs` left out. Both client
+  and server now refuse a scheme they did not offer.
+- A client used a session ticket from a connection that had not
+  verified the server, or had checked it against other trust anchors,
+  on a connection set to verify. A ticket now records how the server
+  was authenticated and is offered only under the same verification;
+  otherwise, and for tickets stored by earlier versions when
+  verification is on, the handshake is a full one. So it is for a ticket
+  from an external PSK connection, which checks no certificate. The
+  `#session_ticket{}` record has a new field, `verified_by`.
+- `quic:get_server_info/1` returned the listener's options with its
+  private key and PSKs, and the registry table it reads is open to
+  every process on the node. Both now hold the options with those
+  values redacted.
+- With `server_name => undefined` in the options, a connection to a
+  host name checked the certificate against the address the name
+  resolved to instead of the name. An unset `server_name` now leaves
+  the host name in place, whether the key is absent or `undefined`.
+- A client sent 0-RTT data under the cipher of the session ticket also
+  when the `ciphers` option no longer allowed that cipher. Such a
+  ticket now resumes without early data.
+- A status or crash report of an HTTP/3 connection included the header
+  fields, request paths and body data the connection held, which can
+  carry credentials. The report now shows their sizes only.
+- A server took an empty external PSK, from `psks` or `psk_callback`,
+  as a credential, which any client can match. An empty secret now
+  counts as no PSK for that identity, as it already does on the client.
+- QUIC distribution logged the first bytes of messages between nodes:
+  of every incoming message at debug level, and of the data at hand in
+  three warnings. The log entries now carry sizes only.
+- The bundled file servers, `quic_h3_server` and the interop server,
+  could be made to send a file outside the directory they serve: the
+  HTTP/3 one compared path names without resolving `..`, the interop
+  one did not check the path at all. All three handlers now resolve
+  the request path inside the directory, symbolic links included, and
+  answer 404 otherwise.
+- A client with `verify => false` now checks the server's
+  CertificateVerify signature against the certificate the server
+  presents, as it does with `verify => true`; only the chain and
+  host name checks are skipped (RFC 9846 Section 4.5.2).
+- A certificate in `cacerts` is now taken as the issuer of other
+  certificates only when it is a CA: `basicConstraints` with `cA`
+  set, and `keyCertSign` when it has a Key Usage. A pinned end-entity
+  certificate authenticates itself only (RFC 5280 Sections 4.2.1.3
+  and 4.2.1.9).
+- A server refuses to start with a `verify` other than `true`, `false`,
+  `verify_peer`, `verify_none` or `none`, with
+  `{error, {bad_option, verify}}`.
+  A misspelled value counted as `false`, so the server asked clients for
+  no certificate. It also refuses `fail_if_no_peer_cert`, the name `ssl`
+  has for `require_client_cert`, which it used to ignore. A listener
+  started without `quic:start_server/3` now has its client certificate
+  options checked too.
+- A client that checks the server's certificate no longer keeps resuming
+  past that certificate's end, or for more than seven days after the
+  handshake that checked it (RFC 9846 Section 4.7.1). It does a full
+  handshake then, which checks the certificate again. The
+  `#session_ticket{}` record has two more new fields, last in it.
+- Resuming no longer extends a client's certificate past its end. A
+  server gives a new ticket on every resumed connection, so a client that
+  kept resuming was never asked for its certificate again, also after it
+  had expired. A ticket now ends with the client's certificate, or seven
+  days after the handshake that checked it, whichever comes first, and a
+  ticket issued on a resumed connection keeps that end (RFC 9846
+  Section 4.7.1). The client then does a full handshake.
+- `quic:peercert/1` returns the client's certificate on a resumed
+  connection. It returned `{error, no_peercert}`, so a server could not
+  tell who the client was.
+- `quic_h3:start_server/3` ignored `verify` and `require_client_cert` given
+  next to `cert`, `key` and `cacerts`, and started without asking clients
+  for a certificate. A server configured that way accepted every client.
+  Both options now take effect, as they already did inside `quic_opts`,
+  which still wins when an option is given in both places. A server that
+  sets either without `cacerts` or `cacertfile` no longer starts and
+  returns `{error, client_auth_needs_cacerts}`.
+  `fail_if_no_peer_cert` there is refused, as in `quic:start_server/3`.
 
 ## [3.4.0] - 2026-12-13
 
