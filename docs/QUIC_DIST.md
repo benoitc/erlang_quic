@@ -704,6 +704,8 @@ QUIC distribution automatically stores session tickets for fast reconnection:
 
 Tickets expire after the lifetime the server advertised for them (24 hours by default) and are cleaned up automatically. The server stops accepting a ticket at the same moment.
 
+Resuming does not replace the certificate check for good. Seven days after the last full handshake, or when the certificate checked in it ends, the nodes make a full handshake again.
+
 ## Troubleshooting
 
 ### Connection Failures

@@ -1,5 +1,7 @@
 # Documentation and maintainability review, 2026-12-28
 
+The pre-release items of section 14 are applied with this plan.
+
 Scope: `cfe1ec10`, which is `main` at `9cea1374` plus the fixes waiting on
 the advisory page. This plan gates the release that follows 3.4.0. It
 updates the review of 2026-12-12 (`DOCS_REVIEW_2026-12-12.md`); the next
@@ -89,6 +91,12 @@ Measured with `xref` on `cfe1ec10`:
   1,000 messages in the shared EUnit process: a client does not send a
   ticket to an owner that far behind. The full `rebar3 eunit` passes. The
   test should set `max_owner_queue => infinity`.
+- **`src/dist/quic_dist_tickets.erl` never reads a ticket's lifetime.**
+  `get_ticket_expiry` matches the ticket record by position, with the wrong size
+  and the wrong field, so every ticket is kept for seven days instead of the
+  24 hours the server advertises. It was already so in 3.4.0. After 24 hours
+  a node offers a ticket the server no longer takes. The fix is to match the
+  record itself, with a test. Primary problem: **code**. Question 5.
 
 ## 11 and 12. Contributor workflows, diagrams
 
@@ -110,6 +118,9 @@ Adequate. Nothing new.
 4. Still open: renaming `docs/DEVELOPER_GUIDE.md`, the tshark note in
    `interop/README.md`, and `scripts/run_docker_dist_bench.sh`. The tshark
    crash came back twice in this round's interop runs.
+5. **Fix the ticket lifetime in `quic_dist_tickets` in this release?** It is
+   small, and until then `docs/QUIC_DIST.md` describes what should happen,
+   not what does.
 
 ## 14. Implementation order
 

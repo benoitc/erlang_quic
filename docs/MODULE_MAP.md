@@ -1,18 +1,18 @@
 # Module Map
 
-Where the code lives and what to read first. The source is 69 modules and about 58,000 lines, and roughly a third of it is one module, so reading in file order does not work. Read this when you are new to the tree, or when you know what you want to change but not where it lives. [docs/DESIGN.md](DESIGN.md) covers how the protocol works; this page covers where it is.
+Where the code lives and what to read first. The source is 70 modules and about 60,000 lines, and roughly a third of it is one module, so reading in file order does not work. Read this when you are new to the tree, or when you know what you want to change but not where it lives. [docs/DESIGN.md](DESIGN.md) covers how the protocol works; this page covers where it is.
 
 ## Read these seven first
 
 In this order, they give you the whole path of a connection without opening the big module:
 
-1. `src/quic.erl` (1,208 lines) is the public API and the owner-message protocol. Its module header lists every message an owner receives.
-2. `src/quic_listener.erl` (1,872) accepts connections. Its header is the clearest writing in the tree on connection ownership and the handover race.
+1. `src/quic.erl` (1,274 lines) is the public API and the owner-message protocol. Its module header lists every message an owner receives.
+2. `src/quic_listener.erl` (2,156) accepts connections. Its header is the clearest writing in the tree on connection ownership and the handover race.
 3. `src/quic_packet.erl` (418) and `src/quic_frame.erl` (549) are the wire format, with the header diagrams in the packet module.
 4. `src/quic_varint.erl` (112) is the encoding everything else is built from.
 5. `src/quic_crypto.erl` (671) is the key schedule, and `src/quic_aead.erl` packet protection.
 6. `src/quic_cc.erl` (459) is the congestion control behaviour, with `quic_loss` and `quic_ack` beside it.
-7. `src/quic_connection.erl` (18,307) is the state machine everything above meets in. Read it by section banner, not top to bottom.
+7. `src/quic_connection.erl` (18,606) is the state machine everything above meets in. Read it by section banner, not top to bottom.
 
 ## Layers
 
@@ -24,6 +24,7 @@ In this order, they give you the whole path of a connection without opening the 
 | Crypto | `quic_crypto`, `quic_tls`, `quic_tls_negotiation` (cipher, ALPN and group choices), `quic_keys`, `quic_aead`, `quic_aead_ctx`, `quic_hkdf`, `quic_crypto_nif`, `quic_cert`, `quic_keylog` |
 | Recovery | `quic_cc` with `quic_cc_newreno`, `quic_cc_cubic`, `quic_cc_bbr`; `quic_loss` (per-packet-number-space sent packets and loss state, with the probe backoff and bytes in flight connection-wide), `quic_rtt` (the path's RTT estimate, which every space shares), `quic_ack` (the connection's ACK range and frame path, plus an `#ack_state{}` accumulator only tests drive) |
 | Transport services | `quic_socket`, `quic_pmtu`, `quic_lb`, `quic_happy`, `quic_ticket`, `quic_token_cache`, `quic_address_token`, `quic_qlog` |
+| Logging | `quic_log` (the logger `report_cb`), `quic_redact` (keeps secrets out of status and crash reports) |
 | Supervision | `quic_app`, `quic_sup`, `quic_server_sup`, `quic_server_registry`, `quic_conn_sup`, `quic_happy_sup`, `quic_listener_sup`, `quic_listener_sup_sup`, `quic_listener_manager` |
 | HTTP/3 | `src/h3/`: `quic_h3`, `quic_h3_connection`, `quic_h3_frame`, `quic_h3_buffer` (a stream's bytes kept until more arrive), `quic_h3_capsule`, plus the client and server escripts |
 | QPACK | `src/qpack/`: `quic_qpack`, `quic_qpack_huffman`, `quic_qpack_prefix` |
@@ -37,21 +38,21 @@ Most called, so most expensive to change:
 | Module | Lines | Called by | Calls |
 |--------|------:|----------:|------:|
 | `quic_redact` | 271 | 12 | 0 |
+| `quic_cert` | 596 | 9 | 0 |
 | `quic_varint` | 112 | 8 | 0 |
-| `quic_connection` | 18,307 | 7 | 28 |
-| `quic` | 1,208 | 7 | 7 |
+| `quic_connection` | 18,606 | 7 | 29 |
+| `quic` | 1,274 | 7 | 7 |
 | `quic_crypto` | 671 | 7 | 1 |
-| `quic_cert` | 495 | 6 | 0 |
-| `quic_listener` | 1,872 | 6 | 12 |
-| `quic_h3` | 1,243 | 4 | 3 |
+| `quic_listener` | 2,156 | 6 | 14 |
+| `quic_h3` | 1,252 | 4 | 3 |
 
-`quic_connection` calling 28 other modules and being called by 7 is the shape to keep in mind: it is the hub, and almost any protocol change lands in it.
+`quic_connection` calling 29 other modules and being called by 7 is the shape to keep in mind: it is the hub, and almost any protocol change lands in it.
 
-The counts come from the `xref` module call graph of `_build/default/lib/quic/ebin`, counting only modules of this application, measured on 2026-12-13. Measure again rather than copy them.
+The counts come from the `xref` module call graph of `_build/default/lib/quic/ebin`, counting only modules of this application, measured on 2026-12-28. Measure again rather than copy them.
 
 ## Modules no grep will lead you to
 
-Sixteen modules have no caller anywhere in `src`. None is dead, and each is reached a different way:
+Fifteen modules have no caller anywhere in `src`. None is dead, and each is reached a different way:
 
 | Module | How it is reached |
 |--------|-------------------|
@@ -60,7 +61,6 @@ Sixteen modules have no caller anywhere in `src`. None is dead, and each is reac
 | `quic_h3_client`, `quic_h3_server`, `quic_interop_client`, `quic_interop_server` | escript entry points, built per rebar3 profile |
 | `quic_app`, `quic_dist_sup`, `quic_dist_tickets`, `quic_listener_sup_sup` | Started by a supervisor as a child spec, by name |
 | `quic_discovery_static`, `quic_discovery_dns` | Selected by dist configuration |
-| `quic_log` | Named as the logger `report_cb` fun in the modules that log. `xref` does not count a fun reference as a call |
 | `quic_flow`, `quic_stream` | Standalone helpers. The connection implements its own flow control and stream state inline |
 | `quic_h3_capsule` | A primitive for extension libraries, used by `erlang_masque` |
 
@@ -83,7 +83,7 @@ The two hot paths have their own walkthroughs: [SEND_PATH.md](SEND_PATH.md) and
 
 ## Reading quic_h3_connection
 
-`src/h3/quic_h3_connection.erl` (6,301 lines) is the second largest module and
+`src/h3/quic_h3_connection.erl` (6,731 lines) is the second largest module and
 holds all of HTTP/3 for one connection, client and server. It also carries
 section banners:
 
