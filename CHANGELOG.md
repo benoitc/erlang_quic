@@ -186,6 +186,11 @@ All notable changes to this project will be documented in this file.
   certificate; it used to be admitted. Not checked against the host: a
   node an `auth_callback` named with `{authenticated_node, Node}`, which
   is held to that name instead.
+- The documentation said that distributed nodes reconnect with 0-RTT.
+  They never did: every connection between nodes makes a full handshake,
+  and the documentation now says so. `quic_dist_tickets`, which nothing
+  uses yet, kept a ticket for seven days instead of the lifetime the
+  server gave it.
 
 ### Security
 - A key log created through `SSLKEYLOGFILE` got the permissions the

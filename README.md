@@ -50,7 +50,6 @@ Pure Erlang QUIC implementation (RFC 9000/9001).
 
 ### Distributed Erlang over QUIC (`quic_dist`)
 - EPMD-less node discovery (`quic_discovery_static`, `quic_discovery_dns`)
-- Session-ticket cache for 0-RTT reconnection
 - User-accessible streams API on top of dist connections
 - Stream prioritization (control vs data) and connection-level backpressure
 - `priv/bin/quic_call.sh`: `erl_call`-style one-shot RPC against a `-proto_dist quic` node
