@@ -753,7 +753,9 @@ set_stream_handler(Conn, StreamId, HandlerPid, Opts) ->
 %% @doc Unregister a stream handler.
 %%
 %% Future data will be sent to the connection owner, which consumes it on a
-%% server with `flow_control => manual'.
+%% server with `flow_control => manual'. There, what the handler was given
+%% counts as consumed, as when it ends, and what the owner was given before
+%% is still owed.
 %% @end
 -spec unset_stream_handler(conn(), stream_id()) -> ok.
 unset_stream_handler(Conn, StreamId) ->

@@ -325,7 +325,8 @@ Unregister a stream handler.
 Future data will be sent to the connection owner. A `manual` stream goes
 back to `auto`, since nothing is left to consume its data, unless the
 server was started with `flow_control => manual`: the owner then consumes
-it.
+it. What the handler was given counts as consumed; what the owner was given
+before is still owed.
 
 #### consume/3
 
@@ -909,8 +910,13 @@ Notes:
   with a `data` event.
 - To hand one stream to another process, for a WebSocket for example,
   call `set_stream_handler/4` with `#{flow_control => auto}` or `manual`.
-  Pieces you were already sent stay in your mailbox, so forward them. If
-  that process ends first, the stream comes back to you.
+  Pieces you were already sent stay in your mailbox: forward them, and
+  consume them yourself, since they stay owed whoever has the stream.
+- If that process ends or calls `unset_stream_handler/2`, the stream comes
+  back to you, `manual`. What it was given and had not consumed counts as
+  consumed, so it must not consume that any more.
+- `consume/3` counts against what the caller was given first, then against
+  the rest.
 - If you answer before the body has ended, you still receive the rest.
   Keep consuming it, or ask the client to stop with
   `quic:stop_sending(quic_h3:get_quic_conn(Conn), StreamId, 16#100)`

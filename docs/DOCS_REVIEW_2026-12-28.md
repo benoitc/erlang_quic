@@ -18,8 +18,9 @@ every request of an HTTP/3 connection. The rest of this page still holds.
    the `request` event with `EndStream`, nor `stream_reset` and
    `stop_sending`. An owner that reads the bodies itself has to handle all
    three.
-2. `docs/MODULE_MAP.md`: two sizes moved (`quic_h3` 1,252 to 1,265 lines,
-   `quic_h3_connection` 6,731 to 6,778). It also says two test modules
+2. `docs/MODULE_MAP.md`: two sizes moved (`quic_h3` 1,252 to 1,267 lines,
+   `quic_h3_connection` 6,731 to 6,819), and `quic_stream_queue` came out of
+   `quic_connection` (18,606 to 18,473). It also says two test modules
    build the connection's `#state{}` by position. There are three:
    `quic_h3_datagram_error_tests` is missing.
 3. `README.md`: the HTTP/3 feature list does not name the new way to serve

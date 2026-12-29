@@ -5441,25 +5441,51 @@ stream_call(From, {set_stream_handler, StreamId, HandlerPid, Opts}, State) ->
 stream_call(From, {unset_stream_handler, StreamId}, State) ->
     State1 = do_unset_stream_handler(StreamId, State),
     {keep_state, State1, [{reply, From, ok}]};
-stream_call(From, {consume, StreamId, Bytes}, State) ->
-    {Reply, State1} = do_consume(StreamId, Bytes, State),
+stream_call({Caller, _Tag} = From, {consume, StreamId, Bytes}, State) ->
+    {Reply, State1} = do_consume(StreamId, Bytes, Caller, State),
     {keep_state, State1, [{reply, From, Reply}]}.
 
 %% Credit for Bytes of payload the reader has processed. Framing around it
 %% is credited as it is parsed, so the reader counts payload only.
-do_consume(StreamId, Bytes, #state{streams = Streams} = State) ->
+do_consume(StreamId, Bytes, Caller, #state{streams = Streams} = State) ->
     case Streams of
         #{StreamId := #h3_stream{reset = true}} ->
             {{error, unknown_stream}, State};
-        #{StreamId := #h3_stream{flow = manual, unconsumed = Owed} = Stream} ->
-            Stream1 = report_consumed(
-                StreamId, Stream#h3_stream{unconsumed = max(0, Owed - Bytes)}, State
-            ),
+        #{StreamId := #h3_stream{flow = manual} = Stream} ->
+            Settled = settle(is_handler(Caller, StreamId, State), Bytes, Stream),
+            Stream1 = report_consumed(StreamId, Settled, State),
+            {ok, State#state{streams = Streams#{StreamId => Stream1}}};
+        #{StreamId := #h3_stream{owner_unconsumed = OwnerOwed} = Stream} when OwnerOwed > 0 ->
+            %% A handler has the stream on `auto': what the owner consumes
+            %% earns nothing now, and is no longer owed after it.
+            Stream1 =
+                case is_handler(Caller, StreamId, State) of
+                    true -> Stream;
+                    false -> Stream#h3_stream{owner_unconsumed = max(0, OwnerOwed - Bytes)}
+                end,
             {ok, State#state{streams = Streams#{StreamId => Stream1}}};
         #{StreamId := #h3_stream{}} ->
             {ok, State};
         _ ->
             consume_claimed(StreamId, Bytes, State)
+    end.
+
+%% Bytes are taken from what the caller was given first, then from the
+%% rest: the owner may have passed on some of its own, or the handler left
+%% the counting to another process.
+settle(ByHandler, Bytes, #h3_stream{unconsumed = Owed, owner_unconsumed = OwnerOwed} = Stream) ->
+    Left = max(0, Owed - Bytes),
+    OwnerLeft =
+        case ByHandler of
+            true -> min(OwnerOwed, Left);
+            false -> max(0, OwnerOwed - Bytes)
+        end,
+    Stream#h3_stream{unconsumed = Left, owner_unconsumed = OwnerLeft}.
+
+is_handler(Pid, StreamId, #state{stream_handlers = Handlers}) ->
+    case Handlers of
+        #{StreamId := {Pid, _MonRef}} -> true;
+        #{} -> false
     end.
 
 %% A claimed stream's credit is kept by QUIC: a no-op on an `auto' claim.
@@ -5500,7 +5526,7 @@ report_overhead(StreamId, #h3_stream{flow = held} = Stream, #state{flow_control 
     Ended = StreamState =:= half_closed_remote orelse StreamState =:= closed,
     case Ended andalso Owed =:= 0 of
         true -> Stream#h3_stream{flow = manual};
-        false -> make_manual(StreamId, Stream, Owed, State)
+        false -> make_manual(StreamId, Stream, 0, State)
     end;
 report_overhead(StreamId, #h3_stream{flow = Flow, unconsumed = 0} = Stream, State) when
     Flow =/= auto
@@ -5509,16 +5535,24 @@ report_overhead(StreamId, #h3_stream{flow = Flow, unconsumed = 0} = Stream, Stat
 report_overhead(_StreamId, Stream, _State) ->
     Stream.
 
-%% Payload handed to a manual or held stream is owed until consumed.
-owe(#h3_stream{flow = Flow, unconsumed = Owed} = Stream, Payload) when Flow =/= auto ->
-    Stream#h3_stream{unconsumed = Owed + byte_size(Payload)};
-owe(Stream, _Payload) ->
-    Stream.
+%% Payload handed to a manual or held stream is owed until consumed, by the
+%% owner when that is who it was handed to.
+owe(_StreamId, #h3_stream{flow = auto} = Stream, _Payload, _State) ->
+    Stream;
+owe(StreamId, Stream, Payload, #state{flow_control = FlowControl, owner = Owner} = State) ->
+    #h3_stream{unconsumed = Owed, owner_unconsumed = OwnerOwed} = Stream,
+    Size = byte_size(Payload),
+    Stream1 = Stream#h3_stream{unconsumed = Owed + Size},
+    case FlowControl =:= manual andalso body_reader(StreamId, State) =:= {ok, Owner} of
+        true -> Stream1#h3_stream{owner_unconsumed = OwnerOwed + Size};
+        false -> Stream1
+    end.
 
-%% Switch a stream to manual credit. Payload the reader is about to be
-%% given (Pending) counts as not yet consumed.
-make_manual(StreamId, Stream, Pending, State) ->
-    Stream1 = Stream#h3_stream{flow = manual, unconsumed = Pending},
+%% Switch a stream to manual credit. Payload its handler is about to be
+%% given (Pending) counts as not yet consumed, and so does what the owner
+%% still owes.
+make_manual(StreamId, #h3_stream{owner_unconsumed = OwnerOwed} = Stream, Pending, State) ->
+    Stream1 = Stream#h3_stream{flow = manual, unconsumed = OwnerOwed + Pending},
     Offset = consumed_offset(StreamId, Stream1, State),
     quic_connection:set_stream_flow_control(State#state.quic_conn, StreamId, {manual, Offset}),
     Stream1#h3_stream{consumed_sent = Offset}.
@@ -5701,11 +5735,17 @@ do_unset_stream_handler(StreamId, #state{stream_handlers = Handlers} = State) ->
             State
     end.
 
-%% The owner takes the stream back when it reads the bodies: what the
-%% handler was given counts as consumed. Otherwise nobody is left to
-%% consume, and credit follows delivery again.
+%% The owner takes the stream back when it reads the bodies. What the
+%% handler was given counts as consumed, whether it left or ended: nobody
+%% else has it. What the owner was given before is still owed. Otherwise
+%% nobody is left to consume, and credit follows delivery again.
 release_stream(StreamId, #state{streams = Streams, flow_control = manual} = State) ->
     case live_stream(StreamId, Streams) of
+        {ok, #h3_stream{flow = manual, owner_unconsumed = OwnerOwed} = Stream} ->
+            Stream1 = report_consumed(
+                StreamId, Stream#h3_stream{unconsumed = OwnerOwed}, State
+            ),
+            State#state{streams = Streams#{StreamId => Stream1}};
         {ok, Stream} ->
             State#state{streams = Streams#{StreamId => make_manual(StreamId, Stream, 0, State)}};
         error ->
@@ -5748,7 +5788,7 @@ deliver_body(StreamId, Payload, Fin, Stream, State) ->
     case body_fits(StreamId, Payload, State) of
         true ->
             State1 = notify_stream_data(StreamId, Payload, Fin, State),
-            {ok, finish_on_fin(owe(Stream, Payload), Fin), State1};
+            {ok, finish_on_fin(owe(StreamId, Stream, Payload, State), Fin), State1};
         false ->
             {error, {stream_reset, StreamId, ?H3_EXCESSIVE_LOAD}}
     end.

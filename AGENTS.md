@@ -254,7 +254,7 @@ rebar3 ex_doc                                     # Generate docs
 
 **Public API:** `quic.erl` (main client/server API), `quic_listener.erl` (server listener)
 
-**Connection Management:** `quic_connection.erl` (gen_statem state machine — the central module), `quic_stream.erl` (standalone per-stream state helper; the connection keeps its own `#stream_state{}` inline), `quic_server_registry.erl` (multi-server registry)
+**Connection Management:** `quic_connection.erl` (gen_statem state machine — the central module), `quic_stream.erl` (standalone per-stream state helper; the connection keeps its own `#stream_state{}` inline), `quic_stream_queue.erl` (stream data waiting to be sent, and which stream sends next), `quic_server_registry.erl` (multi-server registry)
 
 **Protocol:** `quic_packet.erl` (packet encode/decode), `quic_frame.erl` (frame encode/decode), `quic_varint.erl` (RFC 9000 §16 variable-length integers)
 
