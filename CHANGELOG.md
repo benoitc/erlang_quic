@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- An empty HTTP/3 DATA frame in the middle of a body is no longer
+  delivered as an empty `data` or `push_data` event. Such a frame uses no
+  receive credit, so with manual flow control a peer that sent only
+  those could still fill the mailbox of the process reading the body (RFC
+  9000 Section 4.1). The last event of a body can still be empty.
 - With `reset_stream_at` enabled, out-of-order data still buffered on a
   stream when the peer's RESET_STREAM_AT
   (draft-ietf-quic-reliable-stream-reset-11 Section 4) ended its

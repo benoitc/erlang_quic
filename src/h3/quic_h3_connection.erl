@@ -3019,7 +3019,8 @@ apply_push_body(StreamId, PushId, Payload, Fin, Stream, Owner, Received, State) 
     CL = push_content_length(Stream),
     case cl_data_check(CL, NewReceived, Fin) of
         ok ->
-            Owner ! {quic_h3, self(), {push_data, PushId, Payload, Fin}},
+            (Payload =:= <<>> andalso not Fin) orelse
+                (Owner ! {quic_h3, self(), {push_data, PushId, Payload, Fin}}),
             Stream1 = Stream#h3_stream{body_received = NewReceived},
             case Fin of
                 true ->
@@ -5772,6 +5773,10 @@ charge(Payload) ->
 %% If a handler is registered, send directly to handler.
 %% If no handler registered and role is client, send to owner (default client behavior).
 %% If no handler registered and role is server, buffer the data for when handler registers.
+%% An empty piece carries nothing unless it is the last: no credit holds
+%% back a peer that sends only empty DATA frames, so it is dropped.
+notify_stream_data(_StreamId, <<>>, false, State) ->
+    State;
 notify_stream_data(
     StreamId, Data, Fin, #state{stream_handlers = Handlers, owner = Owner, role = Role} = State
 ) ->
@@ -5789,11 +5794,7 @@ notify_stream_data(
             buffer_stream_data(StreamId, Data, Fin, State)
     end.
 
-%% Buffer data for a stream (before handler registers). An empty piece is
-%% not stored unless it carries the fin, which a handler registering later
-%% still has to learn about; without that a peer could add entries for free.
-buffer_stream_data(_StreamId, <<>>, false, State) ->
-    State;
+%% Buffer data for a stream (before handler registers).
 buffer_stream_data(
     StreamId,
     Data,
