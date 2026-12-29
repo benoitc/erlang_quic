@@ -100,11 +100,10 @@ sent_ahead(Data, Fin) ->
 fin_ahead() ->
     sent_ahead(<<>>, true).
 
-queued_ranges(#state{send_queue = PQ}) ->
+queued_ranges(State) ->
     [
-        {O, Size}
-     || I <- lists:seq(1, 8),
-        {stream_data, ?STREAM, O, _, _, Size} <- queue:to_list(element(I, PQ))
+        {Offset, Size}
+     || {?STREAM, Offset, Size} <- quic_connection_test_support:queued_entries(State)
     ].
 
 %% {Offset, Length, Fin} of the stream frames sent, pending ones included.

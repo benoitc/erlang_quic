@@ -632,8 +632,8 @@
     prev_keys_retire_timer :: reference() | undefined,
     prev_keys_retire_deadline = undefined :: integer() | undefined,
 
-    %% Pending data - priority queue with 8 buckets (one per urgency 0-7)
-    %% Each bucket is a queue:queue() for FIFO within same priority
+    %% Lost stream data to send again - priority queue with 8 buckets (one
+    %% per urgency 0-7), each a queue:queue()
     send_queue = {
         queue:new(),
         queue:new(),
@@ -644,9 +644,8 @@
         queue:new(),
         queue:new()
     } :: tuple(),
-    %% Queued entries of streams with no room in their own window, by offset,
-    %% each above every offset its stream has in send_queue
-    send_parked = #{} :: #{non_neg_integer() => queue:queue()},
+    %% New stream data accepted and not sent yet
+    send_waiting = quic_stream_queue:new() :: quic_stream_queue:queue(),
     %% Pre-connection pending sends (simple list, processed when connected)
     pending_data = [] :: [{non_neg_integer(), iodata(), boolean()}],
 

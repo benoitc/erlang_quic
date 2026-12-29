@@ -6,7 +6,8 @@
 %%% and dequeue are constant time: dequeue walks at most eight buckets.
 %%% Lowest urgency wins, so bucket 0 drains first.
 %%%
-%%% This is the queue behind `#state.send_queue' in `quic_connection'.
+%%% This is the queue behind `#state.send_queue' in `quic_connection': lost
+%%% stream data to send again. New data waits in `quic_stream_queue'.
 %%% It is pure: entries are opaque to it, and it holds no connection
 %%% state of its own.
 %%%
@@ -16,11 +17,10 @@
 
 -export([
     new/0,
-    in/3,
     in_front/3,
     out/1,
     peek/1,
-    is_empty/1
+    top/1
 ]).
 
 -type urgency() :: 0..7.
@@ -51,19 +51,7 @@ new() ->
         queue:new()
     }.
 
-%% @doc Append an entry to its urgency bucket.
--spec in(term(), urgency(), pqueue()) -> pqueue().
-in(Entry, Urgency, PQ) when Urgency >= 0, Urgency =< 7 ->
-    Bucket = element(Urgency + 1, PQ),
-    NewBucket = queue:in(Entry, Bucket),
-    setelement(Urgency + 1, PQ, NewBucket).
-
-%% @doc Insert at the front of the urgency bucket. Used when a drain pops
-%% an entry and must put back an unsent remainder: appending it at the
-%% back would order it behind higher-offset entries of the same stream,
-%% and a later stream-flow-control block at the head then strands it
-%% forever (the peer cannot extend the window across the resulting data
-%% hole).
+%% @doc Insert at the front of the urgency bucket.
 -spec in_front(term(), urgency(), pqueue()) -> pqueue().
 in_front(Entry, Urgency, PQ) when Urgency >= 0, Urgency =< 7 ->
     Bucket = element(Urgency + 1, PQ),
@@ -103,15 +91,15 @@ peek(PQ, Urgency) ->
             {value, Entry}
     end.
 
-%% @doc True when every bucket is empty.
--spec is_empty(pqueue()) -> boolean().
-is_empty(PQ) ->
-    is_empty(PQ, 0).
+%% @doc The highest priority entry with its urgency.
+-spec top(pqueue()) -> {urgency(), term()} | empty.
+top(PQ) ->
+    top(PQ, 0).
 
-is_empty(_PQ, 8) ->
-    true;
-is_empty(PQ, Urgency) ->
-    case queue:is_empty(element(Urgency + 1, PQ)) of
-        true -> is_empty(PQ, Urgency + 1);
-        false -> false
+top(_PQ, 8) ->
+    empty;
+top(PQ, Urgency) ->
+    case queue:peek(element(Urgency + 1, PQ)) of
+        empty -> top(PQ, Urgency + 1);
+        {value, Entry} -> {Urgency, Entry}
     end.
