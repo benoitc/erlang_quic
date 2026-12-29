@@ -6,11 +6,12 @@ Scope: `main` at `5963c736`. This plan gates the release that follows
 3.4.0. It updates the review of 2026-12-12 (`DOCS_REVIEW_2026-12-12.md`);
 the next review should update this file instead of starting over.
 
-## Update of 2026-12-29, for the release after 3.5.0
+## Update of 2026-12-30, for the release after 3.5.0
 
-Scope: `main` with #720 merged. Two things changed since the plan below:
-its pre-release items went out with 3.5.0, and #720 lets one process serve
-every request of an HTTP/3 connection. The rest of this page still holds.
+Scope: the `release/3.6.0` branch. Since the plan below its pre-release
+items went out with 3.5.0, one process can serve every request of an
+HTTP/3 connection (#720), and #716 is in this release, which answers
+question 3. The rest of this page still holds.
 
 **To fix before the release, docs only:**
 
@@ -20,12 +21,12 @@ every request of an HTTP/3 connection. The rest of this page still holds.
    three.
 2. `docs/MODULE_MAP.md`: two sizes moved (`quic_h3` 1,252 to 1,267 lines,
    `quic_h3_connection` 6,731 to 6,819), and `quic_stream_queue` came out of
-   `quic_connection` (18,606 to 18,473). It also says two test modules
+   `quic_connection` (18,606 to 18,699 with #716). It also says two test modules
    build the connection's `#state{}` by position. There are three:
    `quic_h3_datagram_error_tests` is missing.
 3. `README.md`: the HTTP/3 feature list does not name the new way to serve
    a connection.
-4. `AGENTS.md`: "Last checked" to 2026-12-29. No RFC in the tables is newly
+4. `AGENTS.md`: "Last checked" to 2026-12-30. No RFC in the tables is newly
    obsoleted or updated, and every draft is at the revision the code
    follows.
 
@@ -45,8 +46,8 @@ every request of an HTTP/3 connection. The rest of this page still holds.
 - `quic_h3_failures_SUITE:stopping_the_server_sends_what_its_sender_holds`
   fails on macOS with `connect_timeout`, on 3.5.0 as well.
 
-**Question for the maintainer:** the version. #720 adds options and changes
-nothing without them, so **3.6.0**.
+**Version: 3.6.0** (confirmed). There are new options, and nothing changes
+without them.
 
 ## What it found, in a few lines
 

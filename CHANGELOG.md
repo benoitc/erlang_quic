@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [3.6.0] - 2026-12-29
+## [3.6.0] - 2026-12-30
 
 ### Added
 - One process can serve every request of an HTTP/3 connection. With
@@ -40,8 +40,6 @@ served as before.
   any.
 - `quic:set_stream_priority/4` now applies to the data a stream already has
   waiting, not only to what is written afterwards.
-
-### Fixed
 - With `reset_stream_at` enabled, out-of-order data still buffered on a
   stream when the peer's RESET_STREAM_AT
   (draft-ietf-quic-reliable-stream-reset-11 Section 4) ended its

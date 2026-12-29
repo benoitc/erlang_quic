@@ -6,13 +6,13 @@ Where the code lives and what to read first. The source is 71 modules and about 
 
 In this order, they give you the whole path of a connection without opening the big module:
 
-1. `src/quic.erl` (1,274 lines) is the public API and the owner-message protocol. Its module header lists every message an owner receives.
+1. `src/quic.erl` (1,277 lines) is the public API and the owner-message protocol. Its module header lists every message an owner receives.
 2. `src/quic_listener.erl` (2,156) accepts connections. Its header is the clearest writing in the tree on connection ownership and the handover race.
 3. `src/quic_packet.erl` (418) and `src/quic_frame.erl` (549) are the wire format, with the header diagrams in the packet module.
 4. `src/quic_varint.erl` (112) is the encoding everything else is built from.
 5. `src/quic_crypto.erl` (671) is the key schedule, and `src/quic_aead.erl` packet protection.
 6. `src/quic_cc.erl` (459) is the congestion control behaviour, with `quic_loss` and `quic_ack` beside it.
-7. `src/quic_connection.erl` (18,473) is the state machine everything above meets in. Read it by section banner, not top to bottom.
+7. `src/quic_connection.erl` (18,699) is the state machine everything above meets in. Read it by section banner, not top to bottom.
 
 ## Layers
 
@@ -40,15 +40,15 @@ Most called, so most expensive to change:
 | `quic_redact` | 271 | 12 | 0 |
 | `quic_cert` | 596 | 9 | 0 |
 | `quic_varint` | 112 | 8 | 0 |
-| `quic_connection` | 18,473 | 7 | 30 |
-| `quic` | 1,274 | 7 | 7 |
+| `quic_connection` | 18,699 | 7 | 30 |
+| `quic` | 1,277 | 7 | 7 |
 | `quic_crypto` | 671 | 7 | 1 |
 | `quic_listener` | 2,156 | 6 | 14 |
 | `quic_h3` | 1,267 | 4 | 3 |
 
 `quic_connection` calling 30 other modules and being called by 7 is the shape to keep in mind: it is the hub, and almost any protocol change lands in it.
 
-The counts come from the `xref` module call graph of `_build/default/lib/quic/ebin`, counting only modules of this application, measured on 2026-12-29. Measure again rather than copy them.
+The counts come from the `xref` module call graph of `_build/default/lib/quic/ebin`, counting only modules of this application, measured on 2026-12-30. Measure again rather than copy them.
 
 ## Modules no grep will lead you to
 
@@ -96,7 +96,7 @@ section banners:
 
 Its `#state{}` is defined in the module. Three test modules build it by position (`make_test_state/1` in `quic_h3_push_tests`, `quic_h3_compliance_tests` and `quic_h3_datagram_error_tests`), so a new field must be added to all three.
 
-`#state{}` of `quic_connection` lives in `src/quic_connection_state.hrl` and has 101 fields, plus 53 in `#conn_cfg{}`, the settings fixed at start. When you change one, grep for the field name rather than reading the function you are in: most fields are touched in several regions.
+`#state{}` of `quic_connection` lives in `src/quic_connection_state.hrl` and has 104 fields, plus 53 in `#conn_cfg{}`, the settings fixed at start. When you change one, grep for the field name rather than reading the function you are in: most fields are touched in several regions.
 
 ## Where tests live
 
