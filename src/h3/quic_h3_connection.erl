@@ -96,6 +96,11 @@
     (S#state.defer_requests andalso not S#state.settings_received)
 ).
 
+%% The owner is given the body of a stream no handler registered for.
+-define(OWNER_READS(S),
+    (S#state.role =:= client orelse S#state.flow_control =:= manual)
+).
+
 %% How many streams and pushes ended by a HEAD, 204 or 304 response are remembered.
 -define(NO_CONTENT_ENDED_MAX, 128).
 
@@ -400,7 +405,13 @@
     %% As h3_stream.frame_await, for the control stream's buffer and for
     %% encoder_buffer.
     control_await = 0 :: non_neg_integer(),
-    encoder_await = 0 :: non_neg_integer()
+    encoder_await = 0 :: non_neg_integer(),
+    %% Server option flow_control. `manual': the owner reads the bodies of
+    %% the streams no handler registered for, and returns their credit.
+    flow_control = auto :: auto | manual,
+    %% Server option request_end_stream: the request event says whether the
+    %% request ended with its HEADERS.
+    request_end_stream = false :: boolean()
 }).
 
 %%====================================================================
@@ -768,12 +779,16 @@ init({server, QuicConn, Opts, Owner}) ->
         notify_streams = maps:get(notify_streams_available, Opts, false),
         h3_datagram_enabled = H3DatagramEnabled,
         max_buffered_body = MaxBufferedBody,
-        defer_requests = DeferRequests
+        defer_requests = DeferRequests,
+        flow_control = maps:get(flow_control, Opts, auto),
+        request_end_stream = maps:get(request_end_stream, Opts, false)
     },
 
-    %% Store handler in process dictionary for server
+    %% Store handler in process dictionary for server. `none' leaves the
+    %% requests to the owner.
     case Handler of
         undefined -> ok;
+        none -> ok;
         _ -> put(h3_handler, Handler)
     end,
 
@@ -1840,24 +1855,29 @@ classify_fresh_uni_stream(StreamId, Buffers, Received, State) ->
 %% streams with a stream_type_handler configured, return
 %% {bidi, pending_type} so the dispatcher lets handle_bidi_stream_type/4
 %% peek the first varint and consult the handler (claim vs. ignore).
-%% Without a handler the stream goes straight to the HTTP/3 request path.
-classify_stream_type(StreamId, #state{stream_type_handler = Handler, streams = Streams} = State) ->
+%% Without a handler the stream goes straight to the HTTP/3 request path,
+%% except that an owner reading the bodies waits for SETTINGS with the whole
+%% stream, so that no body reaches it before its request.
+classify_stream_type(StreamId, #state{streams = Streams} = State) ->
     %% Check if it's a bidirectional stream (bit 1 = 0 for bidi). Only a
     %% new stream the peer opened can start with a stream-type signal
     %% (WebTransport draft-17 Section 4.3); a known or locally opened one
     %% is a request stream.
     case StreamId band 2 of
-        0 when
-            Handler =/= undefined,
-            not is_map_key(StreamId, Streams),
-            ?IS_PEER_STREAM(StreamId, State)
-        ->
-            {bidi, pending_type};
+        0 when not is_map_key(StreamId, Streams), ?IS_PEER_STREAM(StreamId, State) ->
+            {bidi, new_peer_bidi(State)};
         0 ->
             {bidi, request};
         2 ->
             unknown
     end.
+
+new_peer_bidi(#state{stream_type_handler = Handler}) when Handler =/= undefined ->
+    pending_type;
+new_peer_bidi(#state{flow_control = manual} = State) when ?HOLDING_STREAMS(State) ->
+    pending_type;
+new_peer_bidi(_State) ->
+    request.
 
 %% Find push ID by stream ID in received_pushes map (values are #h3_stream{}).
 find_push_by_stream_id(StreamId, Received) ->
@@ -4082,14 +4102,14 @@ notify_headers_received(StreamId, Headers, Stream, Owner, client, State) ->
 
 %% A response the client stopped before the request was dispatched needs no
 %% handler: the owner is told of both, as when the STOP_SENDING comes later.
-dispatch_request(Owner, {StreamId, Method, Path, Headers}, #h3_stream{stopped = Code}, State) when
+dispatch_request(Owner, {StreamId, _, _, _} = Req, #h3_stream{stopped = Code} = Stream, State) when
     Code =/= undefined
 ->
-    Owner ! {quic_h3, self(), {request, StreamId, Method, Path, Headers}},
+    Owner ! {quic_h3, self(), request_event(Req, Stream, State)},
     notify_stream(StreamId, {stop_sending, StreamId, Code}, State),
     State;
-dispatch_request(Owner, {StreamId, Method, Path, Headers}, _Stream, State) ->
-    Owner ! {quic_h3, self(), {request, StreamId, Method, Path, Headers}},
+dispatch_request(Owner, {StreamId, Method, Path, Headers} = Req, Stream, State) ->
+    Owner ! {quic_h3, self(), request_event(Req, Stream, State)},
     case invoke_handler(self(), StreamId, Method, Path, Headers) of
         Pid when is_pid(Pid) ->
             #state{request_handlers = Handlers, streams = Streams} = State,
@@ -4098,6 +4118,18 @@ dispatch_request(Owner, {StreamId, Method, Path, Headers}, _Stream, State) ->
         ok ->
             State
     end.
+
+request_event({StreamId, Method, Path, Headers}, Stream, #state{request_end_stream = true}) ->
+    {request, StreamId, Method, Path, Headers, ended_without_body(Stream)};
+request_event({StreamId, Method, Path, Headers}, _Stream, _State) ->
+    {request, StreamId, Method, Path, Headers}.
+
+%% The request is over and had neither content nor trailers. One that waited
+%% for SETTINGS may have ended after its HEADERS.
+ended_without_body(#h3_stream{state = StreamState, body_received = 0, trailers = []}) ->
+    StreamState =:= half_closed_remote orelse StreamState =:= closed;
+ended_without_body(_Stream) ->
+    false.
 
 %% RFC 9114 Section 4.1.1: a client cancels a request whose response is
 %% no longer of interest, and a request this side reset for an error gets
@@ -4189,9 +4221,12 @@ drop_held_stream(StreamId, #state{held_streams = Held, held_bytes = Bytes} = Sta
 
 %% HEADERS carrying the FIN end the body as well (a GET, HEAD, 204 or
 %% 304), so the reader gets the same empty fin-marked delivery a bare FIN
-%% brings.
-end_body_with_headers(StreamId, true, Stream, State) ->
-    deliver_body(StreamId, <<>>, true, Stream, State);
+%% brings, unless that is the owner and the request event told it already.
+end_body_with_headers(StreamId, true, Stream, #state{request_end_stream = Told} = State) ->
+    case Told andalso body_reader(StreamId, State) =:= {ok, State#state.owner} of
+        true -> {ok, finish_on_fin(Stream, true), State};
+        false -> deliver_body(StreamId, <<>>, true, Stream, State)
+    end;
 end_body_with_headers(_StreamId, false, Stream, State) ->
     {ok, Stream, State}.
 
@@ -5457,6 +5492,15 @@ report_consumed(StreamId, #h3_stream{consumed_sent = Sent} = Stream, State) ->
 
 %% After a parse pass: when everything delivered has been consumed, the
 %% framing just parsed is credited here, since no consume/3 will follow it.
+%% The first pass over a stream the owner reads also turns it manual. QUIC
+%% needs no telling when the request ended with nothing to consume.
+report_overhead(StreamId, #h3_stream{flow = held} = Stream, #state{flow_control = manual} = State) ->
+    #h3_stream{state = StreamState, unconsumed = Owed} = Stream,
+    Ended = StreamState =:= half_closed_remote orelse StreamState =:= closed,
+    case Ended andalso Owed =:= 0 of
+        true -> Stream#h3_stream{flow = manual};
+        false -> make_manual(StreamId, Stream, Owed, State)
+    end;
 report_overhead(StreamId, #h3_stream{flow = Flow, unconsumed = 0} = Stream, State) when
     Flow =/= auto
 ->
@@ -5651,13 +5695,22 @@ do_unset_stream_handler(StreamId, #state{stream_handlers = Handlers} = State) ->
     case maps:take(StreamId, Handlers) of
         {{_Pid, MonRef}, NewHandlers} ->
             erlang:demonitor(MonRef, [flush]),
-            %% Nobody is left to consume: credit follows delivery again.
-            release_manual(StreamId, State#state{stream_handlers = NewHandlers});
+            release_stream(StreamId, State#state{stream_handlers = NewHandlers});
         error ->
             State
     end.
 
-release_manual(StreamId, #state{streams = Streams} = State) ->
+%% The owner takes the stream back when it reads the bodies: what the
+%% handler was given counts as consumed. Otherwise nobody is left to
+%% consume, and credit follows delivery again.
+release_stream(StreamId, #state{streams = Streams, flow_control = manual} = State) ->
+    case live_stream(StreamId, Streams) of
+        {ok, Stream} ->
+            State#state{streams = Streams#{StreamId => make_manual(StreamId, Stream, 0, State)}};
+        error ->
+            State
+    end;
+release_stream(StreamId, #state{streams = Streams} = State) ->
     case Streams of
         #{StreamId := #h3_stream{flow = manual} = Stream} ->
             State#state{streams = Streams#{StreamId => make_auto(StreamId, Stream, State)}};
@@ -5751,41 +5804,36 @@ forget_watchers(StreamId, #state{stream_handlers = Handlers, answered_unread = A
     ),
     State#state{stream_handlers = Handlers1, answered_unread = Answered1}.
 
-%% Only what gets buffered is charged: a client hands each piece to its
-%% owner, and so does a server once the stream has a handler.
-body_fits(StreamId, Payload, #state{role = server} = State) ->
-    case maps:is_key(StreamId, State#state.stream_handlers) of
-        true ->
+%% Only what gets buffered is charged, not what a reader is handed.
+body_fits(StreamId, Payload, State) ->
+    case body_reader(StreamId, State) of
+        {ok, _Reader} ->
             true;
-        false ->
+        none ->
             Held = State#state.buffered_bytes + buffered_elsewhere(StreamId, State),
             Held + charge(Payload) =< State#state.max_buffered_body
-    end;
-body_fits(_StreamId, _Payload, _State) ->
-    true.
+    end.
+
+%% Who is given a stream's body: its registered handler, else the owner on
+%% a client or with `flow_control => manual' on a server.
+body_reader(StreamId, #state{stream_handlers = Handlers, owner = Owner} = State) ->
+    case Handlers of
+        #{StreamId := {HandlerPid, _MonRef}} -> {ok, HandlerPid};
+        #{} when ?OWNER_READS(State) -> {ok, Owner};
+        #{} -> none
+    end.
 
 %% What one retained chunk costs the budget.
 charge(Payload) ->
     byte_size(Payload) + ?H3_BUFFER_CHUNK_OVERHEAD.
 
-%% Notify stream data to appropriate recipient
-%% If a handler is registered, send directly to handler.
-%% If no handler registered and role is client, send to owner (default client behavior).
-%% If no handler registered and role is server, buffer the data for when handler registers.
-notify_stream_data(
-    StreamId, Data, Fin, #state{stream_handlers = Handlers, owner = Owner, role = Role} = State
-) ->
-    Conn = self(),
-    case maps:find(StreamId, Handlers) of
-        {ok, {HandlerPid, _MonRef}} ->
-            HandlerPid ! {quic_h3, Conn, {data, StreamId, Data, Fin}},
+%% Send body data to its reader, or keep it until a handler registers.
+notify_stream_data(StreamId, Data, Fin, State) ->
+    case body_reader(StreamId, State) of
+        {ok, Reader} ->
+            Reader ! {quic_h3, self(), {data, StreamId, Data, Fin}},
             State;
-        error when Role =:= client ->
-            %% Client mode: send data to owner by default (typical client usage pattern)
-            Owner ! {quic_h3, Conn, {data, StreamId, Data, Fin}},
-            State;
-        error ->
-            %% Server mode: buffer data for later retrieval when handler registers
+        none ->
             buffer_stream_data(StreamId, Data, Fin, State)
     end.
 
@@ -6629,11 +6677,10 @@ stop_response(StreamId, ErrorCode, Stream, State) ->
     end.
 
 %% With a request handler configured, a stopped request has a reader only
-%% if a process registered for its stream before the stop.
-has_reader(StreamId, #state{role = server, stream_handlers = Handlers}) ->
-    is_map_key(StreamId, Handlers) orelse get(h3_handler) =:= undefined;
-has_reader(_StreamId, _State) ->
-    true.
+%% if a process registered for its stream before the stop, or the owner
+%% reads the bodies.
+has_reader(StreamId, State) ->
+    body_reader(StreamId, State) =/= none orelse get(h3_handler) =:= undefined.
 
 %% A request nobody was told of yet: its HEADERS are not in or not decoded,
 %% or it waits for SETTINGS. dispatch_request/4 passes the stop on.

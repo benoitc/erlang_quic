@@ -321,6 +321,11 @@
     max_buffered_body => non_neg_integer()
 }.
 
+%% Runs in a process of its own for each request; with `none' only the
+%% connection's owner hears of requests.
+-type request_handler() ::
+    fun((conn(), stream_id(), binary(), binary(), headers()) -> any()) | module() | none.
+
 %% Override function invoked once per newly accepted QUIC connection.
 %% Keys absent from the returned map inherit the listener-wide values.
 -type connection_handler_fun() ::
@@ -328,7 +333,9 @@
 
 -type per_connection_opts() :: #{
     owner => pid(),
-    handler => fun((conn(), stream_id(), binary(), binary(), headers()) -> any()) | module(),
+    handler => request_handler(),
+    flow_control => auto | manual,
+    request_end_stream => boolean(),
     settings => map(),
     stream_type_handler => stream_type_handler(),
     h3_datagram_enabled => boolean(),
@@ -342,7 +349,9 @@
 -type accept_opts() :: #{
     %% Receives the connection's owner events. Default: the caller.
     owner => pid(),
-    handler => fun((conn(), stream_id(), binary(), binary(), headers()) -> any()) | module(),
+    handler => request_handler(),
+    flow_control => auto | manual,
+    request_end_stream => boolean(),
     settings => map(),
     stream_type_handler => stream_type_handler(),
     h3_datagram_enabled => boolean(),
@@ -365,7 +374,15 @@
     cacerts => [binary()],
     cacertfile => file:filename_all(),
     %% Handler
-    handler => fun((conn(), stream_id(), binary(), binary(), headers()) -> any()) | module(),
+    handler => request_handler(),
+    %% Who reads request bodies. `auto' (default) holds a body until a
+    %% process registers with set_stream_handler/3,4. `manual' sends it to
+    %% the owner, which returns credit with consume/3.
+    flow_control => auto | manual,
+    %% Send the owner {request, StreamId, Method, Path, Headers, EndStream}.
+    %% EndStream is true for a request without body, and no empty final
+    %% data event follows it. Default false.
+    request_end_stream => boolean(),
     %% HTTP/3 settings
     settings => map(),
     %% QUIC options
@@ -394,6 +411,7 @@
     %% Per-connection configuration override; the returned map's
     %% `owner', `handler', `stream_type_handler', `h3_datagram_enabled',
     %% `max_buffered_body', `defer_requests_until_settings',
+    %% `flow_control', `request_end_stream',
     %% `stream_reset_final_size' and `settings' keys replace the listener-wide defaults for that single connection.
     %% Useful for spawning a dedicated router pid per H3 connection rather
     %% than sharing one global owner.
@@ -734,7 +752,8 @@ set_stream_handler(Conn, StreamId, HandlerPid, Opts) ->
 
 %% @doc Unregister a stream handler.
 %%
-%% Future data will be sent to the connection owner.
+%% Future data will be sent to the connection owner, which consumes it on a
+%% server with `flow_control => manual'.
 %% @end
 -spec unset_stream_handler(conn(), stream_id()) -> ok.
 unset_stream_handler(Conn, StreamId) ->
@@ -748,6 +767,8 @@ unset_stream_handler(Conn, StreamId) ->
 %% On a stream claimed with `{claim, #{flow_control => manual}}' or
 %% opened with `open_bidi_stream/3', count the `Data' of its
 %% `stream_type_data' events; the stream type is credited without it.
+%% On a server with `flow_control => manual' the owner calls it for the
+%% request bodies it receives.
 %% A no-op returning `ok' on an `auto' stream. Returns
 %% `{error, unknown_stream}' once the stream is finished or reset.
 %%
@@ -774,6 +795,10 @@ consume(Conn, StreamId, Bytes) ->
 %% <ul>
 %%   <li>A function: `fun(Conn, StreamId, Method, Path, Headers) -> ok'</li>
 %%   <li>A module implementing `handle_request/5'</li>
+%%   <li>`none': no process is started, and the connection's owner answers
+%%       the requests it is told of. Set the owner with
+%%       `connection_handler'. With `flow_control => manual' it also
+%%       receives the bodies, in order with the requests.</li>
 %% </ul>
 %%
 %% Example:
@@ -843,7 +868,7 @@ resolve_per_conn_opts(Defaults, Fun, ConnPid) when is_function(Fun, 1) ->
 %% `handler', `settings', `stream_type_handler', `h3_datagram_enabled',
 %% `max_buffered_body', `defer_requests_until_settings',
 %% `stream_reset_final_size', `notify_streams_available',
-%% `qpack_never_indexed' and `owner'.
+%% `qpack_never_indexed', `flow_control', `request_end_stream' and `owner'.
 %% `owner' defaults to the caller, which inside `alpn_handler' is the
 %% QUIC connection process, so pass the process that should receive the
 %% owner events.
@@ -852,6 +877,7 @@ resolve_per_conn_opts(Defaults, Fun, ConnPid) when is_function(Fun, 1) ->
 %% <ul>
 %%   <li>A function: `fun(Conn, StreamId, Method, Path, Headers) -> ok'</li>
 %%   <li>A module implementing `handle_request/5'</li>
+%%   <li>`none': the owner answers, as for `start_server/3'</li>
 %% </ul>
 %%
 %% Example:
@@ -1195,6 +1221,10 @@ build_h3_opts(Opts) ->
         defer_requests_until_settings => valid_defer_requests(
             maps:get(defer_requests_until_settings, Opts, false)
         ),
+        flow_control => valid_flow_control(maps:get(flow_control, Opts, auto)),
+        request_end_stream => valid_flag(
+            request_end_stream, maps:get(request_end_stream, Opts, false)
+        ),
         max_buffered_body => valid_max_buffered_body(
             maps:get(max_buffered_body, Opts, ?H3_MAX_BUFFERED_BODY)
         )
@@ -1219,6 +1249,11 @@ valid_flag(_Name, Flag) when is_boolean(Flag) ->
     Flag;
 valid_flag(Name, Other) ->
     error({bad_opts, {Name, Other}}).
+
+valid_flow_control(Mode) when Mode =:= auto; Mode =:= manual ->
+    Mode;
+valid_flow_control(Other) ->
+    error({bad_opts, {flow_control, Other}}).
 
 valid_defer_requests(Flag) when is_boolean(Flag) ->
     Flag;

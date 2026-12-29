@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- One process can serve every request of an HTTP/3 connection. With
+  `handler => none`, `quic_h3` starts no process per request and the
+  connection's owner answers. With `flow_control => manual`, the owner
+  also receives the request bodies, in order with the requests, trailers
+  and resets, without calling `quic_h3:set_stream_handler/4` for each
+  stream. It returns credit with `quic_h3:consume/3`, so a client can send
+  at most one stream window per request past what was consumed (RFC 9000
+  Section 4.1). A single stream can still be given to another process with
+  `quic_h3:set_stream_handler/3,4`.
+- `request_end_stream => true` adds a last element to the `request` event
+  the owner receives: `true` when the request has no body. No empty final
+  `data` event follows such a request.
+
+All three are options of `quic_h3:start_server/3` and `quic_h3:accept/2`,
+and of the map a `connection_handler` returns. Without them nothing
+changes.
+
 ## [3.5.0] - 2026-12-29
 
 ### Added
