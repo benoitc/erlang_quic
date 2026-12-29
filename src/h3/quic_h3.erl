@@ -801,7 +801,7 @@ consume(Conn, StreamId, Bytes) ->
     Port :: inet:port_number(),
     Opts :: server_opts().
 start_server(Name, Port, Opts) ->
-    ListenerDefaults = listener_defaults(Opts),
+    ListenerDefaults = h3_defaults(Opts),
     PerConn = maps:get(connection_handler, Opts, undefined),
     QuicOpts0 = build_server_quic_opts(Opts),
     QuicOpts = QuicOpts0#{
@@ -813,30 +813,13 @@ start_server(Name, Port, Opts) ->
     },
     quic:start_server(Name, Port, QuicOpts).
 
-%% The per-connection H3 options every connection of the listener starts
-%% from, validated once at start.
-listener_defaults(Opts) ->
-    #{
+%% The per-connection H3 options, validated. For a listener they are what
+%% every connection starts from.
+h3_defaults(Opts) ->
+    build_h3_opts(Opts#{
         handler => maps:get(handler, Opts, fun default_handler/5),
-        settings => maps:get(settings, Opts, #{}),
-        stream_type_handler => maps:get(stream_type_handler, Opts, undefined),
-        h3_datagram_enabled => maps:get(h3_datagram_enabled, Opts, false),
-        max_buffered_body => valid_max_buffered_body(
-            maps:get(max_buffered_body, Opts, ?H3_MAX_BUFFERED_BODY)
-        ),
-        defer_requests_until_settings => valid_defer_requests(
-            maps:get(defer_requests_until_settings, Opts, false)
-        ),
-        stream_reset_final_size => valid_flag(
-            stream_reset_final_size, maps:get(stream_reset_final_size, Opts, false)
-        ),
-        notify_streams_available => valid_flag(
-            notify_streams_available, maps:get(notify_streams_available, Opts, false)
-        ),
-        qpack_never_indexed => valid_flag(
-            qpack_never_indexed, maps:get(qpack_never_indexed, Opts, false)
-        )
-    }.
+        settings => maps:get(settings, Opts, #{})
+    }).
 
 %% Merge per-connection overrides (returned by the caller-supplied
 %% connection_handler fun) over the listener defaults. Keeps the
@@ -890,12 +873,7 @@ resolve_per_conn_opts(Defaults, Fun, ConnPid) when is_function(Fun, 1) ->
     QuicConn :: pid(),
     Opts :: accept_opts().
 accept(QuicConnPid, Opts) ->
-    try
-        build_h3_opts(Opts#{
-            handler => maps:get(handler, Opts, fun default_handler/5),
-            settings => maps:get(settings, Opts, #{})
-        })
-    of
+    try h3_defaults(Opts) of
         H3Opts -> start_h3_process(QuicConnPid, H3Opts, maps:get(owner, Opts, self()))
     catch
         error:Reason -> {error, Reason}
