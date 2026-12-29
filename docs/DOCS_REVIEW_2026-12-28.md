@@ -6,6 +6,49 @@ Scope: `main` at `5963c736`. This plan gates the release that follows
 3.4.0. It updates the review of 2026-12-12 (`DOCS_REVIEW_2026-12-12.md`);
 the next review should update this file instead of starting over.
 
+## Update of 2026-12-30, for the release after 3.5.0
+
+Scope: the `feature/h3-handler-none` branch. Since the plan below its pre-release
+items went out with 3.5.0, one process can serve every request of an
+HTTP/3 connection, and #716 is in this release, which answers
+question 3. The rest of this page still holds.
+
+**To fix before the release, docs only:**
+
+1. `docs/HTTP3.md`, "Messages to Owner": the table of events shows neither
+   the `request` event with `EndStream`, nor `stream_reset` and
+   `stop_sending`. An owner that reads the bodies itself has to handle all
+   three.
+2. `docs/MODULE_MAP.md`: two sizes moved (`quic_h3` 1,252 to 1,262 lines,
+   `quic_h3_connection` 6,731 to 6,819), and `quic_stream_queue` came out of
+   `quic_connection` (18,606 to 18,699 with #716). It also says two test modules
+   build the connection's `#state{}` by position. There are three:
+   `quic_h3_datagram_error_tests` is missing.
+3. `README.md`: the HTTP/3 feature list does not name the new way to serve
+   a connection.
+4. `AGENTS.md`: "Last checked" to 2026-12-30. No RFC in the tables is newly
+   obsoleted or updated, and every draft is at the revision the code
+   follows.
+
+**Can wait:**
+
+- `src/h3/quic_h3.erl` counts 490 lines of code of the 500 the lint allows
+  (499 before two copies of the option checks were merged). Question
+  2 below stays open. Primary problem: **module organisation**.
+- `docs/HTTP3.md` is 1,568 lines and gained a section. The split proposed
+  before is worth more now: a server guide, a client guide and the
+  reference. Primary problem: **navigation**.
+- `quic_test_echo_server:cert_and_key/0` writes its certificate under a
+  name in `/tmp` that is unique in one VM only. Two test runs at the same
+  time can overwrite each other's and fail with
+  `signature_not_accepted_by_certificate`. CI runs one VM and is not
+  affected. Primary problem: **code complexity**, in a test helper.
+- `quic_h3_failures_SUITE:stopping_the_server_sends_what_its_sender_holds`
+  fails on macOS with `connect_timeout`, on 3.5.0 as well.
+
+**Version: 3.6.0** (confirmed). There are new options, and nothing changes
+without them.
+
 ## What it found, in a few lines
 
 The reading path still works, and the new options and events of #703 and
