@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [3.5.0] - 2026-12-29
 
 ### Added
 - `quic:get_stats/1` reports `bytes_sent`, `packets_lost` and
