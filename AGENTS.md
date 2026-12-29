@@ -119,7 +119,7 @@ the maintainer says go. The steps are in
 
 The specs erlang_quic implements, at the version the code follows. Where a
 newer one exists it is listed under [Pending updates](#pending-updates).
-Last checked: 2026-12-28.
+Last checked: 2026-12-29.
 
 ### QUIC
 

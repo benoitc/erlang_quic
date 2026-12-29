@@ -44,11 +44,11 @@ Most called, so most expensive to change:
 | `quic` | 1,274 | 7 | 7 |
 | `quic_crypto` | 671 | 7 | 1 |
 | `quic_listener` | 2,156 | 6 | 14 |
-| `quic_h3` | 1,252 | 4 | 3 |
+| `quic_h3` | 1,265 | 4 | 3 |
 
 `quic_connection` calling 29 other modules and being called by 7 is the shape to keep in mind: it is the hub, and almost any protocol change lands in it.
 
-The counts come from the `xref` module call graph of `_build/default/lib/quic/ebin`, counting only modules of this application, measured on 2026-12-28. Measure again rather than copy them.
+The counts come from the `xref` module call graph of `_build/default/lib/quic/ebin`, counting only modules of this application, measured on 2026-12-29. Measure again rather than copy them.
 
 ## Modules no grep will lead you to
 
@@ -83,7 +83,7 @@ The two hot paths have their own walkthroughs: [SEND_PATH.md](SEND_PATH.md) and
 
 ## Reading quic_h3_connection
 
-`src/h3/quic_h3_connection.erl` (6,731 lines) is the second largest module and
+`src/h3/quic_h3_connection.erl` (6,778 lines) is the second largest module and
 holds all of HTTP/3 for one connection, client and server. It also carries
 section banners:
 
@@ -94,7 +94,7 @@ section banners:
 - Sending: requests, responses, trailers, DATA.
 - Per-stream handler registration and the bytes held for a handler.
 
-Its `#state{}` is defined in the module. Two test modules build it by position (`make_test_state/1` in `quic_h3_push_tests` and `quic_h3_compliance_tests`), so a new field must be added to both.
+Its `#state{}` is defined in the module. Three test modules build it by position (`make_test_state/1` in `quic_h3_push_tests`, `quic_h3_compliance_tests` and `quic_h3_datagram_error_tests`), so a new field must be added to all three.
 
 `#state{}` of `quic_connection` lives in `src/quic_connection_state.hrl` and has 101 fields, plus 53 in `#conn_cfg{}`, the settings fixed at start. When you change one, grep for the field name rather than reading the function you are in: most fields are touched in several regions.
 

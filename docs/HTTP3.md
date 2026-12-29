@@ -1090,9 +1090,12 @@ The connection owner process receives messages in the form `{quic_h3, Conn, Even
 | Event | Description |
 |-------|-------------|
 | `{request, StreamId, Method, Path, Headers}` | Request received (server) |
+| `{request, StreamId, Method, Path, Headers, EndStream}` | The same with `request_end_stream => true`. `EndStream` is `true` for a request without a body, and no `data` event follows it |
 | `{response, StreamId, Status, Headers}` | Response headers received (client). `Status` is the parsed status, and `Headers` is the field section as it arrived, `:status` included. Do not prepend `Status` to `Headers`: the pseudo-header is already there, and two of one is a malformed response. Interim (1xx) responses come as this event too, up to 1 MiB of headers per request; past that the stream is reset with `H3_EXCESSIVE_LOAD` |
 | `{data, StreamId, Data, Fin}` | Body data received |
 | `{trailers, StreamId, Trailers}` | Trailers received |
+| `{stream_reset, StreamId, ErrorCode}` | The peer reset the stream, or this side did for an error or a `cancel/2,3`. Nothing more comes for it. Sent to the process registered for the stream if there is one |
+| `{stop_sending, StreamId, ErrorCode}` | The peer wants no more of what you send on the stream; it can still send its own side. Sent to the process registered for the stream if there is one |
 | `{send_ready, StreamId}` | The send queue has drained after a write on `StreamId` was refused with `send_queue_full`; sent to the refused caller, not the owner |
 
 #### Push Events
