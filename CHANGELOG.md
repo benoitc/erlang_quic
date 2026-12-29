@@ -28,6 +28,11 @@ served as before.
   receive credit, so with `flow_control => manual` a peer that sent only
   those could still fill the mailbox of the process reading the body (RFC
   9000 Section 4.1). The last event of a body can still be empty.
+- A stream could stop sending for good although the peer had granted it
+  more credit (RFC 9000 Section 4.1). It happened when several streams of
+  a connection waited for stream credit at once and the application kept
+  writing to them: large uploads from a client, or large responses from a
+  server, to a peer that reads slowly. Releases since 2.7.0 are affected.
 
 ## [3.5.0] - 2026-12-29
 
