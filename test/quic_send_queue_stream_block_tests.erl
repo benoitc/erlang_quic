@@ -173,6 +173,74 @@ a_write_while_parked_waits_behind_the_parked_data_test() ->
     S4 = quic_connection:process_frame(app, {max_data, 3 * ?SIZE}, S3),
     ?assertEqual({3 * ?SIZE, []}, {highest(S4), ?S:queued_entries(S4)}).
 
+%% Another stream, held by connection credit, stops the drain with one entry
+%% of the blocked stream parked and one still queued. A write made then
+%% waits behind both, so a new limit finds the lowest data first.
+a_write_between_parked_and_queued_data_keeps_the_order_test() ->
+    S0 = queue(
+        [{0, 0}, {4, 0}, {0, ?SIZE}], ?S:state_with_send_windows([{0, 3, 0}, {4, 3, ?WIN}], 0)
+    ),
+    S1 = quic_connection:process_send_queue(S0),
+    ?assertEqual([{0, 0, ?SIZE}], ?S:parked_entries(S1)),
+    S2 = queue([{0, 2 * ?SIZE}], S1),
+    S3 = quic_connection:process_frame(app, {max_data, ?WIN}, S2),
+    ?assertEqual(
+        [{0, 0, ?SIZE}, {0, ?SIZE, ?SIZE}, {0, 2 * ?SIZE, ?SIZE}], ?S:parked_entries(S3)
+    ),
+    S4 = quic_connection:process_frame(app, {max_stream_data, 0, ?SIZE}, S3),
+    ?assertEqual(?SIZE, highest(S4)),
+    S5 = quic_connection:process_frame(app, {max_stream_data, 0, 2 * ?SIZE}, S4),
+    ?assertEqual(2 * ?SIZE, highest(S5)).
+
+%% However writes, stream limits and connection limits interleave, what is
+%% parked stays in offset order, no parked data is below the limit after a
+%% drain, and everything is sent once the limits allow it.
+parked_data_never_waits_below_the_limit_test_() ->
+    {timeout, 60, fun() ->
+        lists:foreach(
+            fun(Seed) ->
+                _ = rand:seed(exsss, {Seed, Seed, Seed}),
+                interleave(Seed)
+            end,
+            lists:seq(1, 500)
+        )
+    end}.
+
+interleave(Seed) ->
+    Windows = #{0 => 0, 4 => 0, 8 => 0, conn => 0},
+    S0 = ?S:state_with_send_windows([{Id, 3, 0} || Id <- [0, 4, 8]], 0),
+    {S, _} = lists:foldl(fun(_, Acc) -> step(Seed, Acc) end, {S0, Windows}, lists:seq(1, 60)),
+    Open = lists:foldl(
+        fun(Id, Acc) -> quic_connection:process_frame(app, {max_stream_data, Id, ?WIN}, Acc) end,
+        quic_connection:process_frame(app, {max_data, ?WIN}, S),
+        [0, 4, 8]
+    ),
+    ?assertEqual({Seed, []}, {Seed, ?S:queued_entries(Open)}).
+
+step(Seed, {S0, Windows}) ->
+    Id = lists:nth(rand:uniform(3), [0, 4, 8]),
+    More = rand:uniform(3 * ?SIZE),
+    {S, Windows1} =
+        case rand:uniform(4) of
+            1 ->
+                Max = map_get(Id, Windows) + More,
+                {
+                    quic_connection:process_frame(app, {max_stream_data, Id, Max}, S0),
+                    Windows#{Id := Max}
+                };
+            2 ->
+                Max = map_get(conn, Windows) + More,
+                {quic_connection:process_frame(app, {max_data, Max}, S0), Windows#{conn := Max}};
+            _ ->
+                #{Id := #stream_state{send_offset = Offset}} = S0#state.streams,
+                Data = binary:copy(<<"x">>, rand:uniform(?SIZE)),
+                {?S:queue_stream(S0, Id, Offset, Data), Windows}
+        end,
+    Parked = ?S:parked_entries(S),
+    ?assertEqual({Seed, lists:sort(Parked)}, {Seed, Parked}),
+    ?assertEqual({Seed, []}, {Seed, [E || {I, O, _} = E <- Parked, O < map_get(I, Windows1)]}),
+    {S, Windows1}.
+
 highest(#state{streams = #{0 := #stream_state{send_highest = Highest}}}) -> Highest.
 
 queue(Entries, State) ->

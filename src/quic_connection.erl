@@ -13440,13 +13440,16 @@ queue_stream_data(
     %% Cache DataSize in entry to avoid repeated iolist_size calls
     Entry = {stream_data, StreamId, Offset, DataBin, Fin, DataSize},
     State1 =
-        case {Where, State#state.send_parked} of
-            {back, #{StreamId := Q} = Parked} ->
-                %% Behind data already parked, so it waits there too.
-                State#state{send_parked = Parked#{StreamId := queue:in(Entry, Q)}};
-            {back, _} ->
-                State#state{send_queue = quic_pqueue:in(Entry, Urgency, PQ)};
-            {front, _} ->
+        case Where of
+            back ->
+                case continues_parked(StreamId, Offset, State) of
+                    {true, Q} ->
+                        #state{send_parked = Parked} = State,
+                        State#state{send_parked = Parked#{StreamId := queue:in(Entry, Q)}};
+                    false ->
+                        State#state{send_queue = quic_pqueue:in(Entry, Urgency, PQ)}
+                end;
+            front ->
                 State#state{send_queue = quic_pqueue:in_front(Entry, Urgency, PQ)}
         end,
     State1#state{
@@ -13454,6 +13457,22 @@ queue_stream_data(
         send_queue_count = QueueCount + 1,
         send_queue_version = Version + 1
     }.
+
+%% New data goes straight behind the stream's parked data when it starts
+%% where that ends. Otherwise a drain that stopped early left the stream's
+%% data in between queued: the new data waits behind it, and is parked after
+%% it, so that parked entries stay in offset order.
+continues_parked(StreamId, Offset, #state{send_parked = Parked}) ->
+    case Parked of
+        #{StreamId := Q} ->
+            {value, {_, _, Last, _, _, Size}} = queue:peek_r(Q),
+            case Last + Size =:= Offset of
+                true -> {true, Q};
+                false -> false
+            end;
+        _ ->
+            false
+    end.
 
 %% Get stream urgency (default 3 if stream not found)
 get_stream_urgency(StreamId, Streams) ->
