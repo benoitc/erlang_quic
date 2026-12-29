@@ -1,28 +1,23 @@
 %%% -*- erlang -*-
 %%%
 %%% QUIC Distribution Session Tickets
-%%% Session ticket storage for 0-RTT reconnection
+%%% Session ticket storage
 %%%
 %%% Copyright (c) 2024-2026 Benoit Chesneau
 %%% Apache License 2.0
 %%%
-%%% @doc Session ticket storage for 0-RTT fast reconnection.
+%%% @doc Session ticket storage, one ticket per node name.
 %%%
-%%% This module manages session tickets received from peer nodes,
-%%% enabling 0-RTT reconnection which reduces connection latency
-%%% significantly.
-%%%
-%%% == How It Works ==
-%%%
-%%% 1. After a successful TLS handshake, the server sends session tickets
-%%% 2. The client stores these tickets associated with the node name
-%%% 3. On reconnection, the client can use the ticket for 0-RTT
-%%% 4. Tickets expire after their lifetime and are cleaned up
+%%% `quic_dist' does not use it yet: it stores no ticket here and makes a
+%%% full handshake for every connection. A ticket is kept for the lifetime
+%%% the server advertised, then removed.
 %%%
 %%% @end
 
 -module(quic_dist_tickets).
 -behaviour(gen_server).
+
+-include("quic.hrl").
 
 %% Dialyzer suppressions - ETS match specs use atoms as placeholders
 -dialyzer({nowarn_function, [do_cleanup/0]}).
@@ -192,11 +187,8 @@ get_ticket_expiry(Ticket) when is_map(Ticket) ->
         Lifetime when is_integer(Lifetime) ->
             erlang:system_time(second) + Lifetime
     end;
-get_ticket_expiry({session_ticket, _, Lifetime, _, _, _, _, _, _, _}) when
-    is_integer(Lifetime)
-->
-    %% Handle #session_ticket record format
-    erlang:system_time(second) + Lifetime;
+get_ticket_expiry(#session_ticket{received_at = ReceivedAt, lifetime = Lifetime}) ->
+    ReceivedAt + Lifetime;
 get_ticket_expiry(_Ticket) ->
     %% Unknown format, use default expiry
     default_expiry().

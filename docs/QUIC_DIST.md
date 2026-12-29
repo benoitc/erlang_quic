@@ -7,7 +7,6 @@ This document describes `quic_dist`, the Erlang distribution protocol implementa
 `quic_dist` enables Erlang nodes to communicate using QUIC (RFC 9000) as the transport layer instead of TCP. This provides several advantages:
 
 - **TLS 1.3 built-in**: All connections are encrypted by default
-- **0-RTT reconnection**: Fast session resumption for previously connected nodes
 - **Connection migration**: Seamless handling of IP address changes
 - **No head-of-line blocking**: Multiple streams allow parallel message delivery
 - **Stream prioritization**: Control messages get higher priority than data
@@ -186,7 +185,7 @@ Full guide: [PSK.md](PSK.md).
 | `quic_dist` | Distribution protocol callbacks for `net_kernel` |
 | `quic_dist_controller` | Per-connection state machine (gen_statem) |
 | `quic_dist_sup` | Supervisor for distribution components |
-| `quic_dist_tickets` | Session ticket storage for 0-RTT |
+| `quic_dist_tickets` | Session ticket storage, not used yet |
 | `quic_epmd` | EPMD replacement for node discovery |
 | `quic_discovery` | Discovery behaviour definition |
 | `quic_discovery_static` | Static node configuration |
@@ -693,16 +692,9 @@ list_nodes(Host) ->
 Return strings for names read from outside the node, such as DNS
 answers, since atoms are never freed.
 
-## 0-RTT Session Resumption
+## Session Resumption
 
-QUIC distribution automatically stores session tickets for fast reconnection:
-
-1. After successful connection, the server sends session tickets
-2. Tickets are stored in `quic_dist_tickets` ETS table
-3. On reconnection, the client uses the ticket for 0-RTT handshake
-4. This significantly reduces connection latency
-
-Tickets expire after the lifetime the server advertised for them (24 hours by default) and are cleaned up automatically. The server stops accepting a ticket at the same moment.
+Nodes do not resume sessions. Every connection between two nodes, a reconnect included, makes a full TLS handshake, and no distribution data is sent as 0-RTT. `quic_dist_tickets` can hold a ticket per node, but nothing in `quic_dist` uses it yet.
 
 ## Troubleshooting
 
@@ -806,7 +798,6 @@ EXPECTED_NODES=5 docker compose --profile five up
 |---------|----------|-----------|
 | Transport | TCP + TLS | QUIC (UDP + TLS 1.3) |
 | Head-of-line blocking | Yes | No (multiplexed streams) |
-| 0-RTT | No | Yes |
 | Connection migration | No | Yes |
 | EPMD dependency | Yes (can replace) | No (built-in discovery) |
 | Liveness detection | TCP keepalive + ticks | QUIC packets + PING |

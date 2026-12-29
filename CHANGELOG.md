@@ -171,6 +171,11 @@ All notable changes to this project will be documented in this file.
   allows. Both are exempt from the congestion window (Section 7.5) and
   count as one expiration for the backoff. With nothing to send again,
   the probe is still a single PING.
+- The documentation said that distributed nodes reconnect with 0-RTT.
+  They never did: every connection between nodes makes a full handshake,
+  and the documentation now says so. `quic_dist_tickets`, which nothing
+  uses yet, kept a ticket for seven days instead of the lifetime the
+  server gave it.
 
 ### Security
 - With `verify_peer`, a distribution node that accepted a connection

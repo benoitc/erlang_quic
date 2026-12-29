@@ -414,19 +414,18 @@ QUIC-based Erlang distribution protocol implementation.
 ### Features
 - [x] Full distribution protocol over QUIC transport
 - [x] TLS 1.3 encryption built-in (no separate SSL setup)
-- [x] 0-RTT session resumption for fast reconnection
+- [ ] Session resumption and 0-RTT between nodes. Every connection makes a full handshake
 - [x] Multiple streams: control (urgency 0) + data (urgency 4-6)
 - [x] Stream prioritization for tick/control messages
 - [x] QUIC-level liveness detection (packet counts, not blocked by flow control)
 - [x] Keep-alive PING frames for transport liveness
 - [x] Backpressure mechanism for congestion control
-- [x] Session ticket storage for 0-RTT
 
 ### Modules
 - `quic_dist` - Distribution protocol callbacks
 - `quic_dist_controller` - Per-connection state machine
 - `quic_dist_sup` - Distribution supervisor
-- `quic_dist_tickets` - Session ticket storage
+- `quic_dist_tickets` - Session ticket storage, not used yet
 - `quic_epmd` - EPMD replacement module
 - `quic_dist_auth` - Optional auth-handshake behaviour
 

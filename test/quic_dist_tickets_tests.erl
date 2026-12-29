@@ -9,6 +9,7 @@
 -module(quic_dist_tickets_tests).
 
 -include_lib("eunit/include/eunit.hrl").
+-include("quic.hrl").
 
 %%====================================================================
 %% Test Fixtures
@@ -97,13 +98,39 @@ delete_test_() ->
 %% Expiry Tests
 %%====================================================================
 
-%% Note: Testing actual expiry would require waiting for tickets to expire.
-%% For unit tests, we verify the expiry extraction logic instead.
+%% A ticket is kept for the lifetime the server advertised, counted from
+%% when it was received.
+expiry_test_() ->
+    {setup, fun setup/0, fun cleanup/1, fun(_Pid) ->
+        [
+            {"Within its lifetime", fun() ->
+                Ticket = ticket(86400, 86400 - 60),
+                ?assertEqual({ok, Ticket}, store_and_lookup(Ticket))
+            end},
+            {"Past its lifetime", fun() ->
+                ?assertEqual({error, expired}, store_and_lookup(ticket(86400, 86400 + 1)))
+            end}
+        ]
+    end}.
 
-expiry_extraction_test() ->
-    %% The get_ticket_expiry function is internal, so we test the behavior
-    %% by storing and immediately looking up
-    ok.
+ticket(Lifetime, Age) ->
+    #session_ticket{
+        server_name = <<"localhost">>,
+        ticket = <<"ticket">>,
+        lifetime = Lifetime,
+        age_add = 0,
+        nonce = <<0>>,
+        resumption_secret = <<0:256>>,
+        max_early_data = 0,
+        received_at = erlang:system_time(second) - Age,
+        cipher = aes_128_gcm
+    }.
+
+store_and_lookup(Ticket) ->
+    Node = 'expiry_test@localhost',
+    ok = quic_dist_tickets:store(Node, Ticket),
+    _ = sys:get_state(quic_dist_tickets),
+    quic_dist_tickets:lookup(Node).
 
 cleanup_test_() ->
     {setup, fun setup/0, fun cleanup/1, fun(_Pid) ->
