@@ -11,6 +11,7 @@
 -module(quic_h3_owner_dispatch_tests).
 
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("quic/include/quic_h3.hrl").
 
 -define(REQUEST_CANCELLED, 16#010c).
 -define(KIB, 1024).
@@ -65,6 +66,15 @@ fake_quic_test_() ->
             {a_stopped_request_is_read_on, fun a_stopped_request_is_read_on/0},
             {a_function_does_not_hide_the_owner, fun a_function_does_not_hide_the_owner/0},
             {the_owner_takes_a_stream_back, fun the_owner_takes_a_stream_back/0},
+            {a_handler_passing_through_grants_nothing,
+                fun a_handler_passing_through_grants_nothing/0},
+            {what_a_handler_held_is_released_when_it_leaves,
+                fun what_a_handler_held_is_released_when_it_leaves/0},
+            {each_consumes_its_own_first, fun each_consumes_its_own_first/0},
+            {a_new_handler_takes_over_what_is_owed, fun a_new_handler_takes_over_what_is_owed/0},
+            {owed_bytes_outlive_a_handler_on_auto, fun owed_bytes_outlive_a_handler_on_auto/0},
+            {an_auto_handler_replaced_by_a_manual_one,
+                fun an_auto_handler_replaced_by_a_manual_one/0},
             {answering_leaves_no_monitor, fun answering_leaves_no_monitor/0},
             {the_peer_closing_is_told, fun the_peer_closing_is_told/0}
         ]
@@ -318,6 +328,135 @@ the_owner_takes_a_stream_back() ->
     ?assertEqual([{data, 0, <<"back">>, false}], events(Conn)),
     stop(Conn, Fake).
 
+%% What the owner was given and has not consumed is still owed after a
+%% handler came and went: nobody consumed anything.
+a_handler_passing_through_grants_nothing() ->
+    {Fake, Conn, Framing} = start_owing(32768),
+    ok = quic_h3:set_stream_handler(Conn, 0, self(), #{flow_control => manual}),
+    ok = quic_h3:unset_stream_handler(Conn, 0),
+    Handler = relay(),
+    ok = quic_h3:set_stream_handler(Conn, 0, Handler),
+    end_handler(exit, Conn, Handler),
+    ?assertEqual([], credit(Fake)),
+    ok = quic_h3:consume(Conn, 0, 768),
+    ?assertEqual([{stream_consumed, 0, Framing + 768}], credit(Fake)),
+    ok = quic_h3:consume(Conn, 0, 32000),
+    ?assertEqual([{stream_consumed, 0, Framing + 32768}], credit(Fake)),
+    stop(Conn, Fake).
+
+%% A handler that leaves, by unset_stream_handler/2 or by ending, gives back
+%% credit for what it was given. The owner's bytes stay owed.
+what_a_handler_held_is_released_when_it_leaves() ->
+    [
+        begin
+            {Fake, Conn, Framing} = start_owing(100),
+            Handler = relay(),
+            ok = quic_h3:set_stream_handler(Conn, 0, Handler, #{flow_control => manual}),
+            Piece = data_frame(binary:copy(<<"h">>, 1000)),
+            data(Conn, Fake, 0, Piece, false),
+            {data, 0, _, false} = relayed(Handler),
+            ?assertEqual([], credit(Fake)),
+            end_handler(How, Conn, Handler),
+            Received = Framing + 100 + byte_size(Piece),
+            ?assertEqual([{stream_consumed, 0, Received - 100}], credit(Fake)),
+            ok = quic_h3:consume(Conn, 0, 100),
+            ?assertEqual([{stream_consumed, 0, Received}], credit(Fake)),
+            stop(Conn, Fake)
+        end
+     || How <- [unset, exit]
+    ].
+
+%% A handler consuming its own bytes leaves the owner's owed when it goes;
+%% one that consumes more than it was given was passed some of them.
+each_consumes_its_own_first() ->
+    [
+        begin
+            {Fake, Conn, Framing} = start_owing(100),
+            ok = quic_h3:set_stream_handler(Conn, 0, self(), #{flow_control => manual}),
+            Handler = relay(),
+            ok = quic_h3:set_stream_handler(Conn, 0, Handler),
+            Piece = data_frame(binary:copy(<<"h">>, 1000)),
+            data(Conn, Fake, 0, Piece, false),
+            {data, 0, _, false} = relayed(Handler),
+            Handler ! {consume, Conn, 0, Bytes},
+            {consumed, ok} = relayed(Handler),
+            _ = credit(Fake),
+            end_handler(unset, Conn, Handler),
+            _ = credit(Fake),
+            ok = quic_h3:consume(Conn, 0, 100),
+            Received = Framing + 100 + byte_size(Piece),
+            ?assertEqual(
+                [{stream_consumed, 0, Received} || OwnerLeft > 0], credit(Fake)
+            ),
+            #{0 := Stream} = streams(Conn),
+            ?assertEqual({0, 0}, owed(Stream)),
+            stop(Conn, Fake)
+        end
+     || {Bytes, OwnerLeft} <- [{1000, 100}, {1040, 60}, {1100, 0}]
+    ].
+
+%% Replacing a manual handler changes who is given what comes next, and
+%% nothing about what is owed.
+a_new_handler_takes_over_what_is_owed() ->
+    {Fake, Conn, Framing} = start_owing(100),
+    [First, Second] = [relay(), relay()],
+    ok = quic_h3:set_stream_handler(Conn, 0, First, #{flow_control => manual}),
+    Piece = data_frame(binary:copy(<<"h">>, 1000)),
+    data(Conn, Fake, 0, Piece, false),
+    {data, 0, _, false} = relayed(First),
+    ok = quic_h3:set_stream_handler(Conn, 0, Second, #{flow_control => manual}),
+    exit(First, kill),
+    _ = events(Conn),
+    ?assertEqual([], credit(Fake)),
+    #{0 := Stream} = streams(Conn),
+    ?assertEqual({1100, 100}, owed(Stream)),
+    end_handler(exit, Conn, Second),
+    Received = Framing + 100 + byte_size(Piece),
+    ?assertEqual([{stream_consumed, 0, Received - 100}], credit(Fake)),
+    stop(Conn, Fake).
+
+%% On `auto' QUIC credits what is delivered, and consume/3 earns nothing.
+%% Back with the owner, the stream is held to what the owner still owes.
+owed_bytes_outlive_a_handler_on_auto() ->
+    [
+        begin
+            {Fake, Conn, Framing} = start_owing(100),
+            Handler = relay(),
+            ok = quic_h3:set_stream_handler(Conn, 0, Handler, #{flow_control => auto}),
+            ?assertEqual([{set_stream_flow_control, 0, auto}], credit(Fake)),
+            Piece = data_frame(binary:copy(<<"h">>, 1000)),
+            data(Conn, Fake, 0, Piece, false),
+            {data, 0, _, false} = relayed(Handler),
+            %% The handler's own count changes nothing, the owner's does.
+            Handler ! {consume, Conn, 0, 1000},
+            {consumed, ok} = relayed(Handler),
+            ok = quic_h3:consume(Conn, 0, 30),
+            ?assertEqual([], credit(Fake)),
+            end_handler(How, Conn, Handler),
+            Received = Framing + 100 + byte_size(Piece),
+            ?assertEqual(
+                [{set_stream_flow_control, 0, {manual, Received - 70}}], credit(Fake)
+            ),
+            ok = quic_h3:consume(Conn, 0, 70),
+            ?assertEqual([{stream_consumed, 0, Received}], credit(Fake)),
+            stop(Conn, Fake)
+        end
+     || How <- [unset, exit]
+    ].
+
+an_auto_handler_replaced_by_a_manual_one() ->
+    {Fake, Conn, Framing} = start_owing(100),
+    [First, Second] = [relay(), relay()],
+    ok = quic_h3:set_stream_handler(Conn, 0, First, #{flow_control => auto}),
+    ok = quic_h3:set_stream_handler(Conn, 0, Second, #{flow_control => manual}),
+    ?assertEqual(
+        [{set_stream_flow_control, 0, auto}, {set_stream_flow_control, 0, {manual, Framing}}],
+        credit(Fake)
+    ),
+    #{0 := Stream} = streams(Conn),
+    ?assertEqual({100, 100}, owed(Stream)),
+    stop(Conn, Fake).
+
 %% The owner reads on after its answer, so nothing watches it for that.
 answering_leaves_no_monitor() ->
     {Fake, Conn} = start(?OWNER_OPTS),
@@ -360,6 +499,8 @@ real_connection_test_() ->
      || {Name, Case} <- [
             {a_slow_owner_holds_each_upload, fun a_slow_owner_holds_each_upload/0},
             {one_stream_handed_to_a_process, fun one_stream_handed_to_a_process/0},
+            {handlers_passing_through_let_nothing_in,
+                fun handlers_passing_through_let_nothing_in/0},
             {client_cancel_and_close, fun client_cancel_and_close/0},
             {accept_takes_the_options, fun accept_takes_the_options/0},
             {bad_options_are_refused, fun bad_options_are_refused/0}
@@ -415,6 +556,28 @@ one_stream_handed_to_a_process() ->
         end,
         #{Held := Got} = collect(Server, 1000, #{}),
         ?assert(iolist_size(Got) =< ?WINDOW),
+        ok = quic_h3:close(Conn)
+    end).
+
+%% Handlers that come and go while the owner consumes nothing do not let
+%% the client send past its window.
+handlers_passing_through_let_nothing_in() ->
+    with_owner_server(#{}, fun(Port) ->
+        Conn = connect(Port),
+        Server = server_conn(),
+        Id = upload(Conn, body(?UPLOAD)),
+        #{Id := Held} = collect(Server, 500, #{}),
+        lists:foreach(
+            fun(_) ->
+                ok = quic_h3:set_stream_handler(Server, Id, self(), #{flow_control => manual}),
+                ok = quic_h3:unset_stream_handler(Server, Id)
+            end,
+            lists:seq(1, 5)
+        ),
+        ?assertEqual(#{}, collect(Server, 500, #{})),
+        ok = quic_h3:consume(Server, Id, iolist_size(Held)),
+        #{Id := Whole} = consume_all(Server, #{Id => Held}, [Id]),
+        ?assert(Whole =:= body(?UPLOAD)),
         ok = quic_h3:close(Conn)
     end).
 
@@ -560,6 +723,30 @@ monitors(Conn) ->
     {monitors, Monitors} = process_info(Conn, monitors),
     lists:sort(Monitors).
 
+%% A request with Size bytes of body given to the owner, none consumed; also
+%% the offset consumed so far, which is the framing.
+start_owing(Size) ->
+    {Fake, Conn} = start(?OWNER_OPTS#{request_end_stream => true}),
+    First = iolist_to_binary([
+        headers_frame(<<"/a">>), data_frame(binary:copy(<<"o">>, Size))
+    ]),
+    data(Conn, Fake, 0, First, false),
+    [{request, 0, _, _, _, false}, {data, 0, _, false}] = events(Conn),
+    Framing = byte_size(First) - Size,
+    ?assertEqual([{set_stream_flow_control, 0, {manual, Framing}}], credit(Fake)),
+    {Fake, Conn, Framing}.
+
+end_handler(unset, Conn, _Handler) ->
+    ok = quic_h3:unset_stream_handler(Conn, 0);
+end_handler(exit, Conn, Handler) ->
+    exit(Handler, kill),
+    wait_until(fun() ->
+        quic_h3_connection:test_stream_handlers(state(Conn)) =:= #{}
+    end).
+
+owed(#h3_stream{unconsumed = Owed, owner_unconsumed = OwnerOwed}) ->
+    {Owed, OwnerOwed}.
+
 %% Passes the events of its stream back to the test.
 relay() ->
     Test = self(),
@@ -569,6 +756,9 @@ relay_loop(Test) ->
     receive
         {quic_h3, _, Event} ->
             Test ! {relayed, self(), Event},
+            relay_loop(Test);
+        {consume, Conn, StreamId, Bytes} ->
+            Test ! {relayed, self(), {consumed, quic_h3:consume(Conn, StreamId, Bytes)}},
             relay_loop(Test)
     end.
 

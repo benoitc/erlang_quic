@@ -44,7 +44,7 @@ Most called, so most expensive to change:
 | `quic` | 1,274 | 7 | 7 |
 | `quic_crypto` | 671 | 7 | 1 |
 | `quic_listener` | 2,156 | 6 | 14 |
-| `quic_h3` | 1,265 | 4 | 3 |
+| `quic_h3` | 1,267 | 4 | 3 |
 
 `quic_connection` calling 30 other modules and being called by 7 is the shape to keep in mind: it is the hub, and almost any protocol change lands in it.
 
@@ -83,7 +83,7 @@ The two hot paths have their own walkthroughs: [SEND_PATH.md](SEND_PATH.md) and
 
 ## Reading quic_h3_connection
 
-`src/h3/quic_h3_connection.erl` (6,778 lines) is the second largest module and
+`src/h3/quic_h3_connection.erl` (6,819 lines) is the second largest module and
 holds all of HTTP/3 for one connection, client and server. It also carries
 section banners:
 
