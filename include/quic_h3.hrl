@@ -178,7 +178,8 @@
 
     %% Receive credit. `manual': QUIC grants it only for what the reader
     %% returns with quic_h3:consume/3. `held': a stream the peer opened,
-    %% kept to its initial window until its reader picks a mode;
+    %% kept to its initial window until its reader picks a mode, or until
+    %% its first bytes are parsed when the server's owner reads the bodies;
     %% `abandoned' one answered in full with no reader to come.
     %% `received' counts QUIC stream bytes handed to the parser,
     %% `unconsumed' payload delivered but not yet consumed,
@@ -197,7 +198,13 @@
     frame_await = 0 :: non_neg_integer(),
 
     %% Field section sizes of the interim (1xx) responses so far.
-    interim_size = 0 :: non_neg_integer()
+    interim_size = 0 :: non_neg_integer(),
+
+    %% With the server option `handler => none': payload given to the
+    %% owner and not yet consumed. The rest of `unconsumed' was given to the
+    %% stream's handler. Kept while a handler has the stream on `auto', when
+    %% `unconsumed' is 0.
+    owner_unconsumed = 0 :: non_neg_integer()
 }).
 
 %%====================================================================
