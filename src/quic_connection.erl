@@ -4331,8 +4331,8 @@ maybe_coalesce_ack_with_data(AckFrameTuple, State0) ->
 %% tuple (not encoded) to avoid re-decode overhead.
 -define(SMALL_FRAME_THRESHOLD, 500).
 dequeue_small_stream_frame_tuple(AckSize, State0) ->
-    case quic_pqueue:peek(State0#state.send_queue) of
-        {value, {stream_data, StreamId, Offset, Data, Fin, DataSize}} when
+    case next_to_send(State0) of
+        {stream_data, StreamId, Offset, Data, Fin, DataSize} when
             DataSize < ?SMALL_FRAME_THRESHOLD
         ->
             %% A queued entry is often one the peer's window has no room
@@ -4354,24 +4354,13 @@ dequeue_small_stream_frame_tuple(AckSize, State0) ->
             {none, State0}
     end.
 
-take_small_stream_entry(
-    #state{
-        send_queue = PQ,
-        send_queue_bytes = QueueBytes,
-        send_queue_count = QueueCount,
-        send_queue_version = Version
-    } = State
-) ->
-    %% send_queue_bytes must be decremented here to match the accounting done
-    %% in process_send_queue_entry/1; otherwise the counter leaks until it
-    %% crosses ?MAX_SEND_QUEUE_BYTES. data_sent and the FIN are settled as
-    %% that path does.
-    {{value, {stream_data, StreamId, Offset, _Data, Fin, DataSize}}, NewPQ} = quic_pqueue:out(PQ),
-    NewState = count_sent(StreamId, Offset + DataSize, State#state{
-        send_queue = NewPQ,
-        send_queue_bytes = max(0, QueueBytes - DataSize),
-        send_queue_count = max(0, QueueCount - 1),
-        send_queue_version = Version + 1
+take_small_stream_entry(State) ->
+    %% The counters are settled as send_waiting_entry/1 does, data_sent and
+    %% the FIN included; otherwise send_queue_bytes leaks until it crosses
+    %% ?MAX_SEND_QUEUE_BYTES.
+    {{stream_data, StreamId, Offset, _Data, Fin, DataSize}, State1} = take_waiting(State),
+    NewState = count_sent(StreamId, Offset + DataSize, State1#state{
+        send_queue_version = State1#state.send_queue_version + 1
     }),
     fin_sent_if(Fin, StreamId, NewState).
 
@@ -7484,9 +7473,12 @@ process_frame(
             case MaxData > Current of
                 true ->
                     NewStream = Stream#stream_state{send_max_data = MaxData},
-                    State1 = unpark_stream(StreamId, MaxData, State#state{
-                        streams = maps:put(StreamId, NewStream, Streams)
-                    }),
+                    State1 = State#state{
+                        streams = maps:put(StreamId, NewStream, Streams),
+                        send_waiting = quic_stream_queue:unblock(
+                            StreamId, MaxData, State#state.send_waiting
+                        )
+                    },
                     %% Limit increased - try to drain queued data
                     State2 = process_send_queue(State1),
                     %% Event-driven flush: flush batch and timers after stream flow control opens
@@ -8248,19 +8240,15 @@ send_at_level(handshake, Payload, Frames, State) ->
 %% emptiness check) counters.
 remove_stream_from_queue(StreamId, PQ) ->
     %% Filter out entries for this stream from all 8 priority buckets
-    %% Queue entries are 6-tuples: {stream_data, StreamId, Offset, Data, Fin, DataSize}
+    %% Entries are 6-tuples: {retransmit_stream, StreamId, Offset, Data, Fin, DataSize}
     {NewQueues, RemovedBytes, RemovedCount} =
         lists:foldl(
             fun(I, {Queues, Bytes, Count}) ->
                 Q = element(I, PQ),
                 %% Calculate bytes + entry count to remove before filtering.
-                %% Both stream_data and retransmit_stream entries can be queued.
                 {BytesToRemove, CountToRemove} = queue:fold(
                     fun
-                        ({Tag, SId, _, _Data, _, DataSize}, {BAcc, CAcc}) when
-                            (Tag =:= stream_data orelse Tag =:= retransmit_stream) andalso
-                                SId =:= StreamId
-                        ->
+                        ({_, SId, _, _, _, DataSize}, {BAcc, CAcc}) when SId =:= StreamId ->
                             {BAcc + DataSize, CAcc + 1};
                         (_, Acc) ->
                             Acc
@@ -8269,17 +8257,7 @@ remove_stream_from_queue(StreamId, PQ) ->
                     Q
                 ),
                 %% Filter to keep only other streams
-                Kept = queue:filter(
-                    fun
-                        ({Tag, SId, _, _, _, _}) when
-                            Tag =:= stream_data orelse Tag =:= retransmit_stream
-                        ->
-                            SId =/= StreamId;
-                        (_) ->
-                            true
-                    end,
-                    Q
-                ),
+                Kept = queue:filter(fun({_, SId, _, _, _, _}) -> SId =/= StreamId end, Q),
                 {[Kept | Queues], Bytes + BytesToRemove, Count + CountToRemove}
             end,
             {[], 0, 0},
@@ -11749,19 +11727,16 @@ cancel_stream_deadline_timer(#stream_state{deadline_timer = Timer}) ->
 
 %% Drop any queued STREAM frames for a stream and adjust the queue counters, so
 %% nothing buffered is emitted after a local RESET_STREAM.
-purge_stream_send_queue(StreamId, #state{send_parked = Parked} = State) ->
+purge_stream_send_queue(StreamId, State) ->
     {NewQueue, RemovedBytes, RemovedCount} =
         remove_stream_from_queue(StreamId, State#state.send_queue),
-    {ParkedBytes, ParkedCount, Parked1} =
-        case maps:take(StreamId, Parked) of
-            {Q, P1} -> {queue:fold(fun(E, B) -> B + element(6, E) end, 0, Q), queue:len(Q), P1};
-            error -> {0, 0, Parked}
-        end,
+    {WaitingBytes, WaitingCount, Waiting} =
+        quic_stream_queue:drop(StreamId, State#state.send_waiting),
     State#state{
         send_queue = NewQueue,
-        send_parked = Parked1,
-        send_queue_bytes = max(0, State#state.send_queue_bytes - RemovedBytes - ParkedBytes),
-        send_queue_count = max(0, State#state.send_queue_count - RemovedCount - ParkedCount)
+        send_waiting = Waiting,
+        send_queue_bytes = max(0, State#state.send_queue_bytes - RemovedBytes - WaitingBytes),
+        send_queue_count = max(0, State#state.send_queue_count - RemovedCount - WaitingCount)
     }.
 
 %%====================================================================
@@ -12298,21 +12273,13 @@ admit_send(check, DataSize, #state{send_queue_bytes = QueueBytes}) ->
 %% of order, and an early-acked FIN leaves the stream waiting for its
 %% reclaim through the whole transfer.
 send_admitted_data(StreamId, StreamState, Data, DataSize, Fin, State) ->
-    case behind_own_data(StreamId, StreamState, State) of
+    case quic_stream_queue:is_member(StreamId, State#state.send_waiting) of
         true ->
             Offset = StreamState#stream_state.send_offset,
             queue_blocked_send(StreamId, Offset, Data, Fin, DataSize, State);
         false ->
             send_admitted_now(StreamId, StreamState, Data, DataSize, Fin, State)
     end.
-
-%% The stream has accepted bytes it has not sent yet, and they are waiting.
-behind_own_data(
-    StreamId,
-    #stream_state{send_offset = Offset, send_highest = Highest},
-    #state{send_queue_count = Queued, send_parked = Parked}
-) ->
-    (Highest < Offset) andalso ((Queued > 0) orelse is_map_key(StreamId, Parked)).
 
 send_admitted_now(
     StreamId,
@@ -13404,29 +13371,21 @@ queue_blocked_send(StreamId, Offset, Data, Fin, DataSize, State) ->
 %% Send queue and the urgency priority queue (RFC 9218)
 %%====================================================================
 
-%% Queue stream data when congestion window is full
-%% Uses bucket-based priority queue for O(1) insert (RFC 9218)
+%% Two queues hold what has to be sent. send_waiting has new data, stream by
+%% stream in offset order (quic_stream_queue). send_queue has lost data to
+%% send again, by urgency: it was counted against flow control when it was
+%% first sent (RFC 9000 Section 4.1), so no window holds it back. The
+%% counters send_queue_bytes, send_queue_count and send_queue_version cover
+%% both.
+
+%% Queue new stream data that cannot be sent now. Where is `back' for a
+%% write, `front' for the rest of an entry taken off the queue.
 %% Never refuses: the ceiling is checked once, when do_send_data/5 admits
 %% the write, because part of it may already be on the wire by now.
-%% Entry format: {stream_data, StreamId, Offset, Data, Fin, DataSize}
-%% DataSize is cached to avoid repeated iolist_size calls
 queue_stream_data(StreamId, Offset, Data, Fin, State) ->
     queue_stream_data(StreamId, Offset, Data, Fin, State, back).
 
-queue_stream_data(
-    StreamId,
-    Offset,
-    Data,
-    Fin,
-    #state{
-        send_queue = PQ,
-        streams = Streams,
-        send_queue_bytes = QueueBytes,
-        send_queue_count = QueueCount,
-        send_queue_version = Version
-    } = State,
-    Where
-) ->
+queue_stream_data(StreamId, Offset, Data, Fin, State, Where) ->
     %% Normalise to a binary: consumers like
     %% dequeue_small_stream_frame_tuple/1 hand the entry's data straight
     %% to quic_frame:encode/1, which requires a binary.
@@ -13436,43 +13395,25 @@ queue_stream_data(
             false -> iolist_to_binary(Data)
         end,
     DataSize = byte_size(DataBin),
-    Urgency = get_stream_urgency(StreamId, Streams),
-    %% Cache DataSize in entry to avoid repeated iolist_size calls
     Entry = {stream_data, StreamId, Offset, DataBin, Fin, DataSize},
-    State1 =
+    #state{
+        send_waiting = Waiting0,
+        send_queue_bytes = QueueBytes,
+        send_queue_count = QueueCount,
+        send_queue_version = Version
+    } = State,
+    Urgency = get_stream_urgency(StreamId, State#state.streams),
+    Waiting =
         case Where of
-            back ->
-                case continues_parked(StreamId, Offset, State) of
-                    {true, Q} ->
-                        #state{send_parked = Parked} = State,
-                        State#state{send_parked = Parked#{StreamId := queue:in(Entry, Q)}};
-                    false ->
-                        State#state{send_queue = quic_pqueue:in(Entry, Urgency, PQ)}
-                end;
-            front ->
-                State#state{send_queue = quic_pqueue:in_front(Entry, Urgency, PQ)}
+            back -> quic_stream_queue:in(Entry, Urgency, Waiting0);
+            front -> quic_stream_queue:put_back(Entry, Urgency, Waiting0)
         end,
-    State1#state{
+    State#state{
+        send_waiting = Waiting,
         send_queue_bytes = QueueBytes + DataSize,
         send_queue_count = QueueCount + 1,
         send_queue_version = Version + 1
     }.
-
-%% New data goes straight behind the stream's parked data when it starts
-%% where that ends. Otherwise a drain that stopped early left the stream's
-%% data in between queued: the new data waits behind it, and is parked after
-%% it, so that parked entries stay in offset order.
-continues_parked(StreamId, Offset, #state{send_parked = Parked}) ->
-    case Parked of
-        #{StreamId := Q} ->
-            {value, {_, _, Last, _, _, Size}} = queue:peek_r(Q),
-            case Last + Size =:= Offset of
-                true -> {true, Q};
-                false -> false
-            end;
-        _ ->
-            false
-    end.
 
 %% Get stream urgency (default 3 if stream not found)
 get_stream_urgency(StreamId, Streams) ->
@@ -13486,7 +13427,7 @@ get_stream_urgency(StreamId, Streams) ->
 %% Processes streams in priority order (lower urgency = higher priority)
 %% IMPORTANT: Must check BOTH congestion control AND flow control before sending
 %% Fast path: if send_queue_count is 0 the queue is empty, so skip the
-%% O(8) bucket walk in quic_pqueue:peek/1. We cannot use send_queue_bytes for
+%% search for the next entry. We cannot use send_queue_bytes for
 %% this check because a zero-byte FIN-only stream send (iodata of <<>>
 %% with Fin=true) can be enqueued under pacing or congestion, leaving
 %% bytes at 0 while a real entry is pending.
@@ -13508,41 +13449,75 @@ drain_send_queue(State) ->
         false -> process_send_queue_unbudgeted(State)
     end.
 
-process_send_queue_unbudgeted(#state{send_queue = PQ} = State) ->
-    case quic_pqueue:peek(PQ) of
+process_send_queue_unbudgeted(State) ->
+    case next_to_send(State) of
         empty ->
             State;
-        {value, {stream_data, StreamId, Offset, _Data, _Fin, DataSize}} ->
-            %% Check flow control BEFORE dequeuing
-            %% Use the Offset stored in the queue entry, not stream.send_offset,
-            %% because send_offset may have advanced past this queued data's position.
-            %% DataSize is cached in entry to avoid repeated iolist_size calls.
+        {stream_data, StreamId, Offset, _Data, _Fin, DataSize} ->
             case check_send_queue_flow_control(StreamId, Offset, DataSize, State) of
                 ok ->
-                    %% Flow control allows - dequeue and try to send
-                    process_send_queue_entry(State);
+                    send_waiting_entry(State);
                 {blocked, _Reason} ->
                     %% An entry larger than the current window still has a
                     %% sendable prefix. Waiting for one grant big enough for
                     %% the whole entry stalls against a peer that extends its
                     %% window in small steps as it reads, because it sizes the
                     %% grant to what it consumed, never to what we have queued.
-                    case split_blocked_head(State) of
-                        {ok, SplitState} -> process_send_queue_entry(SplitState);
-                        false -> park_blocked_head(StreamId, Offset, State)
+                    case blocked_head_allowance(StreamId, Offset, State) of
+                        Allowed when Allowed > 0, Allowed < DataSize ->
+                            send_waiting_prefix(Allowed, State);
+                        _ ->
+                            pass_blocked_stream(StreamId, Offset, DataSize, State)
                     end
             end;
-        {value, {retransmit_stream, StreamId, Offset, _Data, _Fin, DataSize}} ->
-            %% Exempt from flow control (already counted); the gate sizes the
-            %% packet as send_retransmit_packet/2 does.
-            Size = retransmit_stream_size(StreamId, Offset, DataSize),
-            case quic_cc:can_send(State#state.cc_state, Size) of
-                true ->
-                    process_send_queue_entry(State);
-                false ->
-                    %% cwnd still blocking - leave queued, retried on next ACK
-                    State
+        {retransmit_stream, _, _, _, _, _} = Entry ->
+            send_queued_retransmit(Entry, State)
+    end.
+
+%% The entry to send next: the most urgent, and at the same urgency lost
+%% data before new data, since the peer may not extend a window until the
+%% hole is filled.
+next_to_send(#state{send_queue = PQ, send_waiting = Waiting}) ->
+    case {quic_pqueue:top(PQ), quic_stream_queue:next(Waiting)} of
+        {empty, empty} -> empty;
+        {empty, {_, New}} -> New;
+        {{Urgency, _Lost}, {NewUrgency, New}} when NewUrgency < Urgency -> New;
+        {{_, Lost}, _} -> Lost
+    end.
+
+%% A stream window holds back only its stream, a connection window all new
+%% data (RFC 9000 Section 4.1). Neither holds back lost data, or a FIN alone.
+%% The peer can be waiting for either before it returns credit.
+pass_blocked_stream(StreamId, Offset, DataSize, #state{streams = Streams} = State) ->
+    case Streams of
+        #{StreamId := #stream_state{send_max_data = Max}} when
+            Offset >= Max, Offset + DataSize > Max
+        ->
+            Waiting = quic_stream_queue:block(StreamId, State#state.send_waiting),
+            process_send_queue(State#state{send_waiting = Waiting});
+        _ ->
+            case quic_pqueue:peek(State#state.send_queue) of
+                {value, Lost} -> send_queued_retransmit(Lost, State);
+                empty -> send_waiting_fin(State)
             end
+    end.
+
+send_waiting_fin(#state{send_waiting = Waiting} = State) ->
+    case quic_stream_queue:next_empty(Waiting) of
+        empty -> State;
+        _ -> send_taken_entry(take_waiting(fun quic_stream_queue:take_empty/1, State))
+    end.
+
+send_queued_retransmit({retransmit_stream, StreamId, Offset, _, _, DataSize}, State) ->
+    %% Exempt from flow control (already counted); the gate sizes the
+    %% packet as send_retransmit_packet/2 does.
+    Size = retransmit_stream_size(StreamId, Offset, DataSize),
+    case quic_cc:can_send(State#state.cc_state, Size) of
+        true ->
+            send_retransmit_entry(State);
+        false ->
+            %% cwnd still blocking - leave queued, retried on next ACK
+            State
     end.
 
 %% The packet send_retransmit_packet/2 builds for one STREAM frame.
@@ -13554,56 +13529,6 @@ retransmit_stream_size(StreamId, Offset, DataSize) ->
         end,
     1 + quic_varint:encode_len(StreamId) + OffsetLen + quic_varint:encode_len(DataSize) +
         DataSize + ?RETRANSMIT_OVERHEAD.
-
-%% A stream window holds back only its stream (RFC 9000 Section 4.1).
-park_blocked_head(StreamId, Offset, #state{streams = Streams} = State) ->
-    case Streams of
-        #{StreamId := #stream_state{send_max_data = Max}} when Offset >= Max ->
-            #state{send_queue = PQ, send_parked = Parked} = State,
-            {{value, Entry}, PQ1} = quic_pqueue:out(PQ),
-            Q = park_entry(Entry, maps:get(StreamId, Parked, queue:new())),
-            process_send_queue(State#state{send_queue = PQ1, send_parked = Parked#{StreamId => Q}});
-        _ ->
-            State
-    end.
-
-%% A parked stream's entries stay in offset order.
-park_entry({_, _, Offset, _, _, _} = Entry, Q) ->
-    case queue:peek(Q) of
-        {value, {_, _, Head, _, _, _}} when Offset < Head -> queue:in_r(Entry, Q);
-        _ -> queue:in(Entry, Q)
-    end.
-
-%% Parked entries the new limit has room for go back behind the stream's
-%% queued ones, which all have lower offsets.
-unpark_stream(StreamId, Max, #state{send_parked = Parked} = State) ->
-    case Parked of
-        #{StreamId := Q} ->
-            {Ready, Rest} = split_parked(Q, Max, []),
-            Urgency = get_stream_urgency(StreamId, State#state.streams),
-            PQ = lists:foldl(
-                fun(E, Acc) -> quic_pqueue:in(E, Urgency, Acc) end,
-                State#state.send_queue,
-                lists:reverse(Ready)
-            ),
-            Parked1 =
-                case queue:is_empty(Rest) of
-                    true -> maps:remove(StreamId, Parked);
-                    false -> Parked#{StreamId := Rest}
-                end,
-            State#state{send_queue = PQ, send_parked = Parked1};
-        _ ->
-            State
-    end.
-
-%% The entries a limit of Max admits, last first.
-split_parked(Q, Max, Acc) ->
-    case queue:peek(Q) of
-        {value, {_, _, Offset, _, _, Size}} when Offset < Max; Offset + Size =< Max ->
-            split_parked(queue:drop(Q), Max, [queue:head(Q) | Acc]);
-        _ ->
-            {Acc, Q}
-    end.
 
 %% Check flow control limits for queued data
 %% Returns ok | {blocked, connection | {stream, StreamId}}
@@ -13639,31 +13564,6 @@ check_send_queue_flow_control(StreamId, Offset, DataSize, #state{
             end
     end.
 
-%% Replace a flow-control-blocked head entry with the prefix that fits plus
-%% the remainder, both at the front so stream order is preserved. Returns
-%% false when nothing fits, when the whole entry fits (the caller should not
-%% have been blocked), or for a zero-length FIN-only entry.
-split_blocked_head(#state{send_queue = PQ, send_queue_count = QueueCount} = State) ->
-    case quic_pqueue:peek(PQ) of
-        {value, {stream_data, StreamId, Offset, Data, Fin, DataSize}} ->
-            case blocked_head_allowance(StreamId, Offset, State) of
-                Allowed when Allowed > 0, Allowed < DataSize ->
-                    {{value, _}, PQ1} = quic_pqueue:out(PQ),
-                    <<Head:Allowed/binary, Tail/binary>> = Data,
-                    Urgency = get_stream_urgency(StreamId, State#state.streams),
-                    TailEntry =
-                        {stream_data, StreamId, Offset + Allowed, Tail, Fin, DataSize - Allowed},
-                    HeadEntry = {stream_data, StreamId, Offset, Head, false, Allowed},
-                    PQ2 = quic_pqueue:in_front(TailEntry, Urgency, PQ1),
-                    PQ3 = quic_pqueue:in_front(HeadEntry, Urgency, PQ2),
-                    {ok, State#state{send_queue = PQ3, send_queue_count = QueueCount + 1}};
-                _ ->
-                    false
-            end;
-        _ ->
-            false
-    end.
-
 %% Bytes of the entry at Offset that both connection and stream windows admit.
 blocked_head_allowance(StreamId, Offset, #state{
     max_data_remote = MaxDataRemote,
@@ -13697,84 +13597,72 @@ count_sent(StreamId, End, #state{streams = Streams, data_sent = DataSent} = Stat
             State
     end.
 
-%% Actually process the queue entry (called after flow control check passes)
-process_send_queue_entry(
-    #state{
-        send_queue = PQ,
-        send_queue_bytes = QueueBytes,
-        send_queue_count = QueueCount
-    } = State
-) ->
-    case quic_pqueue:out(PQ) of
-        {empty, _} ->
-            State;
-        {{value, {retransmit_stream, StreamId, Offset, Data, Fin, DataSize}}, NewPQ} ->
-            %% Lost data being retransmitted: send via the CC-checked retransmit
-            %% path. No data_sent bump and no flow-control consumption (those were
-            %% accounted on the original send). If CC blocks again,
-            %% send_retransmit_frames_cc/2 re-enqueues it (version bump stops the
-            %% drain loop below).
-            State1 = State#state{
-                send_queue = NewPQ,
-                send_queue_bytes = max(0, QueueBytes - DataSize),
-                send_queue_count = max(0, QueueCount - 1)
-            },
-            Frame = {stream, StreamId, Offset, Data, Fin},
-            State2 = send_retransmit_frames_cc([Frame], State1),
-            case quic_pqueue:is_empty(State2#state.send_queue) of
-                true ->
-                    State2;
-                false ->
-                    case State2#state.send_queue_version =:= State1#state.send_queue_version of
-                        true -> process_send_queue(State2);
-                        false -> State2
-                    end
-            end;
-        {{value, {stream_data, StreamId, Offset, Data, Fin, DataSize}}, NewPQ} ->
-            %% Decrement queue bytes and entry count for dequeued data.
-            %% DataSize is cached in entry; if data is re-queued,
-            %% queue_stream_data will increment appropriately.
-            DecrementedQueueBytes = max(0, QueueBytes - DataSize),
-            DecrementedQueueCount = max(0, QueueCount - 1),
-            State1 = State#state{
-                send_queue = NewPQ,
-                send_queue_bytes = DecrementedQueueBytes,
-                send_queue_count = DecrementedQueueCount
-            },
-            {State2, BytesSent} = send_stream_data_fragmented_tracked(
-                StreamId, Offset, Data, Fin, State1, front
-            ),
-            %% Only update data_sent for connection-level flow control accounting.
-            %% send_offset was already advanced when the data was first queued
-            %% (in do_send_data) to prevent offset overlap bugs.
-            State3a = count_sent(StreamId, Offset + BytesSent, State2),
-            %% A queued write that carried FIN closes the send side only
-            %% here: do_send_data could not mark it (the write was still
-            %% queued). The queue-count check rules out a zero-length FIN
-            %% entry that was re-queued rather than sent (0 =:= 0 lies).
-            EntrySent =
-                BytesSent =:= DataSize andalso
-                    State3a#state.send_queue_count =:= DecrementedQueueCount,
-            State3 =
-                case Fin andalso EntrySent of
-                    true -> mark_fin_sent(StreamId, State3a);
-                    false -> State3a
-                end,
-            %% If data was queued again (cwnd still full), stop processing
-            case quic_pqueue:is_empty(State3#state.send_queue) of
-                true ->
-                    State3;
-                false ->
-                    %% Check if we just queued more data (cwnd full)
-                    %% Use version counter for fast comparison (avoids structural equality on 8-tuple)
-                    case State3#state.send_queue_version =:= State1#state.send_queue_version of
-                        % Keep processing (check flow control again)
-                        true -> process_send_queue(State3);
-                        % New data queued, cwnd full
-                        false -> State3
-                    end
-            end
-    end.
+%% The next new entry, taken off the queue and its counters.
+take_waiting(State) ->
+    take_waiting(fun quic_stream_queue:take/1, State).
+
+take_waiting(Take, #state{send_queue_bytes = Bytes, send_queue_count = Count} = State) ->
+    {Entry, Waiting} = Take(State#state.send_waiting),
+    {Entry, State#state{
+        send_waiting = Waiting,
+        send_queue_bytes = max(0, Bytes - element(6, Entry)),
+        send_queue_count = max(0, Count - 1)
+    }}.
+
+%% Send the next new entry, which both windows admit.
+send_waiting_entry(State) ->
+    send_taken_entry(take_waiting(State)).
+
+%% Send the Allowed bytes of the next new entry that both windows admit. The
+%% rest stays first of its stream.
+send_waiting_prefix(Allowed, State) ->
+    {{stream_data, StreamId, Offset, Data, Fin, _}, State1} = take_waiting(State),
+    <<Head:Allowed/binary, Tail/binary>> = Data,
+    State2 = queue_stream_data(StreamId, Offset + Allowed, Tail, Fin, State1, front),
+    send_taken_entry({{stream_data, StreamId, Offset, Head, false, Allowed}, State2}).
+
+%% What cannot be sent (cwnd, pacing or the burst budget) goes back first
+%% of its stream, which stops the drain.
+send_taken_entry({{stream_data, StreamId, Offset, Data, Fin, Size}, State1}) ->
+    {State2, BytesSent} = send_stream_data_fragmented_tracked(
+        StreamId, Offset, Data, Fin, State1, front
+    ),
+    %% Only update data_sent for connection-level flow control accounting.
+    %% send_offset was already advanced when the data was first queued
+    %% (in do_send_data) to prevent offset overlap bugs.
+    State3 = count_sent(StreamId, Offset + BytesSent, State2),
+    %% A queued write that carried FIN closes the send side only
+    %% here: do_send_data could not mark it (the write was still
+    %% queued). The queue-count check rules out a zero-length FIN
+    %% entry that was re-queued rather than sent (0 =:= 0 lies).
+    EntrySent =
+        BytesSent =:= Size andalso
+            State3#state.send_queue_count =:= State1#state.send_queue_count,
+    State4 = fin_sent_if(Fin andalso EntrySent, StreamId, State3),
+    continue_drain(State1, State4).
+
+%% Send the next lost data again: via the CC-checked retransmit path. No
+%% data_sent bump and no flow-control consumption (those were accounted on
+%% the original send).
+send_retransmit_entry(State) ->
+    #state{send_queue = PQ, send_queue_bytes = Bytes, send_queue_count = Count} = State,
+    {{value, {retransmit_stream, StreamId, Offset, Data, Fin, DataSize}}, NewPQ} =
+        quic_pqueue:out(PQ),
+    State1 = State#state{
+        send_queue = NewPQ,
+        send_queue_bytes = max(0, Bytes - DataSize),
+        send_queue_count = max(0, Count - 1)
+    },
+    continue_drain(
+        State1, send_retransmit_frames_cc([{stream, StreamId, Offset, Data, Fin}], State1)
+    ).
+
+%% An entry that was queued again could not be sent, and nor can the next.
+%% The version counter tells without comparing the queues.
+continue_drain(#state{send_queue_version = Version}, #state{send_queue_version = Version} = State) ->
+    process_send_queue(State);
+continue_drain(_Before, State) ->
+    State.
 
 %% Send data that was queued before connection was established. The
 %% writes go out as one batch, as coalesced_sends/2 does for writes
@@ -14093,38 +13981,25 @@ tell_owner_stream_acked(_StreamId, _Stream, _State) ->
 %% truncate a straddling entry to ReliableSize - Offset (clearing Fin); keep
 %% entries fully below. Mirrors remove_stream_from_queue/2 bookkeeping and bumps
 %% send_queue_version since entry payloads change.
-trim_stream_send_queue(
-    StreamId, ReliableSize, #state{send_queue = PQ, send_parked = Parked} = State
-) ->
-    {Parked1, ParkedBytes, ParkedCount} = trim_parked(StreamId, ReliableSize, Parked),
+trim_stream_send_queue(StreamId, ReliableSize, #state{send_queue = PQ} = State) ->
+    {WaitingBytes, WaitingCount, Waiting} =
+        quic_stream_queue:truncate(StreamId, ReliableSize, State#state.send_waiting),
     {NewQueues, RemovedBytes, RemovedCount} =
         lists:foldl(
             fun(I, {Queues, Bytes, Count}) ->
                 {Kept, DBytes, DCount} = trim_bucket(element(I, PQ), StreamId, ReliableSize),
                 {[Kept | Queues], Bytes + DBytes, Count + DCount}
             end,
-            {[], ParkedBytes, ParkedCount},
+            {[], WaitingBytes, WaitingCount},
             lists:seq(1, 8)
         ),
     State#state{
         send_queue = list_to_tuple(lists:reverse(NewQueues)),
-        send_parked = Parked1,
+        send_waiting = Waiting,
         send_queue_bytes = max(0, State#state.send_queue_bytes - RemovedBytes),
         send_queue_count = max(0, State#state.send_queue_count - RemovedCount),
         send_queue_version = State#state.send_queue_version + 1
     }.
-
-trim_parked(StreamId, ReliableSize, Parked) ->
-    case Parked of
-        #{StreamId := Q} ->
-            {Kept, DBytes, DCount} = trim_bucket(Q, StreamId, ReliableSize),
-            case queue:is_empty(Kept) of
-                true -> {maps:remove(StreamId, Parked), DBytes, DCount};
-                false -> {Parked#{StreamId := Kept}, DBytes, DCount}
-            end;
-        _ ->
-            {Parked, 0, 0}
-    end.
 
 %% Trim one priority bucket. DCount counts fully-dropped entries only (a
 %% truncated entry stays in the queue).
@@ -14144,8 +14019,10 @@ trim_bucket(Q, StreamId, ReliableSize) ->
         queue:to_list(Q)
     ).
 
-trim_entry({Tag, SId, Offset, Data, _Fin, DataSize}, StreamId, ReliableSize) when
-    (Tag =:= stream_data orelse Tag =:= retransmit_stream) andalso SId =:= StreamId
+trim_entry(
+    {retransmit_stream = Tag, SId, Offset, Data, _Fin, DataSize}, StreamId, ReliableSize
+) when
+    SId =:= StreamId
 ->
     if
         Offset >= ReliableSize ->
@@ -14165,32 +14042,12 @@ trim_entry(_Entry, _StreamId, _ReliableSize) ->
 %% dropped with the reset, but a later write, its FIN included, can go out
 %% ahead of it: send_highest is the highest offset sent.
 reset_final_size(
-    StreamId,
-    #stream_state{send_offset = Offset, send_highest = Highest},
-    #state{send_queue = PQ} = State
+    StreamId, #stream_state{send_offset = Offset, send_highest = Highest}, State
 ) ->
-    Sent =
-        case State#state.send_parked of
-            #{StreamId := Q} -> min(Offset, element(3, queue:get(Q)));
-            _ -> Offset
-        end,
-    Unsent = lists:foldl(
-        fun(I, Acc) ->
-            queue:fold(
-                fun
-                    ({stream_data, SId, QOffset, _, _, _}, A) when SId =:= StreamId ->
-                        min(QOffset, A);
-                    (_, A) ->
-                        A
-                end,
-                Acc,
-                element(I, PQ)
-            )
-        end,
-        Sent,
-        lists:seq(1, 8)
-    ),
-    max(Unsent, Highest).
+    case quic_stream_queue:first_offset(StreamId, State#state.send_waiting) of
+        undefined -> max(Offset, Highest);
+        Unsent -> max(min(Offset, Unsent), Highest)
+    end.
 
 %% True while data of StreamId below Limit is still owed: in flight, or
 %% queued. The in-flight list is the short one, so it is asked first.
@@ -14201,43 +14058,31 @@ send_pending(StreamId, Limit, State) ->
 %% True if the send queue holds STREAM/retransmit data for StreamId starting
 %% before ReliableSize (reliable bytes still owed).
 stream_has_queued_below(StreamId, ReliableSize, #state{send_queue = PQ} = State) ->
-    parked_below(StreamId, ReliableSize, State) orelse
-        (queue_may_hold_below(StreamId, ReliableSize, State) andalso
+    waiting_below(StreamId, ReliableSize, State) orelse
+        (may_hold_lost_data(StreamId, State) andalso
             queued_below(StreamId, ReliableSize, PQ)).
 
-%% False when the send queue cannot hold data of StreamId below Limit, so
-%% the scan of every bucket is skipped. New data is queued at or above the
-%% stream's send_highest, what lies below it was sent at least once, and
-%% only a retransmission queues that again (enqueue_retransmit_stream/5,
-%% which sets retransmit_queued). A stream we do not know is scanned.
-queue_may_hold_below(StreamId, Limit, #state{streams = Streams}) ->
-    case Streams of
-        #{StreamId := #stream_state{send_highest = Highest, retransmit_queued = Retx}} ->
-            Retx orelse Highest < Limit;
-        _ ->
-            true
+waiting_below(StreamId, ReliableSize, State) ->
+    case quic_stream_queue:first_offset(StreamId, State#state.send_waiting) of
+        undefined -> false;
+        Offset -> Offset < ReliableSize
     end.
 
-parked_below(StreamId, ReliableSize, #state{send_parked = Parked}) ->
-    case Parked of
-        #{StreamId := Q} ->
-            {value, {_, _, Offset, _, _, _}} = queue:peek(Q),
-            Offset < ReliableSize;
-        _ ->
-            false
+%% False when no lost data of the stream is queued, so the scan of every
+%% bucket is skipped: enqueue_retransmit_stream/5 sets retransmit_queued. A
+%% stream we do not know is scanned.
+may_hold_lost_data(StreamId, #state{streams = Streams}) ->
+    case Streams of
+        #{StreamId := #stream_state{retransmit_queued = Queued}} -> Queued;
+        _ -> true
     end.
 
 queued_below(StreamId, ReliableSize, PQ) ->
     lists:any(
         fun(I) ->
             lists:any(
-                fun
-                    ({Tag, SId, Offset, _Data, _Fin, _DataSize}) when
-                        Tag =:= stream_data orelse Tag =:= retransmit_stream
-                    ->
-                        SId =:= StreamId andalso Offset < ReliableSize;
-                    (_) ->
-                        false
+                fun({retransmit_stream, SId, Offset, _Data, _Fin, _DataSize}) ->
+                    SId =:= StreamId andalso Offset < ReliableSize
                 end,
                 queue:to_list(element(I, PQ))
             )
@@ -14269,7 +14114,10 @@ do_set_stream_priority(StreamId, Urgency, Incremental, #state{streams = Streams}
                 incremental = Incremental
             },
             {ok, State#state{
-                streams = maps:put(StreamId, NewStreamState, Streams)
+                streams = maps:put(StreamId, NewStreamState, Streams),
+                send_waiting = quic_stream_queue:set_urgency(
+                    StreamId, Urgency, State#state.send_waiting
+                )
             }};
         error ->
             {error, unknown_stream}
@@ -15077,7 +14925,7 @@ uncovered(_Start, End, [{_, E} | Rest]) ->
 slice(Data, Pos, Len) ->
     binary:part(iolist_to_binary(Data), Pos, Len).
 
-%% Only retransmissions: parked and stream_data entries were never sent.
+%% New data waiting in send_waiting was never sent, so never acknowledged.
 drop_acked_from_send_queue(Index, #state{send_queue = PQ} = State) ->
     {Buckets, Bytes, Count} = lists:foldl(
         fun(I, {Acc, B, C}) ->
@@ -15661,7 +15509,7 @@ start_timer(Delay, Message) -> erlang:start_timer(Delay, self(), Message).
 %% Handle pacing timeout - drain queued data
 %% Note: pacing_timer is already set to undefined by the handler before calling this
 %% Fast path: send_queue_count == 0 implies queue is empty, avoiding the
-%% O(8) bucket walk in quic_pqueue:is_empty/1. Byte count is NOT safe here
+%% search for the next entry. Byte count is NOT safe here
 %% because zero-byte FIN-only entries can sit in the queue with bytes=0.
 handle_pacing_timeout(State0) ->
     %% Handshake packets the pacer refused are not in the application
@@ -15681,12 +15529,12 @@ handle_pacing_timeout(State0) ->
 
 %% Check if we need to reschedule pacing timer after processing queue
 maybe_reschedule_pacing(
-    #state{send_queue = PQ, cc_state = CCState, cfg = #conn_cfg{pacing_enabled = true}} = State
+    #state{cc_state = CCState, cfg = #conn_cfg{pacing_enabled = true}} = State
 ) ->
-    case quic_pqueue:is_empty(PQ) of
-        true ->
+    case next_to_send(State) of
+        empty ->
             State;
-        false ->
+        _Entry ->
             %% Check if pacing would block the next send
             MaxChunkSize = get_max_stream_data_per_packet(State),
             PacketSize = MaxChunkSize + ?PACKET_OVERHEAD,

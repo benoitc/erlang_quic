@@ -58,9 +58,8 @@ stop_sending(S) ->
 plain_resets(#state{pend_frames = Frames}) ->
     [F || {reset_stream, _, _, _} = F <- Frames].
 
-queued_ranges(#state{send_queue = PQ}) ->
+queued_ranges(State) ->
     [
         {Offset, Size}
-     || I <- lists:seq(1, 8),
-        {stream_data, ?STREAM, Offset, _, _, Size} <- queue:to_list(element(I, PQ))
+     || {?STREAM, Offset, Size} <- quic_connection_test_support:queued_entries(State)
     ].

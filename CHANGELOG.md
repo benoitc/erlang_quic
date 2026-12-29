@@ -29,10 +29,17 @@ served as before.
   those could still fill the mailbox of the process reading the body (RFC
   9000 Section 4.1). The last event of a body can still be empty.
 - A stream could stop sending for good although the peer had granted it
-  more credit (RFC 9000 Section 4.1). It happened when several streams of
-  a connection waited for stream credit at once and the application kept
-  writing to them: large uploads from a client, or large responses from a
-  server, to a peer that reads slowly. Releases since 2.7.0 are affected.
+  more credit (RFC 9000 Section 4.1). It happened when streams waited for
+  credit while the application kept writing or changed a stream's
+  priority: large uploads from a client, or large responses from a server,
+  to a peer that reads slowly. Releases since 2.7.0 are affected.
+- Lost data that has to be sent again, and the end of a stream (a FIN
+  without data), no longer wait behind another stream's new data when the
+  connection's credit is used up. They need no credit (RFC 9000 Section
+  4.1), and a peer that waited for them before reading on never granted
+  any.
+- `quic:set_stream_priority/4` now applies to the data a stream already has
+  waiting, not only to what is written afterwards.
 
 ### Fixed
 - With `reset_stream_at` enabled, out-of-order data still buffered on a

@@ -77,10 +77,10 @@ covered(PN, Ranges) ->
 burst_remainder_requeued_in_front_test() ->
     ?assertEqual([0, 1000], quic_connection_test_support:requeued_offsets(front)).
 
-%% A fresh send carries the highest offset and is appended. Also shows the
-%% helper can tell the two positions apart.
-fresh_send_requeued_at_back_test() ->
-    ?assertEqual([1000, 0], quic_connection_test_support:requeued_offsets(back)).
+%% Where the caller says the data goes decides when its stream is served,
+%% never the order of the stream's data.
+requeued_data_follows_its_offset_test() ->
+    ?assertEqual([0, 1000], quic_connection_test_support:requeued_offsets(back)).
 
 large_write_test_() ->
     {timeout, 60, fun a_write_past_the_window_arrives_whole_and_in_order/0}.
