@@ -115,7 +115,8 @@ parked_entries_keep_stream_order_test() ->
 parked_entries_keep_their_urgency_test() ->
     S0 = queue([{4, 0}, {0, 0}], ?S:state_with_send_windows([{0, 1, 0}, {4, 5, 0}], ?WIN)),
     S1 = quic_connection:process_send_queue(S0),
-    S2 = quic_connection:unpark_stream(0, ?WIN, quic_connection:unpark_stream(4, ?WIN, S1)),
+    Unblock = fun(Id, Q) -> quic_stream_queue:unblock(Id, ?WIN, Q) end,
+    S2 = S1#state{send_waiting = Unblock(0, Unblock(4, S1#state.send_waiting))},
     ?assertMatch({value, {stream_data, 0, 0, _, _, ?SIZE}}, ?S:queue_head(S2)),
     ?assertEqual([], ?S:parked_entries(S2)).
 
@@ -173,15 +174,14 @@ a_write_while_parked_waits_behind_the_parked_data_test() ->
     S4 = quic_connection:process_frame(app, {max_data, 3 * ?SIZE}, S3),
     ?assertEqual({3 * ?SIZE, []}, {highest(S4), ?S:queued_entries(S4)}).
 
-%% Another stream, held by connection credit, stops the drain with one entry
-%% of the blocked stream parked and one still queued. A write made then
-%% waits behind both, so a new limit finds the lowest data first.
+%% Another stream, held by connection credit, stops the drain while the
+%% blocked stream has data on both sides of it. A write made then waits
+%% behind both, so a new limit finds the lowest data first.
 a_write_between_parked_and_queued_data_keeps_the_order_test() ->
     S0 = queue(
         [{0, 0}, {4, 0}, {0, ?SIZE}], ?S:state_with_send_windows([{0, 3, 0}, {4, 3, ?WIN}], 0)
     ),
     S1 = quic_connection:process_send_queue(S0),
-    ?assertEqual([{0, 0, ?SIZE}], ?S:parked_entries(S1)),
     S2 = queue([{0, 2 * ?SIZE}], S1),
     S3 = quic_connection:process_frame(app, {max_data, ?WIN}, S2),
     ?assertEqual(
@@ -192,54 +192,181 @@ a_write_between_parked_and_queued_data_keeps_the_order_test() ->
     S5 = quic_connection:process_frame(app, {max_stream_data, 0, 2 * ?SIZE}, S4),
     ?assertEqual(2 * ?SIZE, highest(S5)).
 
-%% However writes, stream limits and connection limits interleave, what is
-%% parked stays in offset order, no parked data is below the limit after a
-%% drain, and everything is sent once the limits allow it.
-parked_data_never_waits_below_the_limit_test_() ->
+%% The same state, with stream credit arriving before connection credit:
+%% the first bytes of the stream are sent as soon as both allow them.
+stream_credit_before_connection_credit_test() ->
+    S1 = queue([{0, 2 * ?SIZE}], stopped_between()),
+    S2 = quic_connection:process_frame(app, {max_stream_data, 0, 3 * ?SIZE}, S1),
+    ?assertEqual(0, highest(S2)),
+    S3 = quic_connection:process_frame(app, {max_data, 2 * ?SIZE}, S2),
+    ?assertEqual({2 * ?SIZE, ?SIZE}, {S3#state.data_sent, highest(S3)}),
+    ?assertEqual([{0, ?SIZE, ?SIZE}, {0, 2 * ?SIZE, ?SIZE}], ?S:queued_entries(S3)),
+    S4 = quic_connection:process_frame(app, {max_data, 4 * ?SIZE}, S3),
+    ?assertEqual({3 * ?SIZE, []}, {highest(S4), ?S:queued_entries(S4)}).
+
+%% A stream moved to another urgency takes all its waiting data along.
+a_priority_change_keeps_the_order_test_() ->
+    [
+        {integer_to_list(Urgency), fun() ->
+            {ok, S0} = quic_connection:do_set_stream_priority(0, Urgency, false, stopped_between()),
+            S1 = queue([{0, 2 * ?SIZE}], S0),
+            S2 = quic_connection:process_frame(app, {max_data, ?WIN}, S1),
+            ?assertEqual(
+                [{0, 0, ?SIZE}, {0, ?SIZE, ?SIZE}, {0, 2 * ?SIZE, ?SIZE}], ?S:parked_entries(S2)
+            ),
+            S3 = quic_connection:process_frame(app, {max_stream_data, 0, 2 * ?SIZE}, S2),
+            ?assertEqual(2 * ?SIZE, highest(S3))
+        end}
+     || Urgency <- [1, 3, 5]
+    ].
+
+%% Waiting data is served at the stream's new urgency.
+a_priority_change_applies_to_waiting_data_test() ->
+    S0 = queue([{0, 0}, {4, 0}], ?S:state_with_send_windows([{0, 3, ?WIN}, {4, 3, ?WIN}], 0)),
+    {ok, S1} = quic_connection:do_set_stream_priority(4, 1, false, S0),
+    S2 = quic_connection:process_frame(app, {max_data, ?SIZE}, S1),
+    ?assertEqual([{0, 0, ?SIZE}], ?S:queued_entries(S2)).
+
+%% Connection credit that ends inside an entry sends the part it covers,
+%% and the rest is first when more comes.
+credit_ending_inside_an_entry_test() ->
+    S0 = queue(
+        [{0, 0}, {4, 0}, {0, ?SIZE}], ?S:state_with_send_windows([{0, 3, ?WIN}, {4, 3, ?WIN}], 0)
+    ),
+    S1 = quic_connection:process_frame(app, {max_data, 400}, S0),
+    ?assertEqual({400, 400}, {S1#state.data_sent, highest(S1)}),
+    ?assertEqual([{0, 400, 600}, {4, 0, ?SIZE}, {0, ?SIZE, ?SIZE}], ?S:queued_entries(S1)),
+    S2 = quic_connection:process_frame(app, {max_data, ?SIZE + 100}, S1),
+    ?assertEqual([{4, 100, 900}, {0, ?SIZE, ?SIZE}], ?S:queued_entries(S2)),
+    ?assertEqual(2, S2#state.send_queue_count),
+    ?assertEqual(2 * ?SIZE - 100, S2#state.send_queue_bytes).
+
+%% A FIN alone needs no connection credit, so another stream's data that
+%% waits for some does not hold it back: the peer can be waiting for the
+%% FIN before it reads.
+fin_is_sent_past_data_waiting_for_connection_credit_test() ->
+    S0 = queue([{4, 0}], ?S:state_with_send_windows([{0, 3, ?WIN}, {4, 3, ?WIN}], ?SIZE)),
+    S1 = quic_connection:process_send_queue(S0),
+    ?assertEqual({?SIZE, []}, {S1#state.data_sent, ?S:queued_entries(S1)}),
+    S2 = quic_connection:queue_stream_data(0, 0, <<>>, true, queue([{4, ?SIZE}], S1)),
+    ?assertEqual(2, S2#state.send_queue_count),
+    S3 = quic_connection:process_send_queue(S2),
+    ?assertEqual([{4, ?SIZE, ?SIZE}], ?S:queued_entries(S3)),
+    #{0 := #stream_state{send_fin = FinSent}} = S3#state.streams,
+    ?assert(FinSent).
+
+%% Lost data was counted when it was first sent, so more urgent new data
+%% waiting for connection credit does not hold it back either.
+lost_data_is_sent_past_data_waiting_for_connection_credit_test() ->
+    S0 = queue([{4, 0}], ?S:state_with_send_windows([{0, 5, ?WIN}, {4, 1, ?WIN}], 0)),
+    S1 = quic_connection:enqueue_retransmit_stream(0, 0, <<"lost">>, false, S0),
+    S2 = quic_connection:process_send_queue(S1),
+    ?assertEqual([{4, 0, ?SIZE}], ?S:queued_entries(S2)),
+    ?assertEqual(0, S2#state.data_sent).
+
+%% Stream 0 is blocked with data queued on both sides of stream 4's, which
+%% waits for connection credit.
+stopped_between() ->
+    quic_connection:process_send_queue(
+        queue(
+            [{0, 0}, {4, 0}, {0, ?SIZE}],
+            ?S:state_with_send_windows([{0, 3, 0}, {4, 3, ?WIN}], 0)
+        )
+    ).
+
+%% However writes, FINs, priority changes, stream limits and connection
+%% limits interleave, a drain leaves waiting only what a limit holds back:
+%% each stream's data in order, starting where what was sent ends, with
+%% either its own window or the connection's used up. Once the limits allow
+%% it, everything is sent.
+only_a_limit_holds_data_back_test_() ->
     {timeout, 60, fun() ->
         lists:foreach(
             fun(Seed) ->
                 _ = rand:seed(exsss, {Seed, Seed, Seed}),
-                interleave(Seed)
+                try
+                    interleave()
+                catch
+                    Class:Reason:Stack -> erlang:raise(Class, {seed, Seed, Reason}, Stack)
+                end
             end,
-            lists:seq(1, 500)
+            lists:seq(1, 1000)
         )
     end}.
 
-interleave(Seed) ->
-    Windows = #{0 => 0, 4 => 0, 8 => 0, conn => 0},
-    S0 = ?S:state_with_send_windows([{Id, 3, 0} || Id <- [0, 4, 8]], 0),
-    {S, _} = lists:foldl(fun(_, Acc) -> step(Seed, Acc) end, {S0, Windows}, lists:seq(1, 60)),
-    Open = lists:foldl(
-        fun(Id, Acc) -> quic_connection:process_frame(app, {max_stream_data, Id, ?WIN}, Acc) end,
-        quic_connection:process_frame(app, {max_data, ?WIN}, S),
-        [0, 4, 8]
-    ),
-    ?assertEqual({Seed, []}, {Seed, ?S:queued_entries(Open)}).
-
-step(Seed, {S0, Windows}) ->
-    Id = lists:nth(rand:uniform(3), [0, 4, 8]),
-    More = rand:uniform(3 * ?SIZE),
-    {S, Windows1} =
-        case rand:uniform(4) of
-            1 ->
-                Max = map_get(Id, Windows) + More,
-                {
-                    quic_connection:process_frame(app, {max_stream_data, Id, Max}, S0),
-                    Windows#{Id := Max}
-                };
-            2 ->
-                Max = map_get(conn, Windows) + More,
-                {quic_connection:process_frame(app, {max_data, Max}, S0), Windows#{conn := Max}};
-            _ ->
-                #{Id := #stream_state{send_offset = Offset}} = S0#state.streams,
-                Data = binary:copy(<<"x">>, rand:uniform(?SIZE)),
-                {?S:queue_stream(S0, Id, Offset, Data), Windows}
+interleave() ->
+    Ids = [0, 4, 8],
+    S0 = ?S:state_with_send_windows([{Id, 3, 0} || Id <- Ids], 0),
+    S1 = lists:foldl(fun(_, Acc) -> step(Acc) end, S0, lists:seq(1, 60)),
+    %% Both orders of arrival for the last credit too.
+    Frames = [{max_stream_data, Id, ?WIN} || Id <- Ids],
+    Last =
+        case rand:uniform(2) of
+            1 -> [{max_data, ?WIN} | Frames];
+            2 -> Frames ++ [{max_data, ?WIN}]
         end,
-    Parked = ?S:parked_entries(S),
-    ?assertEqual({Seed, lists:sort(Parked)}, {Seed, Parked}),
-    ?assertEqual({Seed, []}, {Seed, [E || {I, O, _} = E <- Parked, O < map_get(I, Windows1)]}),
-    {S, Windows1}.
+    S2 = lists:foldl(fun(F, Acc) -> quic_connection:process_frame(app, F, Acc) end, S1, Last),
+    ?assertEqual({[], 0, 0}, {
+        ?S:queued_entries(S2), S2#state.send_queue_bytes, S2#state.send_queue_count
+    }),
+    [
+        ?assertEqual(Offset, Highest)
+     || #stream_state{send_offset = Offset, send_highest = Highest} <- maps:values(
+            S2#state.streams
+        )
+    ].
+
+step(#state{streams = Streams} = S0) ->
+    Id = lists:nth(rand:uniform(3), [0, 4, 8]),
+    #{Id := #stream_state{send_offset = Offset, send_max_data = Max} = Stream} = Streams,
+    More = rand:uniform(2 * ?SIZE),
+    S1 =
+        case rand:uniform(9) of
+            N when N =< 2 ->
+                quic_connection:process_frame(app, {max_stream_data, Id, Max + More}, S0);
+            N when N =< 4 ->
+                Limit = S0#state.max_data_remote + More,
+                quic_connection:process_frame(app, {max_data, Limit}, S0);
+            5 ->
+                {ok, S} = quic_connection:do_set_stream_priority(
+                    Id, rand:uniform(8) - 1, false, S0
+                ),
+                S;
+            _ when Stream#stream_state.state =:= closed ->
+                S0;
+            6 ->
+                %% The last write of the stream; `closed' marks it for this test.
+                Closed = S0#state{streams = Streams#{Id := Stream#stream_state{state = closed}}},
+                quic_connection:queue_stream_data(Id, Offset, <<>>, true, Closed);
+            _ ->
+                ?S:queue_stream(S0, Id, Offset, binary:copy(<<"x">>, rand:uniform(?SIZE)))
+        end,
+    S2 = S1#state{burst_sent = 0},
+    held_by_a_limit(quic_connection:process_send_queue(S2)),
+    %% Often go on without the drain, as a burst or cwnd stop would.
+    S2.
+
+held_by_a_limit(#state{streams = Streams, data_sent = Sent, max_data_remote = MaxData} = S) ->
+    ?assert(Sent =< MaxData),
+    Entries = ?S:queued_entries(S),
+    ?assertEqual(S#state.send_queue_count, length(Entries)),
+    ?assertEqual(S#state.send_queue_bytes, lists:sum([Size || {_, _, Size} <- Entries])),
+    maps:foreach(
+        fun(Id, #stream_state{send_highest = Highest, send_max_data = Max, send_offset = End}) ->
+            ?assert(Highest =< Max),
+            Waiting = [{Offset, Size} || {I, Offset, Size} <- Entries, I =:= Id],
+            ?assertEqual(End, contiguous(Highest, Waiting)),
+            case Waiting of
+                [] -> ok;
+                [{_, 0} | _] -> error({fin_held_back, Id});
+                _ -> ?assert(Highest =:= Max orelse Sent =:= MaxData)
+            end
+        end,
+        Streams
+    ).
+
+contiguous(At, []) -> At;
+contiguous(At, [{At, Size} | Rest]) -> contiguous(At + Size, Rest).
 
 highest(#state{streams = #{0 := #stream_state{send_highest = Highest}}}) -> Highest.
 

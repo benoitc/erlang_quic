@@ -36,14 +36,14 @@ a_fully_sent_stream_is_settled_without_a_scan_test() ->
     %% What the other streams have queued is left alone.
     ?assertEqual(?QUEUED, length([E || {4, _, _} = E <- ?S:queued_entries(S1)])).
 
-%% A stream waiting for the rest of its data to be sent is not settled,
-%% and looking is what finds that out.
+%% A stream waiting for the rest of its data to be sent is not settled:
+%% its own queue says so, without a scan.
 a_stream_with_unsent_data_waits_test() ->
     S0 = ?S:queue_stream(fully_sent(), 0, 60, binary:copy(<<1>>, 40)),
     {S1, Scans} = counting_scans(fun() ->
         quic_connection:settle_fin_ack(0, with_highest(0, 60, S0))
     end),
-    ?assertEqual(1, Scans),
+    ?assertEqual(0, Scans),
     ?assertEqual(#{0 => ?FINAL}, S1#state.pending_fin_reclaim),
     ?assertNot(send_done(S1, 0)).
 

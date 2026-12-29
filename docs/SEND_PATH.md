@@ -30,22 +30,34 @@ fragmented when larger than one packet can carry. It is sent now, or queued
 because the congestion window or the peer's window has no room.
 
 A write is also queued when its stream still has data waiting, whatever room
-the window has: `behind_own_data/3` compares the stream's `send_offset` (bytes
-accepted) with its `send_highest` (bytes sent). A stream's writes therefore
+the window has. A stream's writes therefore
 leave in the order they were made. Without this a small write, a FIN sent on
 its own most of all, went out ahead of the stream's queued data.
 
-**`queue_stream_data/5`** parks a write that cannot go now. It never refuses:
-part of the write may already be on the wire by then. Entries live in a
-bucket-per-urgency priority queue (RFC 9218, urgency 0 to 7), so insertion is
-constant time and the drain order matches stream priority. `send_queue_bytes`,
-`send_queue_count` and `send_queue_version` track it; the count, not the byte
-total, decides emptiness, because a FIN-only entry carries no bytes.
+**`queue_stream_data/5`** keeps a write that cannot go now. It never refuses:
+part of the write may already be on the wire by then. New data waits in
+`quic_stream_queue` (`send_waiting` in the state): one queue per stream, in
+offset order, and a schedule of the streams that may send, by urgency (RFC
+9218, 0 to 7) and then in the order the data was queued. When you change
+something here, move the stream and not its data: that is what keeps the data
+in order when a window opens or closes, a priority changes or an entry is
+split. Lost data waits apart, in `send_queue` (`quic_pqueue`).
+`send_queue_bytes`, `send_queue_count` and `send_queue_version` cover both; the
+count, not the byte total, decides emptiness, because a FIN-only entry carries
+no bytes.
 
 **`process_send_queue/1`** drains after an ACK opens the window, after pacing
-releases, or on a burst continuation. It works through
-`process_send_queue_entry/1` under the burst budget and the congestion
-controller's approval.
+releases, or on a burst continuation. `next_to_send/1` picks the most urgent
+entry, lost data first within one urgency, and it is sent under the burst
+budget and the congestion controller's approval. What holds an entry back
+decides what happens next:
+
+- The stream's own window: the stream leaves the schedule until its
+  MAX_STREAM_DATA, and the drain goes on with the others.
+- The connection's window: only lost data and FINs without data still go,
+  since neither needs credit (RFC 9000 Section 4.1).
+- Congestion control, pacing or the burst budget: the unsent rest goes back
+  first of its stream, and the drain stops.
 
 **When the send side of a stream is done.** A stream's send side ends when the
 peer has acknowledged its FIN and all of its data (RFC 9000 Section 3.1, "Data

@@ -715,9 +715,8 @@ complete_migration(Owner, OldPath, NewPath) ->
     }.
 zero_byte_fin_in_queue() ->
     Entry = {stream_data, 0, 0, <<>>, true, 0},
-    PQ = quic_pqueue:in(Entry, 3, quic_pqueue:new()),
     State = #state{
-        send_queue = PQ,
+        send_waiting = quic_stream_queue:in(Entry, 3, quic_stream_queue:new()),
         send_queue_bytes = 0,
         send_queue_count = 1,
         send_queue_version = 1
@@ -725,7 +724,7 @@ zero_byte_fin_in_queue() ->
     #{
         empty_by_count => (State#state.send_queue_count =:= 0),
         empty_by_bytes => (State#state.send_queue_bytes =:= 0),
-        queue_empty => quic_pqueue:is_empty(State#state.send_queue)
+        queue_empty => quic_connection:next_to_send(State) =:= empty
     }.
 
 coalesce_small_stream(DataSize) ->
@@ -736,9 +735,8 @@ coalesce_small_stream(DataSize) ->
 coalesce_small_stream(DataSize, StreamWindow, ConnWindow) ->
     Data = binary:copy(<<0>>, DataSize),
     Entry = {stream_data, 0, 0, Data, false, DataSize},
-    PQ = quic_pqueue:in(Entry, 3, quic_pqueue:new()),
     State0 = #state{
-        send_queue = PQ,
+        send_waiting = quic_stream_queue:in(Entry, 3, quic_stream_queue:new()),
         send_queue_bytes = DataSize,
         send_queue_count = 1,
         send_queue_version = 1,
@@ -870,15 +868,7 @@ requeued_offsets(Where) ->
         {timeout, _, pacing_timeout} -> ok
     after 0 -> ok
     end,
-    queued_offsets(S2#state.send_queue).
-
-queued_offsets(PQ) ->
-    case quic_pqueue:out(PQ) of
-        {{value, {stream_data, _Sid, Offset, _Data, _Fin, _Size}}, Rest} ->
-            [Offset | queued_offsets(Rest)];
-        {empty, _} ->
-            []
-    end.
+    [Offset || {_, Offset, _} <- queued_entries(S2)].
 
 %% A state that has not yet seen the peer's Initial: the peer pool is
 %% empty, as both init paths leave it. Sequence 0 must come from
@@ -1055,8 +1045,11 @@ datagrams_out(#state{socket = Socket}) ->
     N.
 
 -spec queue_head(#state{}) -> term().
-queue_head(#state{send_queue = PQ}) ->
-    quic_pqueue:peek(PQ).
+queue_head(State) ->
+    case quic_connection:next_to_send(State) of
+        empty -> empty;
+        Entry -> {value, Entry}
+    end.
 
 %% Queue Data at Offset and advance the stream's send offset past it, as
 %% a congestion-blocked write leaves it.
@@ -1070,23 +1063,22 @@ queue_stream(State, StreamId, Offset, Data) ->
         }
     }.
 
-%% {StreamId, Offset, Size} of every queued entry, in the order the queue
-%% holds them, then the parked ones by stream.
+%% {StreamId, Offset, Size} of every queued entry: lost data, new data in
+%% the order it is served, then the data of blocked streams by stream.
 -spec queued_entries(#state{}) -> [{non_neg_integer(), non_neg_integer(), non_neg_integer()}].
-queued_entries(#state{send_queue = PQ} = State) ->
+queued_entries(#state{send_queue = PQ, send_waiting = Waiting} = State) ->
+    Lost = lists:append([queue:to_list(Bucket) || Bucket <- tuple_to_list(PQ)]),
     [
         {StreamId, Offset, Size}
-     || Bucket <- tuple_to_list(PQ),
-        {_Kind, StreamId, Offset, _Data, _Fin, Size} <- queue:to_list(Bucket)
+     || {_Kind, StreamId, Offset, _Data, _Fin, Size} <- Lost ++ quic_stream_queue:to_list(Waiting)
     ] ++ parked_entries(State).
 
-%% {StreamId, Offset, Size} of every parked entry, by stream then offset.
+%% {StreamId, Offset, Size} of what the blocked streams have waiting, by stream.
 -spec parked_entries(#state{}) -> [{non_neg_integer(), non_neg_integer(), non_neg_integer()}].
-parked_entries(#state{send_parked = Parked}) ->
+parked_entries(#state{send_waiting = Waiting}) ->
     [
         {StreamId, Offset, Size}
-     || {_, Q} <- lists:sort(maps:to_list(Parked)),
-        {_Kind, StreamId, Offset, _Data, _Fin, Size} <- queue:to_list(Q)
+     || {_Kind, StreamId, Offset, _Data, _Fin, Size} <- quic_stream_queue:blocked(Waiting)
     ].
 
 %% Like state_for_admission/4 with one stream per {StreamId, Urgency,

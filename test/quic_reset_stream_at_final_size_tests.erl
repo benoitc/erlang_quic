@@ -74,9 +74,8 @@ with_stream(#state{streams = #{?STREAM := St} = Streams} = S, F) ->
 resets(#state{pend_frames = Frames}) ->
     [F || F <- lists:reverse(Frames), element(1, F) =:= reset_stream_at].
 
-queued_ranges(#state{send_queue = PQ}) ->
+queued_ranges(State) ->
     [
         {Offset, Size}
-     || I <- lists:seq(1, 8),
-        {stream_data, ?STREAM, Offset, _, _, Size} <- queue:to_list(element(I, PQ))
+     || {?STREAM, Offset, Size} <- quic_connection_test_support:queued_entries(State)
     ].
