@@ -59,6 +59,7 @@ fake_quic_test_() ->
             {a_body_is_credited_as_consumed, fun a_body_is_credited_as_consumed/0},
             {a_complete_body_is_owed_too, fun a_complete_body_is_owed_too/0},
             {bodies_are_not_buffered, fun bodies_are_not_buffered/0},
+            {empty_pieces_are_not_sent, fun empty_pieces_are_not_sent/0},
             {deferred_events_keep_their_order, fun deferred_events_keep_their_order/0},
             {resets_reach_the_owner, fun resets_reach_the_owner/0},
             {a_stopped_request_is_read_on, fun a_stopped_request_is_read_on/0},
@@ -218,6 +219,19 @@ bodies_are_not_buffered() ->
     data(Conn, Fake, 0, data_frame(Body), false),
     ?assertMatch([{request, 0, _, _, _}, {data, 0, Body, false}], events(Conn)),
     ?assertEqual(#{}, quic_h3_connection:test_stream_data_buffers(state(Conn))),
+    stop(Conn, Fake).
+
+%% An empty DATA frame has nothing to consume, so no credit would hold back
+%% a client that sends only those: the reader does not hear of them.
+empty_pieces_are_not_sent() ->
+    {Fake, Conn} = start(?OWNER_OPTS),
+    data(Conn, Fake, 0, headers_frame(<<"/a">>), false),
+    data(Conn, Fake, 0, [data_frame(<<>>) || _ <- lists:seq(1, 1000)], false),
+    data(Conn, Fake, 0, [data_frame(<<"a1">>), data_frame(<<>>)], false),
+    data(Conn, Fake, 0, data_frame(<<>>), true),
+    ?assertMatch(
+        [{request, 0, _, _, _}, {data, 0, <<"a1">>, false}, {data, 0, <<>>, true}], events(Conn)
+    ),
     stop(Conn, Fake).
 
 %% A request that waits for SETTINGS keeps its body and trailers behind it.

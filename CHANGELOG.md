@@ -18,9 +18,16 @@ All notable changes to this project will be documented in this file.
   the owner receives: `true` when the request has no body. No empty final
   `data` event follows such a request.
 
-All three are options of `quic_h3:start_server/3` and `quic_h3:accept/2`,
-and of the map a `connection_handler` returns. Without them nothing
-changes.
+These are options of `quic_h3:start_server/3` and `quic_h3:accept/2`,
+and of the map a `connection_handler` returns. Without them requests are
+served as before.
+
+### Fixed
+- An empty HTTP/3 DATA frame in the middle of a body is no longer
+  delivered as an empty `data` or `push_data` event. Such a frame uses no
+  receive credit, so with `flow_control => manual` a peer that sent only
+  those could still fill the mailbox of the process reading the body (RFC
+  9000 Section 4.1). The last event of a body can still be empty.
 
 ## [3.5.0] - 2026-12-29
 
