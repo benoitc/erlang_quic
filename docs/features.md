@@ -31,6 +31,7 @@
 - [x] Connection-level flow control (MAX_DATA)
 - [x] Stream-level flow control (MAX_STREAM_DATA)
 - [x] MAX_STREAMS limits (bidirectional and unidirectional)
+- [x] HTTP/3 server connections served by one process: `handler => none` with `flow_control => manual` on `quic_h3:start_server/3` and `accept/2`
 - [x] HTTP/3 receive backpressure: `flow_control => manual` on `quic_h3:set_stream_handler/4` or `quic_h3:request/3`, credit returned with `quic_h3:consume/3`
 
 ### Packet Handling
@@ -313,6 +314,15 @@ ok = quic:set_stream_reliable_size(Conn, StreamId, byte_size(Header)).
   `{stream_type_stop_sending, Direction, StreamId, ErrorCode}`
 - Per-connection owner override via `connection_handler` callback on
   `start_server/3` for hosting many sessions on one listener
+- `handler => none` on `start_server/3`, `accept/2` and in the
+  `connection_handler` result - Start no process per request; the owner
+  answers
+- `flow_control` option in the same places - `manual` sends request bodies
+  to the owner, which returns credit with `quic_h3:consume/3`; `auto`
+  holds them until a process registers (default: auto)
+- `request_end_stream` option in the same places - The owner gets
+  `{request, StreamId, Method, Path, Headers, EndStream}`, and no empty
+  final `data` event when `EndStream` is `true` (default: false)
 - `quic_h3:accept/2` - Start HTTP/3 on a connection an `alpn_handler`
   routed by ALPN, so one listener serves HTTP/3 beside other protocols
 

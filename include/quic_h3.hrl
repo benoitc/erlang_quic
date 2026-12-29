@@ -178,7 +178,8 @@
 
     %% Receive credit. `manual': QUIC grants it only for what the reader
     %% returns with quic_h3:consume/3. `held': a stream the peer opened,
-    %% kept to its initial window until its reader picks a mode;
+    %% kept to its initial window until its reader picks a mode, or until
+    %% its first bytes are parsed when the server's owner reads the bodies;
     %% `abandoned' one answered in full with no reader to come.
     %% `received' counts QUIC stream bytes handed to the parser,
     %% `unconsumed' payload delivered but not yet consumed,
