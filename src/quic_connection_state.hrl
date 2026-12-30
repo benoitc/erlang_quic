@@ -657,6 +657,8 @@
     hold_peer_streams = false :: boolean(),
     %% The owner asked to hear `send_ready' once the send queue drains.
     send_ready_wanted = false :: boolean(),
+    %% The owner asked to hear once every stream we ended is acknowledged.
+    fins_acked_wanted = false :: boolean(),
     %% Send queue entry count. Used as an O(1) emptiness check because
     %% send_queue_bytes can legitimately be 0 while an entry is queued
     %% (e.g. an empty FIN-only stream send enqueued under pacing).

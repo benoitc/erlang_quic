@@ -1522,6 +1522,11 @@ live_event(cast, {close, ErrorCode}, State) ->
     close_with_code(ErrorCode, State);
 live_event(info, {quic, QC, send_ready}, #state{quic_conn = QC} = State) ->
     {keep_state, tell_send_ready(State)};
+%% Asked for by maybe_close_if_drained/1.
+live_event(info, {quic, QC, fins_acked}, #state{quic_conn = QC, streams = Streams} = State) when
+    map_size(Streams) =:= 0
+->
+    close_with(normal, State);
 live_event(info, {quic, QC, {closed, Reason}}, #state{quic_conn = QC} = State) ->
     %% The owner hears a peer's error code, not the `normal' the QUIC
     %% process exits with after draining. A clean close stays `normal'.
@@ -6604,9 +6609,10 @@ close_with(Reason, State) ->
 tell_peer_goaway(#state{owner = Owner, peer_goaway_id = Id}) ->
     Owner ! {quic_h3, self(), {goaway, Id}}.
 
-maybe_close_if_drained(#state{streams = Streams} = State) when map_size(Streams) =:= 0 ->
-    close_with(normal, State);
-maybe_close_if_drained(State) ->
+%% No request is left, but closing drops what QUIC still has to send or to
+%% send again (RFC 9000 Section 10.2), so the close waits for `fins_acked'.
+maybe_close_if_drained(#state{streams = Streams, quic_conn = QuicConn} = State) ->
+    _ = map_size(Streams) =:= 0 andalso quic_connection:notify_fins_acked(QuicConn),
     {keep_state, State}.
 
 handle_connection_error(

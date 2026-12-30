@@ -35,6 +35,7 @@
     set_urgency/3,
     is_member/2,
     first_offset/2,
+    has_fin/1,
     drop/2,
     truncate/3,
     to_list/1,
@@ -202,6 +203,17 @@ first_offset(StreamId, #queue{streams = Streams}) ->
         #{} ->
             undefined
     end.
+
+%% @doc Whether the end of a stream is still waiting.
+-spec has_fin(queue()) -> boolean().
+has_fin(#queue{streams = Streams}) ->
+    lists:any(
+        fun(#stream{entries = Entries}) ->
+            {_Number, {stream_data, _, _, _, Fin, _}} = queue:last(Entries),
+            Fin
+        end,
+        maps:values(Streams)
+    ).
 
 %% @doc Drop all a stream has waiting: the bytes and entries dropped.
 -spec drop(stream_id(), queue()) -> {non_neg_integer(), non_neg_integer(), queue()}.

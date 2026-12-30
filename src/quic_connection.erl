@@ -119,6 +119,7 @@
     stream_flow_control/3,
     consume/3,
     notify_send_ready/1,
+    notify_fins_acked/1,
     send_datagram/2,
     datagram_max_size/1,
     datagram_stats/1,
@@ -433,6 +434,13 @@ release_credit(Conn) ->
 -spec notify_send_ready(pid()) -> ok.
 notify_send_ready(Conn) ->
     gen_statem:cast(Conn, notify_send_ready).
+
+%% @private Send the owner `{quic, Conn, fins_acked}' once, when the peer
+%% has acknowledged every stream we ended (at once if it already has). A
+%% stream we reset does not count. Used by quic_h3.
+-spec notify_fins_acked(pid()) -> ok.
+notify_fins_acked(Conn) ->
+    gen_statem:cast(Conn, notify_fins_acked).
 
 %% @private The reader of a manual stream has consumed up to Offset
 %% (absolute, in stream bytes); credit may advance up to one window past it.
@@ -2571,6 +2579,8 @@ closed(_EventType, _EventContent, State) ->
 
 handle_common_event(cast, notify_send_ready, _StateName, State) ->
     {keep_state, maybe_send_ready(State#state{send_ready_wanted = true})};
+handle_common_event(cast, notify_fins_acked, _StateName, State) ->
+    {keep_state, maybe_fins_acked(State#state{fins_acked_wanted = true})};
 handle_common_event(cast, hold_peer_streams, _StateName, State) ->
     {keep_state, State#state{hold_peer_streams = true}};
 handle_common_event(cast, release_credit, connected, #state{credit_hold = MaxData} = State) when
@@ -10802,7 +10812,8 @@ flushed_socket_state(SocketState) ->
 %% is the only deferred timer); `rearm' forces the PTO reset. After a
 %% receive pass (`pass') the per-pass fields are cleared and an ACK still
 %% owed gets its timer. Every event that may have drained the send
-%% queue ends here, so it is also where a wanted send_ready goes out.
+%% queue ends here, so it is also where a wanted send_ready goes out, and
+%% a wanted fins_acked.
 flush_event(#state{socket_state = SocketState0, pto_dirty = Dirty0} = State, Scope) ->
     SocketState = flushed_socket_state(SocketState0),
     Dirty = Dirty0 orelse Scope =:= rearm,
@@ -10849,7 +10860,7 @@ flush_event(#state{socket_state = SocketState0, pto_dirty = Dirty0} = State, Sco
                     ack_timer = AckTimer
                 }
         end,
-    maybe_send_ready(State1).
+    maybe_fins_acked(maybe_send_ready(State1)).
 
 %%====================================================================
 %% ACK emission and decimation (RFC 9002 Section 6.2)
@@ -11593,6 +11604,18 @@ maybe_send_ready(#state{send_ready_wanted = true, send_queue_bytes = Bytes} = St
     State#state{send_ready_wanted = false};
 maybe_send_ready(State) ->
     State.
+
+maybe_fins_acked(#state{fins_acked_wanted = false} = State) ->
+    State;
+maybe_fins_acked(#state{streams = Streams, send_waiting = Waiting, owner = Owner} = State) ->
+    Unacked = fun(#stream_state{send_fin = Fin, send_done = Done}) -> Fin andalso not Done end,
+    case quic_stream_queue:has_fin(Waiting) orelse lists:any(Unacked, maps:values(Streams)) of
+        true ->
+            State;
+        false ->
+            Owner ! {quic, self(), fins_acked},
+            State#state{fins_acked_wanted = false}
+    end.
 
 %% Reclaim a stream once every direction that applies to it is terminal.
 %% Removes the #stream_state{} from the connection map, records the id in the

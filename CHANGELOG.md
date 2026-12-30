@@ -39,6 +39,10 @@ served as before.
   any.
 - `quic:set_stream_priority/4` now applies to the data a stream already has
   waiting, not only to what is written afterwards.
+- After a GOAWAY, an HTTP/3 connection closed as soon as its last request
+  had ended, and the part of the response the client had not received yet
+  was lost. It now stays open until the client has acknowledged the
+  responses (RFC 9114 Section 5.2).
 - With `reset_stream_at` enabled, out-of-order data still buffered on a
   stream when the peer's RESET_STREAM_AT
   (draft-ietf-quic-reliable-stream-reset-11 Section 4) ended its

@@ -182,3 +182,11 @@ entry(Id, Offset) ->
 
 order(Q) ->
     [{Id, Offset} || {_, Id, Offset, _, _, _} <- ?Q:to_list(Q)].
+
+has_fin_test() ->
+    Open = fill([{0, 0}]),
+    ?assertNot(?Q:has_fin(Open)),
+    Ended = ?Q:in({stream_data, 0, 10, <<>>, true, 0}, 3, Open),
+    ?assert(?Q:has_fin(Ended)),
+    {_, _, Dropped} = ?Q:drop(0, Ended),
+    ?assertNot(?Q:has_fin(Dropped)).

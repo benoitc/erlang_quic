@@ -1391,9 +1391,10 @@ a_goaway_drains_once_the_last_stream_finishes_test() ->
         Body = quic_h3_frame:encode_data(<<"hi">>),
         {ok, State1} = quic_h3_connection:handle_stream_data(0, Body, true, State),
         {ok, State2} = quic_h3_connection:do_respond(0, 200, [], <<"ok">>, State1),
+        {keep_state, State3} = quic_h3_connection:maybe_close_if_drained(State2),
         ?assertMatch(
             {next_state, closing, _},
-            quic_h3_connection:maybe_close_if_drained(State2)
+            quic_h3_connection:goaway_sent(info, {quic, Conn, fins_acked}, State3)
         )
     after
         stop_conn(Conn)
