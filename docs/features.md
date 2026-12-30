@@ -66,9 +66,15 @@
   control and RTT (Section 9.4)
 - [x] A new address validation token once a new address is validated (Section 9.3)
 
-Left out: after a client moved to the preferred address, a newer packet at the old
-server address is still read, and validated as a move back (Section 9.6.2
-says it SHOULD be dropped).
+Not followed, on purpose:
+
+- After a client moved to the preferred address, a newer packet at the old
+  server address is still read, and validated as a move back (Section 9.6.2
+  says it SHOULD be dropped).
+- A client that changes its port and its connection ID at the same time, and
+  has given no spare one, is still answered under the current ID. Section 9.5
+  forbids it. Waiting for a new ID would stall a client whose NAT forgot it,
+  and the two ports share an IP address, which already links them.
 
 ### Connection ID Management
 - [x] Multiple connection IDs

@@ -17141,7 +17141,8 @@ challenge_handshake_peer(
         bytes_sent = 0,
         bytes_received = Size,
         dcid = State#state.dcid,
-        is_nat_rebinding = true,
+        %% Another IP is another path (RFC 9000 Section 9.4).
+        is_nat_rebinding = element(1, NewAddr) =:= element(1, State#state.remote_addr),
         deadline = erlang:monotonic_time(millisecond) + path_validation_deadline(State)
     },
     State1 = State#state{
@@ -17674,8 +17675,14 @@ path_cid_for(Addr, true, #state{dcid = DCID} = State) ->
     end;
 path_cid_for(Addr, false, State) ->
     case bind_path_cid(Addr, State) of
-        {ok, State1, DCID, Seq} -> {State1, DCID, Seq};
-        none -> {State, State#state.dcid, undefined}
+        {ok, State1, DCID, Seq} ->
+            {State1, DCID, Seq};
+        none ->
+            %% Only a client that changed its port and its CID at once and
+            %% left no spare gets here. RFC 9000 Section 9.5 would have it
+            %% wait for one; its NAT binding is gone, so it would stall. The
+            %% two ports share an IP, which already links them.
+            {State, State#state.dcid, undefined}
     end.
 
 %% RFC 9000 Section 8.2.1: an old address whose challenge is unanswered

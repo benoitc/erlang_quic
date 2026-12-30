@@ -150,6 +150,24 @@ a_validated_address_starts_with_new_estimates_test() ->
     ?assertEqual(Cwnd(S1), Cwnd(answered_from({{127, 0, 0, 1}, 40002}, S1))),
     ?assertEqual(Cwnd(S0), Cwnd(answered_from({{127, 0, 0, 9}, 40002}, S1))).
 
+a_move_in_the_handshake_to_another_ip_starts_with_new_estimates_test() ->
+    S0 = validated(state()),
+    Grown = S0#state{
+        cc_state = quic_cc:on_packets_acked(
+            quic_cc:on_packet_sent(S0#state.cc_state, 12000), 12000
+        )
+    },
+    Cwnd = fun(#state{cc_state = CC}) -> quic_cc:cwnd(CC) end,
+    Validated = fun(Addr) ->
+        S1 = quic_connection:challenge_handshake_peer(Addr, 5000, true, Grown),
+        #path_state{challenge_data = Data} = quic_connection_test_support:pending_peer_path(S1),
+        S2 = quic_connection:handle_path_response(Data, S1),
+        ?assertEqual(idle, (S2#state.mig)#mig.migration_state),
+        Cwnd(S2)
+    end,
+    ?assertEqual(Cwnd(Grown), Validated(?SPOOFED)),
+    ?assertEqual(Cwnd(S0), Validated({{127, 0, 0, 9}, 40001})).
+
 %% The path from Addr, under a CID of its own, answers its challenge.
 answered_from(Addr, #state{mig = Mig} = State) ->
     Path = #path_state{

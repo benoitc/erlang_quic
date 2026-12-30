@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [3.7.0] - 2026-12-30
+## [3.7.0] - 2026-12-31
 
 ### Added
 - With `notify_peer_address => true`, a connection tells its owner each time
@@ -34,6 +34,9 @@ All notable changes to this project will be documented in this file.
 - A client that changes address during the handshake now gets a
   PATH_CHALLENGE at the address it left too, within the limit there (RFC
   9000 Section 9.3.3). If it answers, that is the address to go back to.
+- A client that moved to another IP address during the handshake kept the
+  congestion window and round-trip time of the first one (RFC 9000 Section
+  9.4).
 - A server that followed a client to its preferred address could send
   packets from there under the connection ID of the path the client had
   left (RFC 9000 Section 9.5). They are now sent again as new packets.
