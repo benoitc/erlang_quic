@@ -28,6 +28,28 @@ cancelled_requests_wait_for_the_owner_test_() ->
         end)
     end}.
 
+%% quic_h3 names the owner it was given; the listener and the connection
+%% process only discard the events.
+who_is_waited_for_test_() ->
+    [
+        {spawn, fun() ->
+            App = spawn(fun() -> ok end),
+            ?assertEqual(App, quic_connection_test_support:waited_for(App, Listener)),
+            ?assertEqual(true, quic_connection_test_support:waited_for(self(), Listener)),
+            ?assertEqual(true, quic_connection_test_support:waited_for(Listener, Listener))
+        end}
+     || Listener <- [spawn(fun() -> ok end)]
+    ].
+
+%% The process that calls quic_h3:connect/3 is the application.
+a_client_waits_for_its_caller_test_() ->
+    {timeout, 30, fun() ->
+        with_server(#{}, fun(Client, _Owner) ->
+            Quic = quic_h3:get_quic_conn(Client),
+            ?assertEqual(self(), quic_connection_test_support:waited_for(Quic))
+        end)
+    end}.
+
 %% A server may send any number of tickets.
 tickets_wait_for_no_one_test_() ->
     {spawn, fun() ->

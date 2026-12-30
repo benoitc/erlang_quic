@@ -488,7 +488,7 @@ start_h3_connection(QuicConn, HostBin, Port, Opts) ->
     ConnOpts = H3Opts#{max_owner_queue => owner_queue(Opts)},
     case quic_h3_connection:start_link(QuicConn, HostBin, Port, ConnOpts) of
         {ok, H3Conn} ->
-            ok = quic_connection:hold_peer_streams(QuicConn),
+            ok = quic_connection:hold_peer_streams(QuicConn, self()),
             case quic_h3_connection:take_over(QuicConn, H3Conn) of
                 ok ->
                     %% Prime the H3 process so it can choose between the 0-RTT

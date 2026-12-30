@@ -435,12 +435,8 @@ hold_peer_streams(Conn) ->
     gen_statem:cast(Conn, hold_peer_streams).
 
 %% @private The same. App is told of every stream the owner reads: the peer
-%% gets no more streams while App is behind on its mailbox. Without an owner
-%% of its own quic_h3 names the calling listener or connection process,
-%% which discards the events and is not waited for.
+%% gets no more streams while App is behind on its mailbox.
 -spec hold_peer_streams(pid(), App :: pid()) -> ok.
-hold_peer_streams(Conn, App) when App =:= self() ->
-    hold_peer_streams(Conn);
 hold_peer_streams(Conn, App) ->
     gen_statem:cast(Conn, {hold_peer_streams, App}).
 
@@ -2648,7 +2644,7 @@ handle_common_event(cast, notify_fins_acked, _StateName, State) ->
 handle_common_event(cast, hold_peer_streams, _StateName, State) ->
     {keep_state, State#state{hold_peer_streams = true}};
 handle_common_event(cast, {hold_peer_streams, App}, _StateName, State) ->
-    {keep_state, State#state{hold_peer_streams = App}};
+    {keep_state, State#state{hold_peer_streams = application(App, State)}};
 handle_common_event(cast, release_credit, connected, #state{credit_hold = MaxData} = State) when
     MaxData =/= undefined
 ->
@@ -2780,6 +2776,9 @@ handle_common_event(
         connected ->
             State2 = tell_peer_address(State1#state.remote_addr, State1),
             {keep_state, flush_after_grant(connected, release_withheld_credit(State2))};
+        handshaking ->
+            %% Nothing is granted before `connected': what waits, waits on.
+            {keep_state, arm_credit_retry(State1)};
         _ ->
             {keep_state, State1}
     end;
@@ -9835,8 +9834,10 @@ run_alpn_handler(ALPN, #state{cfg = #conn_cfg{alpn_handler = Fn}} = State) ->
 %% the same datagram open streams.
 held_by_handler(State) ->
     receive
-        {'$gen_cast', hold_peer_streams} -> State#state{hold_peer_streams = true};
-        {'$gen_cast', {hold_peer_streams, App}} -> State#state{hold_peer_streams = App}
+        {'$gen_cast', hold_peer_streams} ->
+            State#state{hold_peer_streams = true};
+        {'$gen_cast', {hold_peer_streams, App}} ->
+            State#state{hold_peer_streams = application(App, State)}
     after 0 -> State
     end.
 
@@ -11882,6 +11883,15 @@ streams_grant(Dir, State) ->
         {false, State1} -> State1;
         {true, State1} -> send_streams_credit(Dir, State1)
     end.
+
+%% Without an owner of its own quic_h3 names its caller, the listener or
+%% this process. They discard the events, so nothing waits for them.
+application(App, #state{cfg = #conn_cfg{listener = Listener}}) when
+    App =:= self(); App =:= Listener
+->
+    true;
+application(App, _State) ->
+    App.
 
 %% A peer that opens and resets streams costs the application behind
 %% quic_h3 a few messages each, which the owner's mailbox does not show.
