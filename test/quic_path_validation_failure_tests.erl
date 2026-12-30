@@ -69,6 +69,44 @@ the_address_left_is_validated_when_the_peer_returns_test() ->
     ?assertMatch(N when is_integer(N), quic_connection:amp_room(S2)),
     ?assertMatch({next_state, draining, _}, expire(S2)).
 
+%% RFC 9000 Section 9.3.3: the address left is challenged too, once the
+%% client can answer.
+the_address_left_in_the_handshake_is_challenged_test() ->
+    with_socket(fun(Old, Sock) ->
+        S1 = quic_connection:challenge_handshake_peer(
+            ?SPOOFED, 100, true, (validated(state()))#state{remote_addr = Old}
+        ),
+        ?assertEqual({error, timeout}, gen_udp:recv(Sock, 0, 20)),
+        _ = quic_connection:rechallenge_pending_path(S1),
+        {ok, {_, _, Challenge}} = gen_udp:recv(Sock, 0, 1000),
+        ?assert(byte_size(Challenge) >= 1200)
+    end).
+
+%% Within the limit there when it was never validated. Its answer makes it
+%% the address to go back to.
+the_unvalidated_address_left_is_challenged_within_its_limit_test() ->
+    with_socket(fun(Old, Sock) ->
+        Left = fun(Tx) ->
+            #state{hs = Hs} = S = validated(state()),
+            S1 = quic_connection:challenge_handshake_peer(?SPOOFED, 100, false, S#state{
+                remote_addr = Old, hs = Hs#hs{amp_rx = 400, amp_tx = Tx}
+            }),
+            quic_connection:rechallenge_pending_path(S1)
+        end,
+        S2 = Left(600),
+        {ok, {_, _, Challenge}} = gen_udp:recv(Sock, 0, 1000),
+        ?assert(byte_size(Challenge) =< 300),
+        #path_state{challenge_data = Data} = quic_connection_test_support:old_path(S2),
+        S3 = quic_connection:handle_path_response(Data, S2),
+        ?assertEqual(Old, (S3#state.mig)#mig.validated_addr),
+        ?assertEqual(Old, (give_up(S3))#state.remote_addr),
+        %% Nothing is left of the limit: nothing is sent.
+        _ = Left(900),
+        ?assertEqual({error, timeout}, gen_udp:recv(Sock, 0, 50))
+    end).
+
+validated(#state{hs = Hs} = S) -> S#state{hs = Hs#hs{address_validated = true}}.
+
 %% Another IP this time, and the peer has given no CID to spare: a newer
 %% packet still brings the server back from an address someone made up.
 a_newer_packet_ends_a_spurious_move_to_another_ip_test() ->
