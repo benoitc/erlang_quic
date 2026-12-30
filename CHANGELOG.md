@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- With `notify_peer_address => true`, a connection tells its owner each time
+  the peer's address changes: `{peer_address_changed, OldAddr, NewAddr}`,
+  for a NAT rebinding, a migration, or the return to the old address when
+  the new one does not validate (RFC 9000 Section 9.3). It comes before the
+  data sent from the new address, so a server that needs the client's
+  address for each request can keep it instead of calling
+  `quic:peername/1` every time. The new address may not be validated yet.
+  `quic_h3:connect/3` and `quic_h3:start_server/3` take the option too. It
+  is off by default.
+
 ## [3.6.0] - 2026-12-30
 
 ### Added

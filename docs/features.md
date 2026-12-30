@@ -50,7 +50,7 @@
 - [x] PATH_CHALLENGE / PATH_RESPONSE validation
 - [x] Active connection migration (`quic:migrate/1`, `quic:migrate/2`)
 - [x] Preferred address handling (RFC 9000 Section 9.6)
-- [x] Server-side address change detection (NAT rebinding and active migration)
+- [x] Server-side address change detection (NAT rebinding and active migration), told to the owner with `notify_peer_address => true`
 - [x] Congestion control reset on path change (RFC 9002 Section 9.4)
 - [x] Per-path connection IDs, bound before the path's first packet, with the
   replaced one retired (RFC 9000 Section 9.5). A migration with no unused CID
@@ -379,6 +379,7 @@ ok = quic:set_stream_reliable_size(Conn, StreamId, byte_size(Header)).
 - `datagram_recv_queue_len` - Bounded receive queue for inbound datagrams (default: `infinity`; drops oldest on overflow, tracked via `datagram_stats/1`)
 - `reset_stream_at` - Enable RESET_STREAM_AT extension (default: false)
 - `notify_streams_available` - After `quic:open_stream/1` or `quic:open_unidirectional_stream/1` is refused with `stream_limit`, the owner receives `{quic, Conn, {streams_available, bidi | uni}}` once the peer's MAX_STREAMS lets an open succeed again, one message per refusal (default: false). `quic_h3:connect/3` and `quic_h3:start_server/3` take it too and pass on `{quic_h3, Conn, {streams_available, bidi}}`
+- `notify_peer_address` - The owner receives `{quic, Conn, {peer_address_changed, OldAddr, NewAddr}}` each time the address packets are sent to changes: a NAT rebinding, a migration, or the return to the old address when the new one does not validate (RFC 9000 Section 9.3; default: false). It comes before the stream data and datagrams that came from the new address. `NewAddr` may not be validated yet. `quic_h3:connect/3` and `quic_h3:start_server/3` take it too and pass on `{quic_h3, Conn, {peer_address_changed, OldAddr, NewAddr}}`
 - `stream_reset_final_size` - The owner's notice of a peer's reset is `{stream_reset, StreamId, ErrorCode, FinalSize}` instead of `{stream_reset, StreamId, ErrorCode}`, `FinalSize` being the RESET_STREAM or RESET_STREAM_AT final size (default: false). `quic_h3` sets it on the connections it owns
 - `active_connection_id_limit` - How many of the peer's connection IDs to hold,
   counting the handshake CID (default: 2). Advertised to the peer and enforced

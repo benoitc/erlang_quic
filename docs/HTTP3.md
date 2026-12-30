@@ -46,6 +46,7 @@ Establish an HTTP/3 connection to a server.
 | `settings` | map | - | HTTP/3 settings |
 | `quic_opts` | map | - | Additional QUIC options |
 | `notify_streams_available` | boolean | `false` | After a request refused with `{error, stream_limit}`, send `{streams_available, bidi}` once one would open again |
+| `notify_peer_address` | boolean | `false` | Send `{peer_address_changed, OldAddr, NewAddr}` each time the peer's address changes. See [Following the client's address](SERVER_GUIDE.md#following-the-clients-address) |
 | `qpack_never_indexed` | boolean | `false` | Deliver a field the server sent as a never-indexed literal as `{Name, Value, never_indexed}`; see [Never-indexed fields](#never-indexed-fields) |
 | `max_buffered_body` | integer | 16 MiB | Bytes held across the connection's streams: partial frames past the first `max_field_section_size` bytes, and push streams that arrive before their PUSH_PROMISE. A stream whose partial frame would pass it is reset with `H3_EXCESSIVE_LOAD`; push streams waiting for their promise past it close the connection with that code |
 
@@ -417,6 +418,7 @@ Start an HTTP/3 server.
 | `cacertfile` | file path | No | PEM file holding those CA certificates, read once at start |
 | `handler` | fun/5, module or `none` | No | Request handler. `none` starts no process per request: the connection's owner is sent the requests and their bodies, and returns credit with `consume/3`; see [Serve a connection from one process](#serve-a-connection-from-one-process) |
 | `request_end_stream` | boolean | No | Send the owner `{request, StreamId, Method, Path, Headers, EndStream}`; `EndStream` is `true` for a request without a body. Default `false` |
+| `notify_peer_address` | boolean | No | Send the owner `{peer_address_changed, OldAddr, NewAddr}` each time the client's address changes, before the requests that come from there. See [Following the client's address](SERVER_GUIDE.md#following-the-clients-address). Default `false` |
 | `settings` | map | No | HTTP/3 settings |
 | `quic_opts` | map | No | Additional QUIC options; an option given here wins over the same one above |
 | `defer_requests_until_settings` | boolean | No | Hold each request, and each stream a `stream_type_handler` would see, until the client's SETTINGS arrive, so `get_peer_settings/1` is a map in the handler. What is held counts against `max_buffered_body`. WebTransport draft-17 requires it. Default `false` |
@@ -485,6 +487,7 @@ picks each connection's owner with an `alpn_handler`, and the hook calls
    - `stream_reset_final_size => true`, so claimed stream resets carry
      their final size;
    - `notify_streams_available => true`, when you pass it to `accept/2`;
+   - `notify_peer_address => true`, when the owner should get `peer_address_changed`;
    - `max_datagram_frame_size` (for example `65535`), when you pass
      `h3_datagram_enabled => true`.
 
@@ -1078,6 +1081,7 @@ The connection owner process receives messages in the form `{quic_h3, Conn, Even
 | `connected` | H3 connection established, SETTINGS exchanged |
 | `goaway_sent` | GOAWAY sent, no new streams accepted |
 | `{goaway, StreamId}` | GOAWAY received from peer |
+| `{peer_address_changed, OldAddr, NewAddr}` | With `notify_peer_address => true`: the peer is now at `NewAddr`, which may not be validated yet. Sent before the requests that come from there, and again if it goes back |
 | `{streams_available, bidi}` | With `notify_streams_available => true`: a request refused with `stream_limit` would now open. One message per refusal, none after GOAWAY |
 | `{closed, Reason}` | Connection closed, carrying why: `normal` for a local close or a drained GOAWAY, `owner_down` when the owning process went away, `{h3_error, ErrorCode, Phrase}` for a protocol error, `{peer_closed, application, ErrorCode, Phrase}` when the peer closed with an error code (a peer closing with H3_NO_ERROR reads as `normal`), otherwise the reason the QUIC connection reported |
 | `{error, ErrorCode, Phrase}` | Protocol error, sent just before the `closed` that follows it |
