@@ -22,13 +22,72 @@ reverts_to_the_validated_address_test() ->
     ?assertEqual(idle, (S2#state.mig)#mig.migration_state).
 
 reverts_after_a_move_during_the_handshake_test() ->
-    S1 = quic_connection:challenge_handshake_peer(?SPOOFED, 100, state()),
+    S1 = quic_connection:challenge_handshake_peer(?SPOOFED, 100, true, state()),
     ?assertEqual(?SPOOFED, S1#state.remote_addr),
     ?assertNotEqual(
         undefined, (quic_connection_test_support:pending_peer_path(S1))#path_state.deadline
     ),
     S2 = give_up(S1),
     ?assertEqual(?OLD, S2#state.remote_addr).
+
+%% The address left was never validated, so there is none to go back to:
+%% the connection closes and nothing more is sent.
+closes_silently_without_a_validated_address_test() ->
+    with_socket(fun(Old, Sock) ->
+        S1 = quic_connection:challenge_handshake_peer(
+            ?SPOOFED, 100, false, (state())#state{remote_addr = Old}
+        ),
+        ?assertMatch({next_state, draining, _}, expire(S1)),
+        {next_state, draining, S2} = expire(S1),
+        ?assertEqual(path_validation_failed, S2#state.close_reason),
+        S3 = quic_connection:closing_reply(Old, S2),
+        _ = quic_connection:flush_event(S3, event),
+        ?assertEqual({error, timeout}, gen_udp:recv(Sock, 0, 50))
+    end).
+
+%% A Handshake packet from the new address says nothing of the one left.
+a_later_validation_does_not_cover_the_address_left_test() ->
+    S0 = state(),
+    Before = S0#state{hs = (S0#state.hs)#hs{address_validated = false}},
+    After0 = S0#state{hs = (S0#state.hs)#hs{address_validated = true}},
+    After = After0#state{pn_app = (After0#state.pn_app)#pn_space{largest_recv = 1}},
+    S1 = quic_connection:follow_handshake_peer(?SPOOFED, 100, Before, After),
+    ?assertEqual(?SPOOFED, S1#state.remote_addr),
+    ?assertEqual(none, (S1#state.mig)#mig.validated_addr),
+    ?assertMatch({next_state, draining, _}, expire(S1)).
+
+%% Back to the unvalidated address: it is validated in turn, under the
+%% same limit on what it is sent.
+the_address_left_is_validated_when_the_peer_returns_test() ->
+    S1 = quic_connection:challenge_handshake_peer(?SPOOFED, 100, false, state()),
+    S2 = quic_connection:maybe_handle_address_change(?OLD, 200, S1),
+    ?assertEqual(?OLD, S2#state.remote_addr),
+    ?assertMatch(
+        #path_state{remote_addr = ?OLD, bytes_received = 200},
+        quic_connection_test_support:pending_peer_path(S2)
+    ),
+    ?assertMatch(N when is_integer(N), quic_connection:amp_room(S2)),
+    ?assertMatch({next_state, draining, _}, expire(S2)).
+
+%% The timer of the connection fires after the deadline.
+expire(#state{mig = Mig} = S) ->
+    Token = make_ref(),
+    Pending = Mig#mig.pending_peer_validation,
+    Expired = Pending#path_state{deadline = erlang:monotonic_time(millisecond) - 1},
+    quic_connection:connected(
+        info,
+        {path_validation_timeout, Token},
+        S#state{mig = Mig#mig{pending_peer_validation = Expired, path_validation_token = Token}}
+    ).
+
+with_socket(F) ->
+    {ok, Sock} = gen_udp:open(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}]),
+    {ok, Port} = inet:port(Sock),
+    try
+        F({{127, 0, 0, 1}, Port}, Sock)
+    after
+        gen_udp:close(Sock)
+    end.
 
 give_up(#state{mig = Mig} = S) ->
     Pending = Mig#mig.pending_peer_validation,

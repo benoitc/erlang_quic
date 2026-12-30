@@ -2387,9 +2387,16 @@ connected(
             path_validation_timer = undefined, path_validation_token = undefined
         }
     },
-    {keep_state, State2} = handle_path_validation_timeout(State1),
-    State3 = tell_peer_address(State#state.remote_addr, State2),
-    {keep_state, flush_event(State3, event)};
+    case handle_path_validation_timeout(State1) of
+        {keep_state, State2} ->
+            State3 = tell_peer_address(State#state.remote_addr, State2),
+            {keep_state, flush_event(State3, event)};
+        no_validated_address ->
+            %% RFC 9000 Section 9.3.2: with no validated address to go
+            %% back to, the connection closes silently.
+            emit_qlog_state_change(connected, draining, State1),
+            {next_state, draining, initiate_close(path_validation_failed, State1)}
+    end;
 connected(info, {path_validation_timeout, _StaleToken}, State) ->
     %% Stale token from canceled validation - ignore
     {keep_state, State};
@@ -14470,8 +14477,8 @@ initiate_close(
     },
     CloseFrame = local_close_frame(Reason),
     case State1#state.app_keys of
-        _ when Reason =:= idle_timeout ->
-            %% RFC 9000 Section 10.1: an idle connection closes silently.
+        _ when Reason =:= idle_timeout; Reason =:= path_validation_failed ->
+            %% RFC 9000 Sections 10.1 and 9.3.2: these close silently.
             State1#state{close_reason = Reason};
         undefined ->
             emit_close_at_level(select_close_level(handshake, State1), CloseFrame, State1#state{
@@ -17016,8 +17023,11 @@ follow_handshake_peer(RemoteAddr, Size, Before, #state{remote_addr = Current} = 
     RemoteAddr =/= Current
 ->
     case largest_received(After) =/= largest_received(Before) of
-        true -> challenge_handshake_peer(RemoteAddr, Size, After);
-        false -> After
+        true ->
+            Validated = (Before#state.hs)#hs.address_validated,
+            challenge_handshake_peer(RemoteAddr, Size, Validated, After);
+        false ->
+            After
     end;
 follow_handshake_peer(_RemoteAddr, _Size, _Before, After) ->
     After.
@@ -17025,7 +17035,10 @@ follow_handshake_peer(_RemoteAddr, _Size, _Before, After) ->
 %% RFC 9000 Section 9: a peer that moves before the handshake is
 %% confirmed is validated, which takes a 1-RTT PATH_CHALLENGE. The
 %% client has no other CID yet, so the path keeps the current one.
-challenge_handshake_peer(NewAddr, Size, #state{app_keys = {_, _}, mig = Mig} = State) ->
+%% Validated says whether the address the peer left was validated.
+challenge_handshake_peer(
+    NewAddr, Size, Validated, #state{app_keys = {_, _}, mig = Mig} = State
+) ->
     ChallengeData = crypto:strong_rand_bytes(8),
     Path = #path_state{
         remote_addr = NewAddr,
@@ -17043,14 +17056,20 @@ challenge_handshake_peer(NewAddr, Size, #state{app_keys = {_, _}, mig = Mig} = S
         mig = Mig#mig{
             pending_peer_validation = Path,
             migration_state = validating_peer,
-            validated_addr = validated_addr(Mig, State#state.remote_addr)
+            validated_addr =
+                case Validated of
+                    true -> validated_addr(Mig, State#state.remote_addr);
+                    false -> validated_addr(Mig, none)
+                end
         }
     },
     State2 = send_path_challenge(NewAddr, ChallengeData, State1#state.dcid, State1),
     start_path_validation_timer(State2);
-challenge_handshake_peer(NewAddr, _Size, #state{hs = #hs{address_validated = false}} = State) ->
+challenge_handshake_peer(
+    NewAddr, _Size, _Validated, #state{hs = #hs{address_validated = false}} = State
+) ->
     State#state{remote_addr = NewAddr};
-challenge_handshake_peer(_NewAddr, _Size, State) ->
+challenge_handshake_peer(_NewAddr, _Size, _Validated, State) ->
     State.
 
 %% A challenge sent during the handshake may have reached a client that
@@ -17122,6 +17141,18 @@ maybe_handle_address_change(
     } = State
 ) ->
     State;
+maybe_handle_address_change(
+    NewAddr,
+    DataSize,
+    #state{mig = #mig{migration_state = validating_peer, validated_addr = none}} = State
+) ->
+    %% No validated address to go back to: the peer is followed, or it
+    %% stays the one being validated.
+    Pending = (State#state.mig)#mig.pending_peer_validation,
+    case maybe_handle_address_change(NewAddr, DataSize, forget_peer_validation(State)) of
+        #state{mig = #mig{migration_state = idle, validated_addr = none}} -> State;
+        Moved -> retire_abandoned_path_cid(Pending, Moved)
+    end;
 maybe_handle_address_change(
     NewAddr, DataSize, #state{mig = #mig{migration_state = validating_peer}} = State
 ) ->
@@ -17398,11 +17429,8 @@ start_peer_path_validation(NewAddr, Via, IsNATRebinding, DataSize, NewDCID, NewS
     %% stalls the connection for a full validation round trip per
     %% rebinding; under frequent NAT rebinds the old binding is already
     %% dead and everything sent there is lost, so the transfer dies on
-    %% idle timeout. The §9.3 unvalidated-address send cap is not
-    %% enforced on the 1-RTT path here; noted as a deliberate trade
-    %% (spoofing needs the connection ID, the old path is probed per
-    %% §9.3.2, and a failed validation resets so the true peer's next
-    %% packet re-triggers).
+    %% idle timeout. Until the address validates, path_room/3 limits what
+    %% it is sent.
     case Via =:= current_via(State) of
         true ->
             %% Data follows under the new path's CID at once: the old one
@@ -17478,6 +17506,10 @@ old_path_state(Addr, #state{mig = #mig{old_path_probe = Probe}} = State) ->
 %% whatever the window says, and counts as in flight. A failed send is
 %% tried again while the validation lasts. Tracked with its PADDING, so
 %% that losing it is no congestion signal (Section 9.4).
+probe_old_path(#state{mig = #mig{validated_addr = none}} = State) ->
+    %% That address was not validated either: it is owed no more than three
+    %% times what it sent (RFC 9000 Section 8).
+    State;
 probe_old_path(
     #state{
         pn_app = PNSpace,
@@ -17574,7 +17606,7 @@ path_retry_interval(State) ->
 
 %% @doc Handle path validation timeout.
 %% RFC 9000 Section 8.2.4: Validation fails after timeout, stay on current path.
--spec handle_path_validation_timeout(#state{}) -> {keep_state, #state{}}.
+-spec handle_path_validation_timeout(#state{}) -> {keep_state, #state{}} | no_validated_address.
 handle_path_validation_timeout(#state{mig = #mig{pending_peer_validation = PathState}} = State) ->
     %% Mark path as failed, stay on current path
     case keep_validating(PathState) of
@@ -17598,6 +17630,8 @@ handle_path_validation_timeout(#state{mig = #mig{pending_peer_validation = PathS
             ),
             State3 = start_path_validation_timer(probe_old_path(State2)),
             {keep_state, State3};
+        false when (State#state.mig)#mig.validated_addr =:= none ->
+            no_validated_address;
         false ->
             {keep_state, abandon_peer_validation(State)}
     end.
@@ -17642,6 +17676,21 @@ abandon_peer_validation(#state{mig = Mig} = State) ->
         }
     },
     release_held(retire_abandoned_path_cid(Mig#mig.pending_peer_validation, State1)).
+
+%% The validation of a path the peer left before any of its addresses was
+%% validated. What was held for that path is not sent: loss recovery
+%% repeats what it carried.
+forget_peer_validation(#state{mig = Mig} = State) ->
+    State#state{
+        dcid = validated_dcid(Mig, State#state.dcid),
+        mig = Mig#mig{
+            held = [],
+            pending_peer_validation = undefined,
+            old_path_validation = undefined,
+            validated_dcid = undefined,
+            migration_state = idle
+        }
+    }.
 
 %% @doc Handle PATH_RESPONSE frame.
 %% Validates the response against pending challenges.

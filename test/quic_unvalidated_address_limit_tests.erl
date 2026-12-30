@@ -189,7 +189,7 @@ budget_from_the_first_address_does_not_cover_a_new_one_test() ->
 validated_connection_stays_put_without_a_path_to_validate_test() ->
     S = (handshaking())#state{app_keys = undefined},
     ?assertEqual(
-        ?OLD, (quic_connection:challenge_handshake_peer(?SPOOFED, 1200, S))#state.remote_addr
+        ?OLD, (quic_connection:challenge_handshake_peer(?SPOOFED, 1200, true, S))#state.remote_addr
     ).
 
 send_crypto(State) ->

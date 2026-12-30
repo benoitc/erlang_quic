@@ -20,7 +20,8 @@
     control_plain_handshake/1,
     completes_after_a_rebind_before_the_first_reply/1,
     challenges_the_new_path/1,
-    owner_is_told_before_the_handshake_ends/1
+    owner_is_told_before_the_handshake_ends/1,
+    closes_when_no_address_validates/1
 ]).
 
 -define(CONNECT_MS, 15000).
@@ -33,7 +34,8 @@ all() ->
         control_plain_handshake,
         completes_after_a_rebind_before_the_first_reply,
         challenges_the_new_path,
-        owner_is_told_before_the_handshake_ends
+        owner_is_told_before_the_handshake_ends,
+        closes_when_no_address_validates
     ].
 
 init_per_suite(Config) ->
@@ -125,6 +127,35 @@ owner_is_told_before_the_handshake_ends(_Config) ->
         connected_within(Conn, ?CONNECT_MS),
         ?assertNotEqual(Old, New),
         ?assertEqual({ok, New}, quic:peername(ServerConn)),
+        quic:close(Conn, normal)
+    after
+        quic_test_echo_server:stop(Server)
+    end.
+
+%% RFC 9000 Section 9.3.2: the client moved before its first address was
+%% validated and never answers the PATH_CHALLENGE at the second. The server
+%% has no validated address to go back to, so it closes, silently.
+closes_when_no_address_validates(_Config) ->
+    Test = self(),
+    {ok, Server} = quic_test_echo_server:start(#{
+        connection_handler => fun(ConnPid, _ConnRef) ->
+            ok = quic:set_owner_sync(ConnPid, Test),
+            {ok, Test}
+        end
+    }),
+    try
+        ShortHeader = fun
+            (<<0:1, _/bitstring>>, _N) -> true;
+            (_, _N) -> false
+        end,
+        Conn = connect_through_bridge(maps:get(port, Server), #{
+            rebind_at => 2, drop_in => ShortHeader
+        }),
+        receive
+            {quic, ServerConn, {closed, Reason}} when ServerConn =/= Conn ->
+                ?assertEqual(path_validation_failed, Reason)
+        after 20000 -> ct:fail("still open")
+        end,
         quic:close(Conn, normal)
     after
         quic_test_echo_server:stop(Server)
