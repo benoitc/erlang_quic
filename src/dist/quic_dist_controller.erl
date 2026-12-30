@@ -656,8 +656,9 @@ init_state(EventType, Event, State) ->
 
 %% @private
 %% No atom is made from an unauthenticated name here, but dist_util makes
-%% one before it checks the cookie, so how many it may make is limited. A node the auth callback authenticated is held to that name
-%% alone; otherwise, under verify_peer, to the host its certificate names.
+%% one before it checks the cookie, so how many it may make is limited. A
+%% node the auth callback authenticated is held to that name alone;
+%% otherwise, under verify_peer, to the host its certificate names.
 handle_claim_node(From, Claim, #state{auth_node = undefined, verify_host = true} = State) ->
     case peer_cert_names_host(claimed_host(Claim), State#state.conn) of
         true -> {keep_state, State, [{reply, From, ok}]};

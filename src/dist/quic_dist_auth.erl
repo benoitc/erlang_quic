@@ -51,7 +51,7 @@
     {ok, Info :: term()} | {error, Reason :: term()}.
 
 -export([run/4, authenticated_node/1, peer_name/1]).
--export([admit_name/1, name_verified/0]).
+-export([count_names/0, admit_name/1, name_verified/0]).
 
 -include_lib("kernel/include/dist.hrl").
 -include_lib("kernel/include/logger.hrl").
@@ -110,22 +110,30 @@ peer_name(_) ->
 
 %% @doc Whether a peer that nothing has authenticated yet may go on under
 %% the name it announces. `dist_util' makes an atom of a name before it
-%% checks the cookie. A name that is an atom already is `known' and costs
-%% nothing. Any other is `new', up to a limit, and counts until
+%% checks the cookie. A name that is an atom already, or that `dist_util'
+%% refuses as malformed, is `known' and costs nothing. Any other is `new', up to a limit, and counts until
 %% `name_verified/0' takes it back.
 -spec admit_name(Claim) -> known | new | refused when
     Claim :: {static, string()} | {dynamic, string()} | malformed.
 admit_name(malformed) ->
-    %% dist_util refuses it without making an atom.
     known;
 admit_name({static, Name}) ->
     try list_to_existing_atom(Name) of
         _ -> known
     catch
-        error:_ -> count_name()
+        error:badarg ->
+            case string:split(Name, "@", all) of
+                [[_ | _], [_ | _]] -> count_name();
+                _ -> known
+            end;
+        error:system_limit ->
+            known
     end;
-admit_name({dynamic, _Host}) ->
-    count_name().
+admit_name({dynamic, Host}) ->
+    case string:split(Host, "@", all) of
+        [[_ | _]] -> count_name();
+        _ -> known
+    end.
 
 %% @doc The peer admitted as `new' completed the handshake, so it knows the
 %% cookie.
@@ -140,7 +148,8 @@ count_name() ->
             new;
         N ->
             ok = atomics:sub(Ref, 1, 1),
-            N =:= ?MAX_UNKNOWN_NAMES + 1 andalso
+            %% Said once: a peer decides how often it is refused.
+            atomics:exchange(Ref, 2, 1) =:= 0 andalso
                 ?LOG_WARNING(
                     #{what => dist_unknown_names_refused, limit => ?MAX_UNKNOWN_NAMES},
                     #{domain => [erlang_quic, dist], report_cb => fun quic_log:format_report/2}
@@ -148,11 +157,18 @@ count_name() ->
             refused
     end.
 
-%% Kept for the life of the node, like the atoms it counts.
+%% @doc Start the count, before there are connections to race for it.
+-spec count_names() -> ok.
+count_names() ->
+    _ = unknown_names(),
+    ok.
+
+%% The count, and whether the limit was logged. Kept for the life of the
+%% node, like the atoms it counts.
 unknown_names() ->
     case persistent_term:get(?UNKNOWN_NAMES, undefined) of
         undefined ->
-            Ref = atomics:new(1, []),
+            Ref = atomics:new(2, []),
             ok = persistent_term:put(?UNKNOWN_NAMES, Ref),
             Ref;
         Ref ->

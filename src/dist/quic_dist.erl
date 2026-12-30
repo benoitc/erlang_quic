@@ -397,6 +397,7 @@ ensure_quic_minimal() ->
         {module, crypto} ->
             %% Create discovery ETS table if it doesn't exist
             ensure_discovery_table(),
+            ok = quic_dist_auth:count_names(),
             %% Keep secrets out of crash reports before the app starts.
             ok = quic_redact:install_log_filter(),
             %% Mark that we're in early boot mode

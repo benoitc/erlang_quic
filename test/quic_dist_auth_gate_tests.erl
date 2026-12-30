@@ -8,6 +8,8 @@
 
 -module(quic_dist_auth_gate_tests).
 
+-export([log/2]).
+
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("public_key/include/public_key.hrl").
 -include("quic_dist.hrl").
@@ -203,6 +205,7 @@ claim_creates_no_atom({_, Name} = Claim) ->
 unknown_names_are_limited_test_() ->
     {setup, fun count_so_far/0, fun(N) -> atomics:put(names(), 1, N) end, [
         {"new names stop at the limit", fun new_names_stop_at_the_limit/0},
+        {"the limit is logged once", fun the_limit_is_logged_once/0},
         {"the cookie takes a name off the count", fun the_cookie_takes_a_name_off/0}
     ]}.
 
@@ -222,6 +225,30 @@ new_names_stop_at_the_limit() ->
     %% A node seen before still connects.
     ?assertEqual(ok, claim({static, atom_to_list(node())})),
     ?assertEqual(100000, atomics:get(names(), 1)).
+
+%% A peer decides how often it is refused, so it is logged once.
+the_limit_is_logged_once() ->
+    ok = atomics:put(names(), 1, 100000),
+    ok = atomics:put(names(), 2, 0),
+    ok = logger:add_handler(?MODULE, ?MODULE, #{config => self(), level => warning}),
+    try
+        [refused = quic_dist_auth:admit_name(new_name()) || _ <- lists:seq(1, 50)],
+        ?assertEqual(1, logged(dist_unknown_names_refused))
+    after
+        ok = logger:remove_handler(?MODULE)
+    end.
+
+%% The logger handler.
+log(#{msg := {report, #{what := What}}}, #{config := Pid}) ->
+    Pid ! {logged, What};
+log(_Event, _Config) ->
+    ok.
+
+logged(What) ->
+    receive
+        {logged, What} -> 1 + logged(What)
+    after 0 -> 0
+    end.
 
 the_cookie_takes_a_name_off() ->
     ok = atomics:put(names(), 1, 10),
