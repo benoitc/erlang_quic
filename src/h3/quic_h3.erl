@@ -107,10 +107,11 @@
 %%% }).
 %%% '''
 %%%
-%%% `start_server/3' sets three QUIC options that `accept/2' cannot, since
+%%% `start_server/3' sets four QUIC options that `accept/2' cannot, since
 %%% the listener already runs. Set them on the listener yourself:
 %%% `stream_reset_final_size => true', `notify_streams_available => true'
-%%% when you pass it to `accept/2', and `max_datagram_frame_size' (for
+%%% when you pass it to `accept/2', `notify_peer_address => true' to
+%%% receive `peer_address_changed', and `max_datagram_frame_size' (for
 %%% example 65535) when you pass `h3_datagram_enabled => true'.
 %%%
 %%% == Server Push (RFC 9114 Section 4.6) ==
@@ -313,6 +314,9 @@
     %% {streams_available, bidi} once one can open again (see the module
     %% doc). Default false.
     notify_streams_available => boolean(),
+    %% Send {peer_address_changed, OldAddr, NewAddr} each time the peer's
+    %% address changes. The address may not be validated yet. Default false.
+    notify_peer_address => boolean(),
     %% Deliver a field the peer sent as a never-indexed literal as
     %% {Name, Value, never_indexed}. Default false.
     qpack_never_indexed => boolean(),
@@ -399,6 +403,9 @@
     %% After an open refused with stream_limit, send {streams_available, Dir}
     %% once one would succeed (see the module doc). Default false.
     notify_streams_available => boolean(),
+    %% Send {peer_address_changed, OldAddr, NewAddr} each time the peer's
+    %% address changes. The address may not be validated yet. Default false.
+    notify_peer_address => boolean(),
     %% Deliver a field the peer sent as a never-indexed literal as
     %% {Name, Value, never_indexed}, to the owner and the handler.
     %% Default false.
@@ -889,8 +896,9 @@ resolve_per_conn_opts(Defaults, Fun, ConnPid) when is_function(Fun, 1) ->
 %%
 %% Bad options return `{error, {bad_opts, _}}', which fails the
 %% handshake. The QUIC options `start_server/3' would set,
-%% `stream_reset_final_size', `notify_streams_available' and
-%% `max_datagram_frame_size', go on the listener.
+%% `stream_reset_final_size', `notify_streams_available',
+%% `notify_peer_address' and `max_datagram_frame_size', go on the
+%% listener.
 %% @end
 -spec accept(QuicConn, Opts) -> {ok, pid()} | {error, term()} when
     QuicConn :: pid(),
@@ -1109,7 +1117,7 @@ to_binary({A, B, C, D, E, F, G, H}) when
     list_to_binary(inet:ntoa({A, B, C, D, E, F, G, H})).
 
 build_client_quic_opts(Host, Opts) ->
-    BaseOpts = maybe_notify_streams_available(Opts, #{
+    BaseOpts = owner_notices(Opts, #{
         alpn => [<<"h3">>],
         server_name => Host,
         %% Read by quic_h3_connection, the owner, never by the application.
@@ -1128,7 +1136,7 @@ test_client_quic_opts(Opts) ->
 -endif.
 
 build_server_quic_opts(Opts) ->
-    BaseOpts = maybe_notify_streams_available(Opts, #{
+    BaseOpts = owner_notices(Opts, #{
         alpn => [<<"h3">>],
         %% Read by quic_h3_connection, the owner, never by the application.
         stream_reset_final_size => true
@@ -1239,13 +1247,19 @@ valid_max_buffered_body(Bytes) when is_integer(Bytes), Bytes >= 0 ->
 valid_max_buffered_body(Other) ->
     error({bad_opts, {max_buffered_body, Other}}).
 
-%% quic_h3's notify_streams_available turns on the QUIC option of the same
-%% name, whose messages quic_h3_connection passes on to its owner.
-maybe_notify_streams_available(Opts, QuicOpts) ->
-    case valid_flag(notify_streams_available, maps:get(notify_streams_available, Opts, false)) of
-        true -> QuicOpts#{notify_streams_available => true};
-        false -> QuicOpts
-    end.
+%% These options of quic_h3 turn on the QUIC option of the same name,
+%% whose messages quic_h3_connection passes on to its owner.
+owner_notices(Opts, QuicOpts) ->
+    lists:foldl(
+        fun(Name, Acc) ->
+            case valid_flag(Name, maps:get(Name, Opts, false)) of
+                true -> Acc#{Name => true};
+                false -> Acc
+            end
+        end,
+        QuicOpts,
+        [notify_streams_available, notify_peer_address]
+    ).
 
 valid_flag(_Name, Flag) when is_boolean(Flag) ->
     Flag;

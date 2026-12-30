@@ -906,6 +906,10 @@ bootstrapping(info, {quic, QC, {connected, _}}, #state{quic_conn = QC}) ->
     {keep_state_and_data, [postpone]};
 bootstrapping(info, {quic, QC, Event}, #state{quic_conn = QC}) when ?IS_STREAM_EVENT(Event) ->
     {keep_state_and_data, [postpone]};
+bootstrapping(
+    info, {quic, QC, {peer_address_changed, _, _} = Event}, #state{quic_conn = QC} = State
+) ->
+    forward_peer_address(Event, State);
 bootstrapping(info, {quic, QC, {error, Reason}}, #state{quic_conn = QC} = State) ->
     handle_quic_failed(Reason, State);
 bootstrapping(info, {quic, QC, {closed, Reason}}, #state{quic_conn = QC} = State) ->
@@ -1049,6 +1053,8 @@ early_data(
     #state{quic_conn = QC} = _State
 ) ->
     {keep_state_and_data, [{reply, From, quic:early_data_accepted(QC)}]};
+early_data(info, {quic, QC, {peer_address_changed, _, _} = Event}, #state{quic_conn = QC} = State) ->
+    forward_peer_address(Event, State);
 early_data(info, {quic, QC, {error, Reason}}, #state{quic_conn = QC} = State) ->
     handle_quic_failed(Reason, State);
 early_data(info, {quic, QC, {closed, Reason}}, #state{quic_conn = QC} = State) ->
@@ -1125,6 +1131,10 @@ awaiting_quic(
     #state{quic_conn = QC} = _State
 ) ->
     {keep_state_and_data, [{reply, From, quic:early_data_accepted(QC)}]};
+awaiting_quic(
+    info, {quic, QC, {peer_address_changed, _, _} = Event}, #state{quic_conn = QC} = State
+) ->
+    forward_peer_address(Event, State);
 awaiting_quic(info, {quic, QC, {error, Reason}}, #state{quic_conn = QC} = State) ->
     handle_quic_failed(Reason, State);
 awaiting_quic(info, {quic, QC, {closed, Reason}}, #state{quic_conn = QC} = State) ->
@@ -1232,6 +1242,10 @@ h3_connecting(
     #state{quic_conn = QC} = _State
 ) ->
     {keep_state_and_data, [{reply, From, quic:early_data_accepted(QC)}]};
+h3_connecting(
+    info, {quic, QC, {peer_address_changed, _, _} = Event}, #state{quic_conn = QC} = State
+) ->
+    forward_peer_address(Event, State);
 h3_connecting(info, {quic, QC, {error, Reason}}, #state{quic_conn = QC} = State) ->
     handle_quic_failed(Reason, State);
 h3_connecting(info, {quic, QC, {closed, Reason}}, #state{quic_conn = QC} = State) ->
@@ -1536,6 +1550,8 @@ live_event(info, {quic, QC, fins_acked}, #state{quic_conn = QC, streams = Stream
     map_size(Streams) =:= 0
 ->
     close_with(normal, State);
+live_event(info, {quic, QC, {peer_address_changed, _, _} = Event}, #state{quic_conn = QC} = State) ->
+    forward_peer_address(Event, State);
 live_event(info, {quic, QC, {closed, Reason}}, #state{quic_conn = QC} = State) ->
     %% The owner hears a peer's error code, not the `normal' the QUIC
     %% process exits with after draining. A clean close stays `normal'.
@@ -6812,6 +6828,12 @@ notify_stream(StreamId, Event, #state{stream_handlers = Handlers, owner = Owner}
 forward_session_ticket(T, #state{owner = Owner}) ->
     Owner ! {quic_h3, self(), {session_ticket, T}},
     ok.
+
+%% Option notify_peer_address. Stream events that wait for the connection
+%% come after it, so a request never precedes the address it came from.
+forward_peer_address(Event, #state{owner = Owner}) ->
+    Owner ! {quic_h3, self(), Event},
+    keep_state_and_data.
 
 %% Forward an early_data_rejected notification from the QUIC layer to
 %% the H3 owner and drop the affected streams. RFC 9001 Section 4.6.2.
