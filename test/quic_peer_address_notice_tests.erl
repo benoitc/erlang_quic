@@ -90,15 +90,21 @@ events_of_the_pass_keep_their_order_test() ->
 another_ip_sends_both_events_test() ->
     S1 = recv(6, ?FAR, [ping], with_spare_cid(start())),
     ?assertEqual([{peer_address_changed, ?OLD, ?FAR}], events()),
-    %% So little was received that the first challenge is a short one,
-    %% which validates the address and not the path (Section 8.2.1).
-    S2 = answer(8, answer(7, S1)),
+    S2 = answer(7, S1),
     ?assertEqual(idle, (S2#state.mig)#mig.migration_state),
     ?assertMatch([{path_changed, _, ?FAR}], events()).
 
+%% Until the path is validated. So little was received that the first
+%% challenge is a short one, which validates the address and not the path
+%% (Section 8.2.1), where the system sends to that address at all.
 answer(PN, State) ->
-    #path_state{challenge_data = Challenge} = quic_connection_test_support:pending_peer_path(State),
-    recv(PN, ?FAR, [{path_response, Challenge} | lists:duplicate(1100, padding)], State).
+    case quic_connection_test_support:pending_peer_path(State) of
+        undefined ->
+            State;
+        #path_state{challenge_data = Challenge} ->
+            Frames = [{path_response, Challenge} | lists:duplicate(1100, padding)],
+            answer(PN + 1, recv(PN, ?FAR, Frames, State))
+    end.
 
 %%====================================================================
 %% No move, no notice
