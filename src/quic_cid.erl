@@ -51,7 +51,6 @@
     fresh_dcid/2,
     bind_peer_cid/3,
     replacement_for_retired_dcid/2,
-    dcid_to_go_back_to/3,
 
     %% Stateless reset
     generate_reset_token/2,
@@ -225,11 +224,8 @@ add_active_peer_cid(#cid_pool_state{peer = Peer} = Pool, Entry, RetirePrior, Lim
 
 within_retire_limit(Pool, []) ->
     {ok, Pool, []};
-within_retire_limit(Pool, ToRetire) ->
-    within_retire_limit(Pool, ToRetire, 2).
-
-within_retire_limit(#cid_pool_state{local_active_limit = Limit} = Pool, ToRetire, Times) ->
-    case retired_count(Pool) > Times * Limit of
+within_retire_limit(#cid_pool_state{local_active_limit = Limit} = Pool, ToRetire) ->
+    case retired_count(Pool) > 2 * Limit of
         true -> {error, retire_limit_exceeded};
         false -> {ok, Pool, ToRetire}
     end.
@@ -307,20 +303,11 @@ prune_retired_peer(#cid_pool_state{peer = Peer} = Pool, AckedSeqs) ->
 %%
 %% Total by design: an unknown CID and an already-retired one both answer
 %% not_found, so a caller abandoning a CID never has to guard first.
-%%
-%% A peer that moves decides how many are retired this way. New paths get
-%% none past twice our limit (spare_for_path/2); four times is a peer that
-%% does not acknowledge them.
--spec retire_peer(pool(), binary()) ->
-    {ok, pool(), non_neg_integer()} | not_found | {error, retire_limit_exceeded}.
+-spec retire_peer(pool(), binary()) -> {ok, pool(), non_neg_integer()} | not_found.
 retire_peer(#cid_pool_state{peer = Peer} = Pool, CID) ->
     case lists:keyfind(CID, #cid_entry.cid, Peer) of
         #cid_entry{seq_num = SeqNum, status = active} ->
-            Retired = Pool#cid_pool_state{peer = [retire_matching(SeqNum, E) || E <- Peer]},
-            case within_retire_limit(Retired, [SeqNum], 4) of
-                {ok, Retired, _} -> {ok, Retired, SeqNum};
-                {error, _} = Error -> Error
-            end;
+            {ok, Pool#cid_pool_state{peer = [retire_matching(SeqNum, E) || E <- Peer]}, SeqNum};
         _ ->
             not_found
     end.
@@ -377,20 +364,6 @@ replacement_for_retired_dcid(#cid_pool_state{peer = Peer}, CurrentDCID) ->
             end;
         _ ->
             keep
-    end.
-
-%% @doc The CID to go back to a path with: the one it had, another if the
-%% peer retired that meanwhile, or the one in use when there is no other.
--spec dcid_to_go_back_to(pool(), binary(), binary()) -> binary().
-dcid_to_go_back_to(#cid_pool_state{peer = Peer}, Had, InUse) ->
-    case lists:keyfind(Had, #cid_entry.cid, Peer) of
-        #cid_entry{status = retired} ->
-            case first_available(Peer, Had) of
-                {ok, #cid_entry{cid = CID}} -> CID;
-                not_found -> InUse
-            end;
-        _ ->
-            Had
     end.
 
 %%====================================================================

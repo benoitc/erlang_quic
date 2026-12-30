@@ -461,9 +461,8 @@
     old_path_validation :: #path_state{} | undefined,
     %% The last challenge sent to an old path and when (monotonic ms)
     old_path_probe :: {integer(), #path_state{}} | undefined,
-    %% The last validated peer address, while sending to an unvalidated one;
-    %% `none' when the peer moved before any address was validated
-    validated_addr :: {inet:ip_address(), inet:port_number()} | none | undefined,
+    %% The last validated peer address, while sending to an unvalidated one
+    validated_addr :: {inet:ip_address(), inet:port_number()} | undefined,
     %% and the CID sent to it
     validated_dcid :: binary() | undefined,
     %% 1-RTT datagrams held back by the amplification limit, newest first,

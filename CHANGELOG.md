@@ -20,34 +20,14 @@ All notable changes to this project will be documented in this file.
 - `max_owner_queue` now also counts for the owner of an HTTP/3 connection.
   While that process has more messages waiting, HTTP/3 datagrams for it are
   dropped, as QUIC already did for its own owner, and so are session tickets,
-  for both. A QUIC owner that is behind gets no `path_changed` either. On a server, the client also gets no new streams until the
-  owner given with `owner` has caught up: requests opened and cancelled
-  filled its mailbox. Set the limit in `quic_opts`; `quic_h3:accept/2` takes
-  it too, for datagrams and tickets. `infinity` turns it off.
+  for both. A QUIC owner that is behind gets no `path_changed` either. The
+  peer of an HTTP/3 connection also gets no new streams until the owner has
+  caught up: requests opened and cancelled filled its mailbox. Connections
+  that share one owner wait together. Set the limit in `quic_opts`;
+  `quic_h3:accept/2` takes it too, for datagrams and tickets. `infinity`
+  turns it off.
 
 ### Fixed
-- A client that changed address during the handshake, before its first
-  address was validated, and did not validate the new one, was sent data at
-  the first address without a limit. The server now closes the connection
-  silently, since it has no validated address to go back to (RFC 9000
-  Section 9.3.2). The owner gets `{closed, path_validation_failed}`.
-- A client that changes address during the handshake now gets a
-  PATH_CHALLENGE at the address it left too, within the limit there (RFC
-  9000 Section 9.3.3). If it answers, that is the address to go back to.
-- A probe from an address the client chose was answered under the connection
-  ID in use when the client had given no spare one. It now goes unanswered
-  until there is one (RFC 9000 Section 9.5).
-- A client that moved to another IP address during the handshake kept the
-  congestion window and round-trip time of the first one (RFC 9000 Section
-  9.4).
-- A server that followed a client to its preferred address could send
-  packets from there under the connection ID of the path the client had
-  left (RFC 9000 Section 9.5). They are now sent again as new packets.
-- A server sends a new address validation token once a client's new address
-  is validated (RFC 9000 Section 9.3).
-- The limit on what a server sends to an address that is not validated yet
-  was lifted when the client moved on to the server's preferred address
-  before answering (RFC 9000 Sections 8 and 9.6.2).
 - A connection kept encrypting with the same AES-GCM keys past their limit
   when the peer never confirmed a key update. It now closes with
   AEAD_LIMIT_REACHED before it gets there, and starts key updates a little
@@ -58,13 +38,20 @@ All notable changes to this project will be documented in this file.
   announced: OTP makes the atom before it checks the cookie. A node now
   accepts 100,000 such names in its life. After that a node it has never
   seen, or one that asks for a dynamic name, cannot connect; known nodes
-  still can, and names of nodes that show the cookie do not count. With `verify_peer` there is no such limit.
+  still can, and names of nodes that show the cookie do not count. With
+  `verify_peer` there is no such limit.
 - A node that accepts Erlang distribution over QUIC stopped when a peer asked
   it for a dynamic node name with a host too long for an atom, before the
   cookie was checked. The request is now refused. Upgrade if peers you do
   not trust can reach the distribution port and you use `verify_none`.
 - Crash reports and `sys:get_status/1` could show the stateless reset token
   of a connection ID that was being sent to the peer.
+
+### Known issues
+- The release audit found cases where a server does not follow RFC 9000
+  when a client changes address, most of them during the handshake or on
+  the way to a preferred address. They are not new, and are listed under
+  Connection Migration in `docs/features.md`. A later release will fix them.
 
 ## [3.6.0] - 2026-12-30
 

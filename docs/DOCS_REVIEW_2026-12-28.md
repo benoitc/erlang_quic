@@ -24,7 +24,8 @@ page still holds.
 3. `docs/features.md`: two rules were listed as not enforced, the limit on
    bytes sent to an unvalidated address and the accounting of old-path
    packets. Both are, with `quic_unvalidated_address_limit_tests` and
-   `quic_old_path_packets_tests`.
+   `quic_old_path_packets_tests`. The page now lists the cases that are not
+   covered.
 4. `docs/RECV_PATH.md`, `docs/MODULE_MAP.md` and `README.md`: the held
    deliveries, four module sizes, and the new event.
 
@@ -43,13 +44,16 @@ page still holds.
 - `quic_interop_client` waits for a `path_validated` event that is never
   sent. Primary problem: **code complexity**.
 - `docs/HTTP3.md` is 1,572 lines. The split stays proposed.
-- `quic_connection` is 19,224 lines (18,778 before).
+- `quic_connection` is 18,951 lines (18,778 before).
 - The tshark crash of the interop runner came back twice; a new run of the
   case passed (question 4).
 
 **Found by the release audit** and fixed in the same pull request: see Fixed
-in the CHANGELOG. One is left for later:
+in the CHANGELOG. Left for later:
 
+- How a server follows a client that changes address. The gaps are listed in
+  `docs/features.md`, "Connection Migration". The work is on the
+  `fix/address-changes` branch and gets a pull request of its own.
 - A message of a STREAM frame costs the owner a mailbox entry whatever its
   size (#711). Flow-control credit bounds it, at about 6 million messages
   with the default windows.
@@ -61,7 +65,8 @@ code: 9283 (RFC 9000 Section 9.3, validation may be skipped only for an
 address validated recently) and 9404 (RFC 9846 Section 4.2.2, still only
 reported).
 
-**Version: 3.7.0.** There is a new option, and nothing changes without it.
+**Version: 3.7.0.** There is a new option, and `max_owner_queue` now also
+counts for the owner of an HTTP/3 connection.
 
 ## Update of 2026-12-30, for the release after 3.5.0
 

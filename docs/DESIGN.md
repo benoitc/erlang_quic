@@ -452,7 +452,9 @@ When a client's packets come from another address, the server:
    only the port changed (Section 9.4)
 
 A client moving to the preferred address is the exception: the server answers
-from the original one until the new path is validated (Section 9.6.2).
+from the original one until the new path is validated (Section 9.6.2). A move
+during the handshake does not follow all of this yet: see "Known gaps" under
+Connection Migration in [features.md](features.md).
 
 With `notify_peer_address`, `server_recv_pass/4` in `quic_connection` holds
 what a pass from another address delivers until step 1 is decided, so the

@@ -60,21 +60,32 @@
   (RFC 9000 Section 5.1.2)
 - [x] `disable_active_migration` transport parameter support
 - [x] Path validation timeout with retry (3 * PTO, up to 3 attempts)
-- [x] At most three times the bytes received sent to an address that is not
-  validated yet (Section 9.3.1)
+- [x] At most three times the bytes received sent to a new address that is not
+  validated yet (Section 9.3.1), with the exceptions below
 - [x] Packets sent on the old path do not count for the new path's congestion
   control and RTT (Section 9.4)
-- [x] A new address validation token once a new address is validated (Section 9.3)
 
-Not followed, on purpose:
+Known gaps, on a server:
 
+- When a client changes address during the handshake and the new address does
+  not validate, the server goes back to the first one even if that was not
+  validated, and without the limit of Section 8. The limit is also lifted when
+  the client moves on to the preferred address before its current one is
+  validated.
+- When the client retires a connection ID, a path that is being validated or
+  probed can keep using it (Section 5.1.2). Without a spare one, an ID can be
+  used at a second address (Section 9.5).
+- A move to another IP address during the handshake keeps the congestion
+  window and RTT of the first one (Section 9.4).
+- The address a client left is not always challenged (Section 9.3.3), and a
+  PATH_RESPONSE sent before the handshake ends is not padded to 1200 bytes
+  (Section 8.2.2). At most 64 PATH_CHALLENGE frames of a packet are answered.
+- Address validation tokens are signed, not encrypted, so they show the
+  client's address (Section 8.1.3). None is sent after a migration, which
+  Section 9.3 recommends.
 - After a client moved to the preferred address, a newer packet at the old
   server address is still read, and validated as a move back (Section 9.6.2
   says it SHOULD be dropped).
-- A client that changes its port and its connection ID at the same time, and
-  has given no spare one, is still answered under the current ID. Section 9.5
-  forbids it. Waiting for a new ID would stall a client whose NAT forgot it,
-  and the two ports share an IP address, which already links them.
 
 ### Connection ID Management
 - [x] Multiple connection IDs
