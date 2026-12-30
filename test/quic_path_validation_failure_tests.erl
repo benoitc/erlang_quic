@@ -82,28 +82,71 @@ the_address_left_in_the_handshake_is_challenged_test() ->
         ?assert(byte_size(Challenge) >= 1200)
     end).
 
-%% Within the limit there when it was never validated. Its answer makes it
-%% the address to go back to.
+%% Within the limit there when it was never validated. The short challenge
+%% that fits is followed by a full one (Section 8.2.1), and the answer to
+%% that makes it the address to go back to.
 the_unvalidated_address_left_is_challenged_within_its_limit_test() ->
     with_socket(fun(Old, Sock) ->
-        Left = fun(Tx) ->
-            #state{hs = Hs} = S = validated(state()),
-            S1 = quic_connection:challenge_handshake_peer(?SPOOFED, 100, false, S#state{
-                remote_addr = Old, hs = Hs#hs{amp_rx = 400, amp_tx = Tx}
-            }),
-            quic_connection:rechallenge_pending_path(S1)
-        end,
-        S2 = Left(600),
-        {ok, {_, _, Challenge}} = gen_udp:recv(Sock, 0, 1000),
-        ?assert(byte_size(Challenge) =< 300),
-        #path_state{challenge_data = Data} = quic_connection_test_support:old_path(S2),
-        S3 = quic_connection:handle_path_response(Data, S2),
+        S1 = left_unvalidated(Old, 400, 600),
+        {ok, {_, _, Short}} = gen_udp:recv(Sock, 0, 1000),
+        ?assert(byte_size(Short) =< 600),
+        #path_state{short_challenges = [Data]} = left(Old, S1),
+        S2 = quic_connection:handle_path_response(Data, S1),
+        {ok, {_, _, Full}} = gen_udp:recv(Sock, 0, 1000),
+        ?assert(byte_size(Full) >= 1200),
+        ?assertEqual(none, (S2#state.mig)#mig.validated_addr),
+        S3 = quic_connection:handle_path_response((left(Old, S2))#path_state.challenge_data, S2),
         ?assertEqual(Old, (S3#state.mig)#mig.validated_addr),
-        ?assertEqual(Old, (give_up(S3))#state.remote_addr),
-        %% Nothing is left of the limit: nothing is sent.
-        _ = Left(900),
+        ?assertEqual(Old, (give_up(S3))#state.remote_addr)
+    end).
+
+nothing_is_sent_past_the_limit_of_the_address_left_test() ->
+    with_socket(fun(Old, Sock) ->
+        _ = left_unvalidated(Old, 400, 1200),
         ?assertEqual({error, timeout}, gen_udp:recv(Sock, 0, 50))
     end).
+
+%% Its later packets raise the limit and what they are answered counts.
+probes_from_the_address_left_stay_within_its_limit_test() ->
+    with_socket(fun(Old, Sock) ->
+        S1 = left_unvalidated(Old, 400, 600),
+        lists:foldl(
+            fun(N, S) ->
+                S2 = quic_connection:account_path_recv(Old, undefined, 35, S#state{
+                    current_packet_via = undefined
+                }),
+                quic_connection:send_path_response_to_addr(Old, [<<N:64>>], S2)
+            end,
+            S1,
+            lists:seq(1, 20)
+        ),
+        Sent = lists:sum([byte_size(D) || D <- received(Sock)]),
+        ?assert(600 + Sent =< 3 * (400 + 20 * 35))
+    end).
+
+%% The client left Old, which had sent Rx bytes and been sent Tx, and its
+%% handshake is over.
+left_unvalidated(Old, Rx, Tx) ->
+    #state{hs = Hs} = S = validated(state()),
+    quic_connection:rechallenge_pending_path(
+        quic_connection:challenge_handshake_peer(?SPOOFED, 100, false, S#state{
+            remote_addr = Old, hs = Hs#hs{amp_rx = Rx + 100, amp_tx = Tx}
+        })
+    ).
+
+left(Addr, State) ->
+    [Path] = [
+        P
+     || #path_state{remote_addr = A} = P <- quic_connection_test_support:alt_paths(State),
+        A =:= Addr
+    ],
+    Path.
+
+received(Sock) ->
+    case gen_udp:recv(Sock, 0, 50) of
+        {ok, {_, _, D}} -> [D | received(Sock)];
+        {error, timeout} -> []
+    end.
 
 validated(#state{hs = Hs} = S) -> S#state{hs = Hs#hs{address_validated = true}}.
 
