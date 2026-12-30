@@ -1055,6 +1055,9 @@ early_data(info, {quic, QC, {closed, Reason}}, #state{quic_conn = QC} = State) -
     handle_quic_failed(Reason, State);
 early_data({call, From}, Call, State) when ?STREAM_CALL(Call) ->
     stream_call(From, Call, State);
+early_data({call, _From}, _Call, _State) ->
+    %% As in `h3_connecting': an early request can have a body.
+    {keep_state_and_data, [postpone]};
 early_data(_EventType, _Event, _State) ->
     keep_state_and_data.
 
@@ -1235,6 +1238,13 @@ h3_connecting(info, {quic, QC, {closed, Reason}}, #state{quic_conn = QC} = State
     handle_quic_failed(Reason, State);
 h3_connecting({call, From}, Call, State) when ?STREAM_CALL(Call) ->
     stream_call(From, Call, State);
+h3_connecting(EventType, Event, _State) when
+    element(1, EventType) =:= call; Event =:= goaway
+->
+    %% A request can come before the peer's SETTINGS, on another stream, and
+    %% be answered at once (RFC 9114 Section 7.2.4.2). Left unanswered, the
+    %% caller would wait for good.
+    {keep_state_and_data, [postpone]};
 h3_connecting(_EventType, _Event, _State) ->
     keep_state_and_data.
 

@@ -61,6 +61,7 @@ fake_quic_test_() ->
             {a_complete_body_is_owed_too, fun a_complete_body_is_owed_too/0},
             {bodies_are_not_buffered, fun bodies_are_not_buffered/0},
             {empty_pieces_are_not_sent, fun empty_pieces_are_not_sent/0},
+            {an_answer_before_settings_is_not_lost, fun an_answer_before_settings_is_not_lost/0},
             {deferred_events_keep_their_order, fun deferred_events_keep_their_order/0},
             {resets_reach_the_owner, fun resets_reach_the_owner/0},
             {a_stopped_request_is_read_on, fun a_stopped_request_is_read_on/0},
@@ -243,6 +244,23 @@ empty_pieces_are_not_sent() ->
     ?assertMatch(
         [{request, 0, _, _, _}, {data, 0, <<"a1">>, false}, {data, 0, <<>>, true}], events(Conn)
     ),
+    stop(Conn, Fake).
+
+%% The request comes before the SETTINGS and the owner answers it at once:
+%% the answer goes out once the SETTINGS are in, and so does a GOAWAY.
+an_answer_before_settings_is_not_lost() ->
+    {Fake, Conn} = start_without_settings(?OWNER_OPTS),
+    data(Conn, Fake, 0, headers_frame(<<"/a">>), true),
+    ?assertMatch(
+        [{request, 0, _, _, _}, {data, 0, <<>>, true}],
+        [E || E <- events(Conn), is_stream_event(E)]
+    ),
+    ok = quic_h3:goaway(Conn),
+    Answer = gen_statem:send_request(Conn, {respond, 0, 200, [], <<"ok">>}),
+    ?assertEqual(timeout, gen_statem:wait_response(Answer, 100)),
+    settings(Conn, Fake),
+    ?assertEqual({reply, ok}, gen_statem:wait_response(Answer, 1000)),
+    ?assert(lists:member({goaway_sent, 4}, events(Conn))),
     stop(Conn, Fake).
 
 %% A request that waits for SETTINGS keeps its body and trailers behind it.
@@ -660,7 +678,7 @@ settings(Conn, Fake) ->
     Type = quic_h3_frame:encode_stream_type(control),
     Settings = quic_h3_frame:encode_settings(#{}),
     Conn ! {quic, Fake, {stream_data, 2, <<Type/binary, Settings/binary>>, false}},
-    {connected, _} = sys:get_state(Conn),
+    _ = sys:get_state(Conn),
     ok.
 
 data(Conn, Fake, StreamId, Data, Fin) ->
