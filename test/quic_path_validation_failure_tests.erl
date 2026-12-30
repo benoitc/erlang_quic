@@ -124,6 +124,45 @@ a_validated_address_with_its_own_cid_is_gone_back_to_test() ->
     S4 = give_up(S3),
     ?assertEqual({Second, <<"cid-two2">>}, {S4#state.remote_addr, S4#state.dcid}).
 
+%% The CID the client was sent on the paths it left is retired with them:
+%% it must not serve a path to come (Section 9.5).
+the_cid_of_the_paths_left_is_not_used_again_test() ->
+    S0 = validated(state()),
+    {ok, Pool, _} = quic_cid:add_peer_cid(
+        S0#state.cid_pool_state, 1, 0, <<"cid-two2">>, binary:copy(<<1>>, 16)
+    ),
+    S1 = quic_connection:challenge_handshake_peer(?SPOOFED, 100, false, S0#state{
+        cid_pool_state = Pool
+    }),
+    S2 = give_up(answered_from({{127, 0, 0, 1}, 40002}, S1)),
+    ?assertEqual(<<"cid-two2">>, S2#state.dcid),
+    ?assertNot(quic_connection:has_unused_cid(S2)).
+
+%% RFC 9000 Section 9.4: another IP is another path; another port is not.
+a_validated_address_starts_with_new_estimates_test() ->
+    S0 = validated(state()),
+    Grown = quic_cc:on_packets_acked(
+        quic_cc:on_packet_sent(S0#state.cc_state, 12000), 12000
+    ),
+    S1 = quic_connection:challenge_handshake_peer(?SPOOFED, 100, false, S0#state{cc_state = Grown}),
+    Cwnd = fun(#state{cc_state = CC}) -> quic_cc:cwnd(CC) end,
+    ?assert(Cwnd(S1) > Cwnd(S0)),
+    ?assertEqual(Cwnd(S1), Cwnd(answered_from({{127, 0, 0, 1}, 40002}, S1))),
+    ?assertEqual(Cwnd(S0), Cwnd(answered_from({{127, 0, 0, 9}, 40002}, S1))).
+
+%% The path from Addr, under a CID of its own, answers its challenge.
+answered_from(Addr, #state{mig = Mig} = State) ->
+    Path = #path_state{
+        remote_addr = Addr,
+        status = validating,
+        challenge_data = <<7:64>>,
+        dcid = <<"cid-two2">>,
+        dcid_seq = 1
+    },
+    quic_connection:handle_path_response(<<7:64>>, State#state{
+        mig = Mig#mig{alt_paths = [Path | Mig#mig.alt_paths]}
+    }).
+
 nothing_is_sent_past_the_limit_of_the_address_left_test() ->
     with_socket(fun(Old, Sock) ->
         _ = left_unvalidated(Old, 400, 1200),

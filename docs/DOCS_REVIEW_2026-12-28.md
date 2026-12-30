@@ -43,7 +43,7 @@ page still holds.
 - `quic_interop_client` waits for a `path_validated` event that is never
   sent. Primary problem: **code complexity**.
 - `docs/HTTP3.md` is 1,572 lines. The split stays proposed.
-- `quic_connection` is 19,171 lines (18,778 before).
+- `quic_connection` is 19,180 lines (18,778 before).
 - The tshark crash of the interop runner came back twice; a new run of the
   case passed (question 4).
 

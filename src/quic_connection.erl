@@ -17865,7 +17865,10 @@ abandon_peer_validation(#state{mig = Mig} = State) ->
             path_validation_token = undefined
         }
     },
-    release_held(retire_abandoned_path_cid(Mig#mig.pending_peer_validation, State1)).
+    %% The CID used until now can have been on other paths too, before one
+    %% with a CID of its own was validated.
+    State2 = retire_abandoned_path_cid(Mig#mig.pending_peer_validation, State1),
+    release_held(retire_left_dcids([State#state.dcid], [DCID], State2)).
 
 %% The validation of a path the peer left before any of its addresses was
 %% validated. What was held for that path is not sent: loss recovery
@@ -17992,6 +17995,8 @@ current_path_validated(_Path, State) ->
 %% Another path than the one in use has answered while no address was
 %% validated: there is one to go back to now, under the CID of that path
 %% (RFC 9000 Section 9.3.2). The CID it replaces is not needed any more.
+%% At another IP than the one in use, congestion control and RTT start anew
+%% (Section 9.4).
 left_path_validated(
     #path_state{remote_addr = Addr, via = Via} = Path,
     #state{dcid = Used, mig = #mig{validated_addr = none, alt_paths = Paths} = Mig} = State
@@ -18006,7 +18011,11 @@ left_path_validated(
                     alt_paths = [P || P <- Paths, not is_path(Addr, Via, P)]
                 }
             },
-            retire_left_dcids([validated_dcid(Mig, Used)], [DCID, Used], State1);
+            State2 = retire_left_dcids([validated_dcid(Mig, Used)], [DCID, Used], State1),
+            case {Addr, State#state.remote_addr} of
+                {{IP, _}, {IP, _}} -> State2;
+                _ -> reset_path_estimates(State2)
+            end;
         false ->
             State
     end;
