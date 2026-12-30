@@ -666,8 +666,9 @@
     send_queue_bytes = 0 :: non_neg_integer(),
     %% Streams whose receive credit waits for the reader (recv_flow).
     manual_recv_streams = sets:new([{version, 2}]) :: sets:set(non_neg_integer()),
-    %% Peer streams start manual (hold_peer_streams/1).
-    hold_peer_streams = false :: boolean(),
+    %% Peer streams start manual (hold_peer_streams/1,2). With a pid, that
+    %% of the application behind quic_h3, new streams wait for it too.
+    hold_peer_streams = false :: boolean() | pid(),
     %% The owner asked to hear `send_ready' once the send queue drains.
     send_ready_wanted = false :: boolean(),
     %% The owner asked to hear once every stream we ended is acknowledged.

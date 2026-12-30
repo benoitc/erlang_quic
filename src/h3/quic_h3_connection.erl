@@ -6837,8 +6837,9 @@ notify_stream(StreamId, Event, #state{stream_handlers = Handlers, owner = Owner}
 %% Forward a session ticket from the QUIC layer to the H3 owner.
 %% RFC 9846 Section 4.7.1: tickets may be issued at any time post-handshake;
 %% consumers need this to populate per-origin session caches.
-forward_session_ticket(T, #state{owner = Owner}) ->
-    Owner ! {quic_h3, self(), {session_ticket, T}},
+%% A server may send any number: an owner that is behind does without.
+forward_session_ticket(T, #state{owner = Owner} = State) ->
+    _ = [Owner ! {quic_h3, self(), {session_ticket, T}} || not owner_behind(State)],
     ok.
 
 %% Option notify_peer_address. Stream events that wait for the connection

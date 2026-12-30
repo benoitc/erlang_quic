@@ -114,6 +114,7 @@
     send_data_async/4,
     set_stream_flow_control/3,
     hold_peer_streams/1,
+    hold_peer_streams/2,
     mailbox_over/2,
     release_credit/1,
     stream_consumed/3,
@@ -432,6 +433,16 @@ set_stream_flow_control(Conn, StreamId, Mode) ->
 -spec hold_peer_streams(pid()) -> ok.
 hold_peer_streams(Conn) ->
     gen_statem:cast(Conn, hold_peer_streams).
+
+%% @private The same. App is told of every stream the owner reads: the peer
+%% gets no more streams while App is behind on its mailbox. Without an owner
+%% of its own quic_h3 names the calling listener or connection process,
+%% which discards the events and is not waited for.
+-spec hold_peer_streams(pid(), App :: pid()) -> ok.
+hold_peer_streams(Conn, App) when App =:= self() ->
+    hold_peer_streams(Conn);
+hold_peer_streams(Conn, App) ->
+    gen_statem:cast(Conn, {hold_peer_streams, App}).
 
 %% @private End the hold a client asked for with the `hold_credit' option
 %% and grant what waited. Under the hold nothing the peer sends earns it
@@ -2634,6 +2645,8 @@ handle_common_event(cast, notify_fins_acked, _StateName, State) ->
     {keep_state, maybe_fins_acked(State#state{fins_acked_wanted = true})};
 handle_common_event(cast, hold_peer_streams, _StateName, State) ->
     {keep_state, State#state{hold_peer_streams = true}};
+handle_common_event(cast, {hold_peer_streams, App}, _StateName, State) ->
+    {keep_state, State#state{hold_peer_streams = App}};
 handle_common_event(cast, release_credit, connected, #state{credit_hold = MaxData} = State) when
     MaxData =/= undefined
 ->
@@ -9820,7 +9833,8 @@ run_alpn_handler(ALPN, #state{cfg = #conn_cfg{alpn_handler = Fn}} = State) ->
 %% the same datagram open streams.
 held_by_handler(State) ->
     receive
-        {'$gen_cast', hold_peer_streams} -> State#state{hold_peer_streams = true}
+        {'$gen_cast', hold_peer_streams} -> State#state{hold_peer_streams = true};
+        {'$gen_cast', {hold_peer_streams, App}} -> State#state{hold_peer_streams = App}
     after 0 -> State
     end.
 
@@ -10535,9 +10549,9 @@ release_withheld_credit(#state{credit_withheld = Withheld} = State) ->
         State#state{credit_withheld = sets:new([{version, 2}])},
         Withheld
     ),
-    State2 = streams_grant(bidi, State1),
-    State3 = streams_grant(uni, State2),
-    conn_grant(State3).
+    %% Streams last: they can wait for the application alone.
+    State2 = conn_grant(State1),
+    streams_grant(uni, streams_grant(bidi, State2)).
 
 %% MAX_DATA when the connection's headroom (limit - received) falls under
 %% half the window. The new limit is anchored on what readers have taken:
@@ -11839,7 +11853,7 @@ new_peer_stream(StreamId, State) ->
     }.
 
 %% RFC 9000 Section 4.1: a held stream earns credit only as its reader consumes.
-peer_recv_flow(#state{hold_peer_streams = true}) -> manual;
+peer_recv_flow(#state{hold_peer_streams = Hold}) when Hold; is_pid(Hold) -> manual;
 peer_recv_flow(_State) -> auto.
 
 peer_send_limit(uni_peer_initiated, _State) -> 0;
@@ -11861,11 +11875,21 @@ streams_grant(Dir, State) ->
             bidi -> Bidi >= BidiStep;
             uni -> Uni >= UniStep
         end,
-    case Due andalso credit_allowed(State) of
+    case Due andalso streams_credit_allowed(State) of
         false -> State;
         {false, State1} -> State1;
         {true, State1} -> send_streams_credit(Dir, State1)
     end.
+
+%% A peer that opens and resets streams costs the application behind
+%% quic_h3 a few messages each, which the owner's mailbox does not show.
+streams_credit_allowed(#state{hold_peer_streams = App, cfg = Cfg} = State) when is_pid(App) ->
+    case mailbox_over(App, Cfg#conn_cfg.max_owner_queue) of
+        true -> {false, arm_credit_retry(State)};
+        false -> credit_allowed(State)
+    end;
+streams_credit_allowed(State) ->
+    credit_allowed(State).
 
 send_streams_credit(bidi, #state{streams_reclaimed = {Bidi, Uni}} = State) ->
     N = State#state.max_streams_bidi_local + Bidi,

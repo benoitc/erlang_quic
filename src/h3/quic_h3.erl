@@ -1204,7 +1204,7 @@ start_h3_connection(QuicConnPid, H3Opts, Owner) ->
 start_h3_process(QuicConnPid, H3Opts, Owner) ->
     case gen_statem:start_link(quic_h3_connection, {server, QuicConnPid, H3Opts, Owner}, []) of
         {ok, _} = Started ->
-            ok = quic_connection:hold_peer_streams(QuicConnPid),
+            ok = quic_connection:hold_peer_streams(QuicConnPid, Owner),
             Started;
         Error ->
             Error
@@ -1243,7 +1243,10 @@ build_h3_opts(#{handler := Handler} = Opts) ->
 %% The QUIC option, which also counts for the owner of the HTTP/3 process.
 owner_queue(Opts) ->
     Default = maps:get(max_owner_queue, Opts, ?DEFAULT_MAX_OWNER_QUEUE),
-    maps:get(max_owner_queue, maps:get(quic_opts, Opts, #{}), Default).
+    case maps:get(max_owner_queue, maps:get(quic_opts, Opts, #{}), Default) of
+        Max when Max =:= infinity; is_integer(Max), Max > 0 -> Max;
+        Other -> error({bad_opts, {max_owner_queue, Other}})
+    end.
 
 %% A comparison never fails across types in Erlang, so an unvalidated limit
 %% would quietly hold everything instead of bounding anything.
