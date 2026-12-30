@@ -48,6 +48,51 @@ passed_on_in(Name) ->
     Fake ! stop.
 
 %%====================================================================
+%% An owner that does not keep up
+%%====================================================================
+
+%% In a process of their own, whose mailbox holds nothing else.
+slow_owner_test_() ->
+    {spawn, fun told_the_latest_when_caught_up/0}.
+
+%% The peer can move with every packet, and does not stop.
+told_the_latest_when_caught_up() ->
+    {Fake, Conn} = start(#{max_owner_queue => 50}),
+    [self() ! filler || _ <- lists:seq(1, 100)],
+    [Conn ! {quic, Fake, {peer_address_changed, addr(N - 1), addr(N)}} || N <- lists:seq(1, 1000)],
+    _ = sys:get_state(Conn),
+    ?assertEqual([], events(Conn)),
+    drop_fillers(),
+    receive
+        {quic_h3, Conn, Event} -> ?assertEqual({peer_address_changed, addr(0), addr(1000)}, Event)
+    after ?WAIT_MS -> error(not_told)
+    end,
+    ?assertEqual([], events(Conn)),
+    stop(Fake, Conn).
+
+addr(N) -> {{127, 0, 0, 1}, 40000 + N}.
+
+drop_fillers() ->
+    receive
+        filler -> drop_fillers()
+    after 0 -> ok
+    end.
+
+start(Opts) ->
+    Fake = spawn(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    {ok, Conn} = gen_statem:start(quic_h3_connection, {server, Fake, Opts, self()}, []),
+    _ = sys:replace_state(Conn, fun({_, Data}) -> {connected, Data} end),
+    {Fake, Conn}.
+
+stop(Fake, Conn) ->
+    exit(Conn, kill),
+    Fake ! stop.
+
+%%====================================================================
 %% Real connections
 %%====================================================================
 

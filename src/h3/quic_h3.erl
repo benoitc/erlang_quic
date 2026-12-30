@@ -359,6 +359,7 @@
     stream_type_handler => stream_type_handler(),
     h3_datagram_enabled => boolean(),
     max_buffered_body => non_neg_integer(),
+    max_owner_queue => pos_integer() | infinity,
     defer_requests_until_settings => boolean(),
     stream_reset_final_size => boolean(),
     notify_streams_available => boolean(),
@@ -484,7 +485,8 @@ start_h3_connection(QuicConn, HostBin, Port, Opts) ->
         ],
         Opts
     ),
-    case quic_h3_connection:start_link(QuicConn, HostBin, Port, H3Opts) of
+    ConnOpts = H3Opts#{max_owner_queue => owner_queue(Opts)},
+    case quic_h3_connection:start_link(QuicConn, HostBin, Port, ConnOpts) of
         {ok, H3Conn} ->
             ok = quic_connection:hold_peer_streams(QuicConn),
             case quic_h3_connection:take_over(QuicConn, H3Conn) of
@@ -870,9 +872,10 @@ resolve_per_conn_opts(Defaults, Fun, ConnPid) when is_function(Fun, 1) ->
 %%
 %% `Opts' takes the options `start_server/3' applies to each connection:
 %% `handler', `settings', `stream_type_handler', `h3_datagram_enabled',
-%% `max_buffered_body', `defer_requests_until_settings',
-%% `stream_reset_final_size', `notify_streams_available',
-%% `qpack_never_indexed', `request_end_stream' and `owner'.
+%% `max_buffered_body', `max_owner_queue',
+%% `defer_requests_until_settings', `stream_reset_final_size',
+%% `notify_streams_available', `qpack_never_indexed',
+%% `request_end_stream' and `owner'.
 %% `owner' defaults to the caller, which inside `alpn_handler' is the
 %% QUIC connection process, so pass the process that should receive the
 %% owner events.
@@ -1213,32 +1216,34 @@ build_h3_opts(#{handler := Handler} = Opts) ->
     Base = maps:with(
         [settings, stream_type_handler, h3_datagram_enabled, max_buffered_body], Opts
     ),
-    Base#{
+    Flags =
+        #{
+            Name => valid_flag(Name, maps:get(Name, Opts, false))
+         || Name <- [
+                stream_reset_final_size,
+                notify_streams_available,
+                qpack_never_indexed,
+                defer_requests_until_settings,
+                request_end_stream
+            ]
+        },
+    maps:merge(Base, Flags#{
         handler =>
             case Handler of
                 undefined -> none;
                 _ -> Handler
             end,
         h3_datagram_enabled => maps:get(h3_datagram_enabled, Opts, false),
-        stream_reset_final_size => valid_flag(
-            stream_reset_final_size, maps:get(stream_reset_final_size, Opts, false)
-        ),
-        notify_streams_available => valid_flag(
-            notify_streams_available, maps:get(notify_streams_available, Opts, false)
-        ),
-        qpack_never_indexed => valid_flag(
-            qpack_never_indexed, maps:get(qpack_never_indexed, Opts, false)
-        ),
-        defer_requests_until_settings => valid_defer_requests(
-            maps:get(defer_requests_until_settings, Opts, false)
-        ),
-        request_end_stream => valid_flag(
-            request_end_stream, maps:get(request_end_stream, Opts, false)
-        ),
+        max_owner_queue => owner_queue(Opts),
         max_buffered_body => valid_max_buffered_body(
             maps:get(max_buffered_body, Opts, ?H3_MAX_BUFFERED_BODY)
         )
-    }.
+    }).
+
+%% The QUIC option, which also counts for the owner of the HTTP/3 process.
+owner_queue(Opts) ->
+    Default = maps:get(max_owner_queue, Opts, ?DEFAULT_MAX_OWNER_QUEUE),
+    maps:get(max_owner_queue, maps:get(quic_opts, Opts, #{}), Default).
 
 %% A comparison never fails across types in Erlang, so an unvalidated limit
 %% would quietly hold everything instead of bounding anything.
@@ -1265,11 +1270,6 @@ valid_flag(_Name, Flag) when is_boolean(Flag) ->
     Flag;
 valid_flag(Name, Other) ->
     error({bad_opts, {Name, Other}}).
-
-valid_defer_requests(Flag) when is_boolean(Flag) ->
-    Flag;
-valid_defer_requests(Other) ->
-    error({bad_opts, {defer_requests_until_settings, Other}}).
 
 default_handler(Conn, StreamId, _Method, _Path, _Headers) ->
     send_response(Conn, StreamId, 404, [{<<"content-type">>, <<"text/plain">>}]),

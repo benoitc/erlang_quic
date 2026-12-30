@@ -646,7 +646,9 @@ make_test_state(Overrides) ->
         control_await => 0,
         encoder_await => 0,
         owner_reads => false,
-        request_end_stream => false
+        request_end_stream => false,
+        max_owner_queue => infinity,
+        untold_address => undefined
     },
     Merged = maps:merge(Default, Overrides),
     {state, maps:get(quic_conn, Merged), maps:get(quic_ref, Merged), maps:get(role, Merged),
@@ -685,4 +687,5 @@ make_test_state(Overrides) ->
         maps:get(unread_streams, Merged), maps:get(ending_claims, Merged),
         maps:get(sweep_claims_at, Merged), maps:get(control_await, Merged),
         maps:get(encoder_await, Merged), maps:get(owner_reads, Merged),
-        maps:get(request_end_stream, Merged)}.
+        maps:get(request_end_stream, Merged), maps:get(max_owner_queue, Merged),
+        maps:get(untold_address, Merged)}.

@@ -151,7 +151,8 @@ slow_owner_test_() ->
     %% mailbox would count.
     [
         {spawn, fun told_the_latest_when_caught_up/0},
-        {spawn, fun not_told_of_a_round_trip/0}
+        {spawn, fun not_told_of_a_round_trip/0},
+        {spawn, fun told_before_the_next_data/0}
     ].
 
 %% Every packet can come from a new port: a slow owner gets one notice
@@ -174,6 +175,23 @@ told_the_latest_when_caught_up() ->
     ),
     ?assertEqual([{peer_address_changed, ?OLD, {{127, 0, 0, 1}, 41105}}], events()),
     ?assertEqual(undefined, (S3#state.mig)#mig.untold_addr).
+
+%% The owner caught up between two packets, before the timer.
+told_before_the_next_data() ->
+    S0 = start(),
+    S1 = S0#state{cfg = (S0#state.cfg)#conn_cfg{max_owner_queue = 50}},
+    [self() ! filler || _ <- lists:seq(1, 100)],
+    S2 = recv(6, ?A, [ping], S1),
+    drop_fillers(),
+    _ = recv(7, ?A, [data(0, <<"hi">>, true)], S2),
+    ?assertEqual(
+        [
+            {peer_address_changed, ?OLD, ?A},
+            {stream_opened, 0},
+            {stream_data, 0, <<"hi">>, true}
+        ],
+        events()
+    ).
 
 %% Back where the owner thinks it is: nothing to tell.
 not_told_of_a_round_trip() ->

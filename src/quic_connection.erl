@@ -114,6 +114,7 @@
     send_data_async/4,
     set_stream_flow_control/3,
     hold_peer_streams/1,
+    mailbox_over/2,
     release_credit/1,
     stream_consumed/3,
     stream_flow_control/3,
@@ -5895,7 +5896,9 @@ deliver_stream_train(StreamId, RevChunks, State) ->
 %% (source tracking, frame classification, RFC 9000 §9.1 migration
 %% check) without the per-message flushes - the caller flushes once
 %% per drain. Opens the receive pass when it is the first message.
-server_recv_pass(Packets, RemoteAddr, Via, #state{remote_addr = Before} = State) ->
+server_recv_pass(Packets, RemoteAddr, Via, #state{remote_addr = Before} = State0) ->
+    %% A notice that waited for the owner goes ahead of what comes next.
+    State = tell_peer_address(Before, State0),
     Decided = do_server_recv_pass(
         Packets, RemoteAddr, Via, hold_owner_events(RemoteAddr, State)
     ),
@@ -10509,16 +10512,19 @@ arm_credit_retry(State) ->
 
 %% The owner is behind when its mailbox holds more than max_owner_queue
 %% messages.
-owner_behind(#state{cfg = #conn_cfg{max_owner_queue = infinity}}) ->
+owner_behind(#state{owner = Owner, cfg = #conn_cfg{max_owner_queue = Max}}) ->
+    mailbox_over(Owner, Max).
+
+%% @private Shared with quic_h3_connection, for the owner behind it.
+-spec mailbox_over(pid(), pos_integer() | infinity) -> boolean().
+mailbox_over(_Pid, infinity) ->
     false;
-owner_behind(#state{owner = Owner, cfg = #conn_cfg{max_owner_queue = Max}}) when
-    node(Owner) =:= node()
-->
-    case erlang:process_info(Owner, message_queue_len) of
+mailbox_over(Pid, Max) when node(Pid) =:= node() ->
+    case erlang:process_info(Pid, message_queue_len) of
         {message_queue_len, Len} -> Len > Max;
         undefined -> false
     end;
-owner_behind(_State) ->
+mailbox_over(_Pid, _Max) ->
     false.
 
 %% Grant what was withheld, or wait another round if the owner is still
