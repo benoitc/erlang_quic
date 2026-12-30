@@ -73,16 +73,20 @@ Known gaps, on a server:
   the client moves on to the preferred address before its current one is
   validated.
 - When the client retires a connection ID, a path that is being validated or
-  probed can keep using it (Section 5.1.2). Without a spare one, an ID can be
-  used at a second address (Section 9.5).
+  probed can keep using it, and so does all data once that path is validated or
+  the server goes back to it (Section 5.1.2).
+- Without a spare connection ID, one can be used at a second address. Data that
+  waited for an address to be validated can also leave from the preferred
+  address under the ID of the path the client left (Section 9.5).
 - A move to another IP address during the handshake keeps the congestion
   window and RTT of the first one (Section 9.4).
 - The address a client left is not always challenged (Section 9.3.3), and a
   PATH_RESPONSE sent before the handshake ends is not padded to 1200 bytes
   (Section 8.2.2). At most 64 PATH_CHALLENGE frames of a packet are answered.
 - Address validation tokens are signed, not encrypted, so they show the
-  client's address (Section 8.1.3). None is sent after a migration, which
-  Section 9.3 recommends.
+  client's address, and two made for one address in the same millisecond are
+  the same (Section 8.1.3). None is sent after a migration, which Section 9.3
+  recommends.
 - After a client moved to the preferred address, a newer packet at the old
   server address is still read, and validated as a move back (Section 9.6.2
   says it SHOULD be dropped).
