@@ -200,6 +200,18 @@ claim_creates_no_atom({_, Name} = Claim) ->
     gen_statem:stop(Ctrl),
     Conn ! stop.
 
+%% net_kernel makes an atom of the host with a name in front, and a node
+%% does not survive one that does not fit.
+dynamic_host_fits_an_atom_test() ->
+    Host = fun(N) -> {dynamic, lists:duplicate(N, $h)} end,
+    ?assertEqual(ok, claim(Host(241))),
+    ?assertEqual({error, host_too_long}, claim(Host(242))),
+    ?assertEqual({error, host_too_long}, claim(Host(60000))),
+    %% The longest name net_kernel makes for the longest host.
+    Longest = integer_to_list(1 bsl 64, 36) ++ "@" ++ element(2, Host(241)),
+    ?assertEqual(255, length(Longest)),
+    ?assert(is_atom(list_to_atom(Longest))).
+
 %% dist_util makes an atom of the name before it checks the cookie, so a
 %% peer nothing has authenticated can announce only so many new ones.
 unknown_names_are_limited_test_() ->

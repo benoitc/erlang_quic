@@ -53,6 +53,10 @@ All notable changes to this project will be documented in this file.
   accepts 100,000 such names in its life. After that a node it has never
   seen, or one that asks for a dynamic name, cannot connect; known nodes
   still can, and names of nodes that show the cookie do not count. With `verify_peer` there is no such limit.
+- A node that accepts Erlang distribution over QUIC stopped when a peer asked
+  it for a dynamic node name with a host too long for an atom, before the
+  cookie was checked. The request is now refused. Upgrade if peers you do
+  not trust can reach the distribution port and you use `verify_none`.
 - Crash reports and `sys:get_status/1` could show the stateless reset token
   of a connection ID that was being sent to the peer.
 

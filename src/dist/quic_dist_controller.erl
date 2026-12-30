@@ -106,6 +106,10 @@
 -endif.
 
 %% Internal state
+%% An atom holds 255 characters. For a node that asks for a dynamic name
+%% net_kernel makes one of up to 13 characters, an `@' and the host.
+-define(MAX_DYNAMIC_HOST, 241).
+
 -record(state, {
     %% Connection (pid, receives {quic, Conn, Event} messages)
     conn :: pid(),
@@ -351,6 +355,7 @@ set_node(Controller, Node) ->
     | {error,
         {auth_identity_mismatch, node(), term()}
         | {cert_host_mismatch, term()}
+        | host_too_long
         | too_many_unknown_names}.
 claim_node(Controller, Claim) ->
     gen_statem:call(Controller, {claim_node, Claim}).
@@ -659,6 +664,8 @@ init_state(EventType, Event, State) ->
 %% one before it checks the cookie, so how many it may make is limited. A
 %% node the auth callback authenticated is held to that name alone;
 %% otherwise, under verify_peer, to the host its certificate names.
+handle_claim_node(From, {dynamic, Host}, State) when length(Host) > ?MAX_DYNAMIC_HOST ->
+    {stop_and_reply, normal, [{reply, From, {error, host_too_long}}], State};
 handle_claim_node(From, Claim, #state{auth_node = undefined, verify_host = true} = State) ->
     case peer_cert_names_host(claimed_host(Claim), State#state.conn) of
         true -> {keep_state, State, [{reply, From, ok}]};

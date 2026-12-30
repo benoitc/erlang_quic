@@ -117,6 +117,8 @@ peer_name(_) ->
     Claim :: {static, string()} | {dynamic, string()} | malformed.
 admit_name(malformed) ->
     known;
+admit_name({static, Name}) when length(Name) > 255 ->
+    known;
 admit_name({static, Name}) ->
     try list_to_existing_atom(Name) of
         _ -> known
@@ -125,9 +127,7 @@ admit_name({static, Name}) ->
             case string:split(Name, "@", all) of
                 [[_ | _], [_ | _]] -> count_name();
                 _ -> known
-            end;
-        error:system_limit ->
-            known
+            end
     end;
 admit_name({dynamic, Host}) ->
     case string:split(Host, "@", all) of
