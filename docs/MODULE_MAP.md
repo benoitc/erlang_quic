@@ -41,10 +41,10 @@ Most called, so most expensive to change:
 | `quic_cert` | 596 | 9 | 0 |
 | `quic_varint` | 112 | 8 | 0 |
 | `quic_connection` | 18,856 | 7 | 30 |
-| `quic` | 1,277 | 7 | 7 |
+| `quic` | 1,280 | 7 | 7 |
 | `quic_crypto` | 671 | 7 | 1 |
 | `quic_listener` | 2,194 | 6 | 14 |
-| `quic_h3` | 1,262 | 4 | 3 |
+| `quic_h3` | 1,276 | 4 | 3 |
 
 `quic_connection` calling 30 other modules and being called by 7 is the shape to keep in mind: it is the hub, and almost any protocol change lands in it.
 

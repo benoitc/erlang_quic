@@ -64,7 +64,9 @@ everything else, including out-of-order data, where `quic_reassembly`'s
 the owner. With `delivery_coalescing` on and a receive pass active, consecutive
 chunks of one stream merge into one message, flushed at the end of the pass or
 as soon as another stream delivers, so arrival order across streams is
-preserved and a reset never overtakes data sent before it.
+preserved and a reset never overtakes data sent before it. With
+`notify_peer_address`, a server pass from another address holds its deliveries
+until it is known whether the peer moved, and sends the notice first.
 
 **`finish_recv_pass/1`** closes the pass: one ACK decision for the batch rather
 than one per packet, under the decimation policy.

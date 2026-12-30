@@ -6,6 +6,56 @@ Scope: `main` at `5963c736`. This plan gates the release that follows
 3.4.0. It updates the review of 2026-12-12 (`DOCS_REVIEW_2026-12-12.md`);
 the next review should update this file instead of starting over.
 
+## Update of 2026-12-30, for the release after 3.6.0
+
+Scope: `main` at `36567006` with the `feature/notify-peer-address` branch.
+The branch adds one option, `notify_peer_address`, which tells a
+connection's owner each time the peer's address changes. The rest of this
+page still holds.
+
+**Fixed with this release, docs only:**
+
+1. `docs/DEVELOPER_GUIDE.md`: the migration example waited for
+   `path_validated` and `path_validation_failed`, which no version sends, so
+   it always ended in `migration_timeout`.
+2. `docs/DESIGN.md`, "Migration Process": it said the old path is used until
+   the new one is validated. The server moves at once, as RFC 9000 Section
+   9.3 asks. It now also says where the address notice is made and tested.
+3. `docs/features.md`: two rules were listed as not enforced, the limit on
+   bytes sent to an unvalidated address and the accounting of old-path
+   packets. Both are, with `quic_unvalidated_address_limit_tests` and
+   `quic_old_path_packets_tests`.
+4. `docs/RECV_PATH.md`, `docs/MODULE_MAP.md` and `README.md`: the held
+   deliveries, four module sizes, and the new event.
+
+**For the maintainer to decide:**
+
+- **`src/h3/quic_h3.erl` counts 498 lines of code of the 500 the lint
+  allows** (490 before). The next option added there fails the lint.
+  Question 2 below cannot wait for another HTTP/3 change. Primary problem:
+  **module organisation**.
+
+**Can wait:**
+
+- In `quic_connection`, the comment in `start_peer_path_validation/7` still
+  says the limit for an unvalidated address is not enforced. Primary
+  problem: **documentation**, in the source.
+- `quic_interop_client` waits for a `path_validated` event that is never
+  sent. Primary problem: **code complexity**.
+- `docs/HTTP3.md` is 1,572 lines. The split stays proposed.
+- `quic_connection` is 18,856 lines (18,778 before).
+- The tshark crash of the interop runner came back twice; a new run of the
+  case passed (question 4).
+
+**Specifications:** no RFC in the tables is newly obsoleted or updated, and
+every draft is at the revision the code follows. Errata submitted since
+2026-11-01 were read. Two are close to this release, and neither changes the
+code: 9283 (RFC 9000 Section 9.3, validation may be skipped only for an
+address validated recently) and 9404 (RFC 9846 Section 4.2.2, still only
+reported).
+
+**Version: 3.7.0.** There is a new option, and nothing changes without it.
+
 ## Update of 2026-12-30, for the release after 3.5.0
 
 Scope: the `feature/h3-handler-none` branch. Since the plan below its pre-release

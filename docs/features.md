@@ -60,10 +60,10 @@
   (RFC 9000 Section 5.1.2)
 - [x] `disable_active_migration` transport parameter support
 - [x] Path validation timeout with retry (3 * PTO, up to 3 attempts)
-
-Not yet enforced: the Section 9.3 limit on bytes sent to an unvalidated path,
-and the Section 9.4 rule that old-path packets must not be charged to the new
-path's congestion controller.
+- [x] At most three times the bytes received sent to an address that is not
+  validated yet (Section 9.3.1)
+- [x] Packets sent on the old path do not count for the new path's congestion
+  control and RTT (Section 9.4)
 
 ### Connection ID Management
 - [x] Multiple connection IDs
