@@ -40,10 +40,10 @@ Most called, so most expensive to change:
 | `quic_redact` | 271 | 12 | 0 |
 | `quic_cert` | 596 | 9 | 0 |
 | `quic_varint` | 112 | 8 | 0 |
-| `quic_connection` | 18,699 | 7 | 30 |
+| `quic_connection` | 18,778 | 7 | 30 |
 | `quic` | 1,277 | 7 | 7 |
 | `quic_crypto` | 671 | 7 | 1 |
-| `quic_listener` | 2,156 | 6 | 14 |
+| `quic_listener` | 2,194 | 6 | 14 |
 | `quic_h3` | 1,262 | 4 | 3 |
 
 `quic_connection` calling 30 other modules and being called by 7 is the shape to keep in mind: it is the hub, and almost any protocol change lands in it.
@@ -83,7 +83,7 @@ The two hot paths have their own walkthroughs: [SEND_PATH.md](SEND_PATH.md) and
 
 ## Reading quic_h3_connection
 
-`src/h3/quic_h3_connection.erl` (6,819 lines) is the second largest module and
+`src/h3/quic_h3_connection.erl` (6,870 lines) is the second largest module and
 holds all of HTTP/3 for one connection, client and server. It also carries
 section banners:
 
@@ -96,7 +96,7 @@ section banners:
 
 Its `#state{}` is defined in the module. Three test modules build it by position (`make_test_state/1` in `quic_h3_push_tests`, `quic_h3_compliance_tests` and `quic_h3_datagram_error_tests`), so a new field must be added to all three.
 
-`#state{}` of `quic_connection` lives in `src/quic_connection_state.hrl` and has 104 fields, plus 53 in `#conn_cfg{}`, the settings fixed at start. When you change one, grep for the field name rather than reading the function you are in: most fields are touched in several regions.
+`#state{}` of `quic_connection` lives in `src/quic_connection_state.hrl` and has 107 fields, plus 53 in `#conn_cfg{}`, the settings fixed at start. When you change one, grep for the field name rather than reading the function you are in: most fields are touched in several regions.
 
 ## Where tests live
 

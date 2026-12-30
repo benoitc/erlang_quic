@@ -20,8 +20,9 @@ question 3. The rest of this page still holds.
    `stop_sending`. An owner that reads the bodies itself has to handle all
    three.
 2. `docs/MODULE_MAP.md`: two sizes moved (`quic_h3` 1,252 to 1,262 lines,
-   `quic_h3_connection` 6,731 to 6,819), and `quic_stream_queue` came out of
-   `quic_connection` (18,606 to 18,699 with #716). It also says two test modules
+   `quic_h3_connection` 6,731 to 6,870), and `quic_stream_queue` came out of
+   `quic_connection` (18,606 to 18,778 with #716 and the fixes for #670, #702, #705 and
+   #713). It also says two test modules
    build the connection's `#state{}` by position. There are three:
    `quic_h3_datagram_error_tests` is missing.
 3. `README.md`: the HTTP/3 feature list does not name the new way to serve
