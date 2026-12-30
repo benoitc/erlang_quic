@@ -64,17 +64,11 @@
   validated yet (Section 9.3.1)
 - [x] Packets sent on the old path do not count for the new path's congestion
   control and RTT (Section 9.4)
+- [x] A new address validation token once a new address is validated (Section 9.3)
 
-Left out, on purpose or as optional:
-
-- An address the client left before it was validated gets no PATH_CHALLENGE
-  (Section 9.3.3): the limit of Section 8 on what it may be sent comes first,
-  and the answer would change nothing.
-- No new address validation token is sent after a migration (a SHOULD of
-  Section 9.3). The client keeps the one from the start of the connection.
-- After a client moved to the preferred address, a newer packet at the old
-  server address is still read, and validated as a move back (Section 9.6.2
-  says it SHOULD be dropped).
+Left out: after a client moved to the preferred address, a newer packet at the old
+server address is still read, and validated as a move back (Section 9.6.2
+says it SHOULD be dropped).
 
 ### Connection ID Management
 - [x] Multiple connection IDs

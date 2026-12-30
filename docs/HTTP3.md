@@ -471,7 +471,7 @@ picks each connection's owner with an `alpn_handler`, and the hook calls
 | `stream_type_handler` | fun/3 | No | Claims peer streams by their first varint |
 | `h3_datagram_enabled` | boolean | No | Enable HTTP datagrams (RFC 9297). Default `false` |
 | `max_buffered_body` | integer | No | Bytes held for the application across the connection's streams. Default 16 MiB |
-| `max_owner_queue` | integer or `infinity` | No | Drop HTTP/3 datagrams and session tickets, and hold `peer_address_changed`, while the owner has more messages waiting. Default 1000. New streams wait too, by the listener's own `max_owner_queue` |
+| `max_owner_queue` | integer or `infinity` | No | Drop HTTP/3 datagrams and session tickets, and hold `peer_address_changed`, while the owner has more messages waiting. Default 1000. New streams wait too, by the listener's own `max_owner_queue`. An owner shared by several connections holds back all of them: give each its own, or let a request handler answer |
 | `defer_requests_until_settings` | boolean | No | Hold requests until the client's SETTINGS arrive. Default `false` |
 | `stream_reset_final_size` | boolean | No | Report a claimed stream's reset with its final size. Default `false` |
 | `notify_streams_available` | boolean | No | Send `{streams_available, Dir}` after an open refused with `stream_limit`. Default `false` |

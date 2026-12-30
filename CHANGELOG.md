@@ -31,6 +31,14 @@ All notable changes to this project will be documented in this file.
   the first address without a limit. The server now closes the connection
   silently, since it has no validated address to go back to (RFC 9000
   Section 9.3.2). The owner gets `{closed, path_validation_failed}`.
+- A client that changes address during the handshake now gets a
+  PATH_CHALLENGE at the address it left too, within the limit there (RFC
+  9000 Section 9.3.3). If it answers, that is the address to go back to.
+- A server that followed a client to its preferred address could send
+  packets from there under the connection ID of the path the client had
+  left (RFC 9000 Section 9.5). They are now sent again as new packets.
+- A server sends a new address validation token once a client's new address
+  is validated (RFC 9000 Section 9.3).
 - The limit on what a server sends to an address that is not validated yet
   was lifted when the client moved on to the server's preferred address
   before answering (RFC 9000 Sections 8 and 9.6.2).
