@@ -17246,13 +17246,33 @@ maybe_handle_address_change(NewAddr, DataSize, State) ->
 %% may keep its own address, so a change of the local socket alone is a
 %% new path too. A peer with a zero-length CID needs none: that CID goes
 %% on every path (Section 5.1.1).
-maybe_handle_path_change(Via, NewAddr, DataSize, State) ->
+maybe_handle_path_change(Via, NewAddr, DataSize, State0) ->
+    State = keep_current_validation(Via, State0),
     Probed = lists:any(fun(P) -> is_path(NewAddr, Via, P) end, alt_paths(State)),
     KeptCID = Via =:= current_via(State) andalso kept_its_cid(State),
     case Probed orelse has_unused_cid(State) orelse KeptCID orelse State#state.dcid =:= <<>> of
         true -> initiate_peer_path_validation(NewAddr, Via, false, DataSize, State);
-        false -> State
+        false -> State0
     end.
+
+%% The peer moves to the preferred address while the address we send to is
+%% being validated. That one stays in use until the new path validates (RFC
+%% 9000 Section 9.6.2), so it keeps its challenge, and its limit, among the
+%% other paths. Its CID is in use, so it is not that entry's to retire.
+keep_current_validation(
+    Via,
+    #state{
+        remote_addr = Addr,
+        mig = #mig{
+            migration_state = validating_peer,
+            pending_peer_validation = #path_state{remote_addr = Addr, via = Current} = Pending
+        }
+    } = State
+) when Via =/= Current ->
+    Others = [P || P <- alt_paths(State), not is_path(Addr, Current, P)],
+    keep_probed_path(Pending#path_state{dcid_seq = undefined}, Others, State);
+keep_current_validation(_Via, State) ->
+    State.
 
 %% The preferred-address socket the current path sends through,
 %% `undefined' for the listening socket.
@@ -17311,16 +17331,18 @@ account_path_recv(
         mig = Mig#mig{pending_peer_validation = Path#path_state{bytes_received = Rx + Size}}
     });
 account_path_recv(Addr, Via, Size, #state{cfg = #conn_cfg{role = server}, mig = Mig} = State) ->
-    case on_path(Addr, Via, State) of
-        true ->
-            State;
-        false ->
-            case lists:partition(fun(P) -> is_path(Addr, Via, P) end, Mig#mig.alt_paths) of
-                {[#path_state{bytes_received = Rx} = Path | Rest], Others} ->
-                    Paths = [Path#path_state{bytes_received = Rx + Size} | Rest ++ Others],
-                    State#state{mig = Mig#mig{alt_paths = Paths}};
-                {[], _} ->
-                    State#state{mig = Mig#mig{pass_rx = Size}}
+    case lists:partition(fun(P) -> is_path(Addr, Via, P) end, Mig#mig.alt_paths) of
+        {[#path_state{bytes_received = Rx} = Path | Rest], Others} ->
+            Paths = [Path#path_state{bytes_received = Rx + Size} | Rest ++ Others],
+            State1 = State#state{mig = Mig#mig{alt_paths = Paths}},
+            case on_path(Addr, Via, State) of
+                true -> release_held(State1);
+                false -> State1
+            end;
+        {[], _} ->
+            case on_path(Addr, Via, State) of
+                true -> State;
+                false -> State#state{mig = Mig#mig{pass_rx = Size}}
             end
     end;
 account_path_recv(_Addr, _Via, _Size, State) ->
@@ -17390,8 +17412,10 @@ note_amp_send(Packet, _Size, _Room, true, #state{mig = #mig{held = Held} = Mig} 
         %% Already tracked as sent, so loss detection resends what it carried.
         false -> State
     end;
-note_amp_send(_Packet, Size, _Room, false, #state{remote_addr = Addr} = State) ->
-    charge_pending_path(Addr, current_via(State), Size, State).
+note_amp_send(_Packet, Size, _Room, false, #state{remote_addr = {IP, Port} = Addr} = State) ->
+    charge_pending_path(
+        Addr, current_via(State), Size, update_path_bytes_sent(IP, Port, Size, State)
+    ).
 
 %% Send held datagrams, oldest first, as far as the limit allows; all of
 %% them once the address is validated or given up.
@@ -17815,7 +17839,9 @@ handle_alt_path_response(ResponseData, State) ->
                             %% The path quic:migrate/1 moved to.
                             maybe_send_pmtu_probe(reset_path_estimates(State1));
                         false ->
-                            maybe_migrate_to_preferred_address(ValidatedPath, State1)
+                            maybe_migrate_to_preferred_address(
+                                ValidatedPath, current_path_validated(ValidatedPath, State1)
+                            )
                     end;
                 not_found ->
                     %% Check current path (if we sent challenge on current path)
@@ -17832,6 +17858,25 @@ handle_alt_path_response(ResponseData, State) ->
                     end
             end
     end.
+
+%% The address a server sends to validated while the preferred address was
+%% being validated (keep_current_validation/2): it is the one to go back to.
+current_path_validated(
+    #path_state{remote_addr = Addr, via = Via},
+    #state{cfg = #conn_cfg{role = server}, mig = Mig} = State
+) ->
+    case on_path(Addr, Via, State) andalso Mig#mig.validated_addr =/= undefined of
+        true ->
+            OldDCID = validated_dcid(Mig, State#state.dcid),
+            State1 = State#state{
+                mig = Mig#mig{validated_addr = undefined, validated_dcid = undefined}
+            },
+            release_held(retire_replaced_dcid(OldDCID, State#state.dcid, State1));
+        false ->
+            State
+    end;
+current_path_validated(_Path, State) ->
+    State.
 
 %% @doc Check if PATH_RESPONSE matches new or old path validation challenge.
 %% RFC 9000 Section 9.3.2: Both old and new paths are probed during migration.

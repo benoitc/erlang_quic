@@ -186,6 +186,46 @@ budget_from_the_first_address_does_not_cover_a_new_one_test() ->
         ?assert(lists:sum([byte_size(D) || D <- recv_all(Sock)]) =< 300)
     end).
 
+%% The client moves on to the preferred address before its new address is
+%% validated. The server still sends to that one until the new path
+%% validates (Section 9.6.2), under the same limit.
+limit_outlasts_a_move_to_the_preferred_address_test() ->
+    with_peer(fun(Peer, Sock) ->
+        {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
+        S0 = state(),
+        {ok, Pool, _} = quic_cid:add_peer_cid(
+            S0#state.cid_pool_state, 1, 0, <<"spare-ci">>, binary:copy(<<1>>, 16)
+        ),
+        S1 = recv(1, 100, Peer, S0#state{cid_pool_state = Pool}),
+        #path_state{challenge_data = Challenge} = pending(S1),
+        _ = recv_all(Sock),
+        S2 = quic_connection:maybe_handle_address_change({path, Via, ?SPOOFED}, 1200, S1),
+        ?assertEqual({Peer, Via}, {S2#state.remote_addr, (pending(S2))#path_state.via}),
+        Room = quic_connection:amp_room(S2),
+        ?assert(is_integer(Room) andalso Room =< 300),
+        S3 = quic_connection:send_frame({stream, 1, 0, binary:copy(<<"x">>, 1000), false}, S2),
+        ?assertEqual([], recv_all(Sock)),
+        %% More from there raises it, and what is sent uses it up.
+        S4 = quic_connection:account_path_recv(Peer, undefined, 400, S3),
+        ?assertMatch([D] when byte_size(D) > 1000, recv_all(Sock)),
+        ?assert(quic_connection:amp_room(S4) < Room + 1200 - 1000),
+        %% Its answer lifts it, and makes it the address to go back to.
+        S5 = quic_connection:handle_path_response(Challenge, S4),
+        ?assertEqual(infinity, quic_connection:amp_room(S5)),
+        %% The first challenge was a short one: the path takes a full one.
+        [#path_state{challenge_data = Full}] = [
+            P
+         || #path_state{remote_addr = A} = P <- quic_connection_test_support:alt_paths(S5),
+            A =:= Peer
+        ],
+        S6 = quic_connection:handle_path_response(Full, S5),
+        ?assertEqual(undefined, (S6#state.mig)#mig.validated_addr),
+        ?assertEqual({Peer, infinity}, {S6#state.remote_addr, quic_connection:amp_room(S6)}),
+        gen_udp:close(Via)
+    end).
+
+pending(State) -> quic_connection_test_support:pending_peer_path(State).
+
 validated_connection_stays_put_without_a_path_to_validate_test() ->
     S = (handshaking())#state{app_keys = undefined},
     ?assertEqual(
