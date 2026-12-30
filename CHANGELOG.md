@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- With `socket_backend => socket`, a listener on all the addresses of a
+  host now answers from the address the client sent to, connections and
+  the listener's own answers (Version Negotiation, Retry, refusals and
+  stateless resets) alike. The kernel used to pick the source address, and
+  a client drops packets from another address than the one it dialed (RFC
+  9000 Section 9), so it could not connect on a secondary address. A
+  `gen_udp` listener cannot do this and still has to be bound to its
+  address.
+
 ## [3.6.0] - 2026-12-30
 
 ### Added

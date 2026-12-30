@@ -90,7 +90,7 @@ send(Sock, Packet) ->
 
 forwarded(Listener) ->
     {messages, Msgs} = process_info(Listener, messages),
-    lists:append([Packets || {gro_packets, _, _, Packets} <- Msgs]).
+    lists:append([Packets || {gro_packets, _, _, _, Packets} <- Msgs]).
 
 short_packet(CID) ->
     <<16#40, CID/binary, 0:(40 * 8)>>.

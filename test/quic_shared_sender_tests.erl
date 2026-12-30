@@ -22,7 +22,7 @@ flush_hands_the_batch_over_test() ->
     {ok, SS3} = quic_socket:send(SS2, ?ADDR, 4433, <<"p3">>),
     {ok, SS4} = quic_socket:flush(SS3),
     receive
-        {send_batch, {?ADDR, 4433}, Buffer, 3} ->
+        {send_batch, {?ADDR, 4433}, [], Buffer, 3} ->
             ?assertEqual([<<"p1">>, <<"p2">>, <<"p3">>], lists:reverse(Buffer))
     after 100 ->
         ?assert(false)
@@ -34,7 +34,7 @@ empty_batch_is_not_handed_over_test() ->
     SS0 = conn_sender(self()),
     {ok, _} = quic_socket:flush(SS0),
     receive
-        {send_batch, _, _, _} -> ?assert(false)
+        {send_batch, _, _, _, _} -> ?assert(false)
     after 20 ->
         ok
     end.

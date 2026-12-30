@@ -660,7 +660,7 @@ get_socket_sockname(Socket, _SocketState, gen_udp) ->
 %% Start GRO receiver process for socket backend
 %%
 %% Under load the receiver keeps only the datagrams for a known connection
-%% (see forward_to_listener/7). A `datagram_filter' may change a datagram
+%% (see forward_to_listener/8). A `datagram_filter' may change a datagram
 %% before it is routed, so the receiver cannot tell which are for a known
 %% connection and passes `undefined' for the routing table: it then drops
 %% only past the hard bound.
@@ -689,10 +689,10 @@ maybe_start_shared_sender(_, _) ->
 %% GRO receiver loop - runs in separate process
 %% Does blocking recvmsg calls and forwards packets to listener
 gro_receive_loop(SocketState, Listener, Conns, DCIDLen, Unchecked) ->
-    case quic_socket:recv(SocketState, infinity) of
-        {ok, {IP, Port}, Packets} ->
+    case quic_socket:recv_from(SocketState, infinity) of
+        {ok, {IP, Port}, Source, Packets} ->
             Unchecked1 = forward_to_listener(
-                Listener, IP, Port, Packets, Conns, DCIDLen, Unchecked
+                Listener, IP, Port, Source, Packets, Conns, DCIDLen, Unchecked
             ),
             gro_receive_loop(SocketState, Listener, Conns, DCIDLen, Unchecked1);
         {error, closed} ->
@@ -706,12 +706,12 @@ gro_receive_loop(SocketState, Listener, Conns, DCIDLen, Unchecked) ->
 %% kernel while the listener is behind. The listener's mailbox is read
 %% once per ?LISTENER_RECV_QUEUE_CHECK_INTERVAL forwarded messages, and
 %% on every message while it is over the bound.
-forward_to_listener(Listener, IP, Port, Packets, _Conns, _DCIDLen, Unchecked) when
+forward_to_listener(Listener, IP, Port, Source, Packets, _Conns, _DCIDLen, Unchecked) when
     Unchecked < ?LISTENER_RECV_QUEUE_CHECK_INTERVAL
 ->
-    Listener ! {gro_packets, IP, Port, Packets},
+    Listener ! {gro_packets, IP, Port, Source, Packets},
     Unchecked + 1;
-forward_to_listener(Listener, IP, Port, Packets, Conns, DCIDLen, Unchecked) ->
+forward_to_listener(Listener, IP, Port, Source, Packets, Conns, DCIDLen, Unchecked) ->
     case erlang:process_info(Listener, message_queue_len) of
         {message_queue_len, QLen} when QLen > ?LISTENER_RECV_QUEUE_HARD_MAX ->
             count_recv_drop(length(Packets)),
@@ -720,12 +720,12 @@ forward_to_listener(Listener, IP, Port, Packets, Conns, DCIDLen, Unchecked) ->
             Routable = [P || P <- Packets, routable(P, Conns, DCIDLen)],
             case Routable of
                 [] -> ok;
-                _ -> Listener ! {gro_packets, IP, Port, Routable}
+                _ -> Listener ! {gro_packets, IP, Port, Source, Routable}
             end,
             count_recv_drop(length(Packets) - length(Routable)),
             Unchecked;
         _ ->
-            Listener ! {gro_packets, IP, Port, Packets},
+            Listener ! {gro_packets, IP, Port, Source, Packets},
             0
     end.
 
@@ -803,8 +803,8 @@ handle_info(
 %% Handle GRO packets (socket backend with GRO)
 %% May receive multiple packets in single recv call
 handle_info(
-    {gro_packets, SrcIP, SrcPort, Packets},
-    #listener_state{socket_backend = socket} = State
+    {gro_packets, SrcIP, SrcPort, Source, Packets},
+    #listener_state{socket_backend = socket, socket_state = SocketState} = State
 ) ->
     ?LOG_DEBUG(
         #{
@@ -816,9 +816,12 @@ handle_info(
         ?QUIC_LOG_META
     ),
     Items = drain_recv_sweep(
-        undefined, socket, ?RECV_SWEEP_MAX - length(Packets), [{{SrcIP, SrcPort}, Packets}]
+        Source, socket, ?RECV_SWEEP_MAX - length(Packets), [{{SrcIP, SrcPort}, Packets}]
     ),
-    dispatch_recv_sweep(filter_sweep(State#listener_state.datagram_filter, Items), State),
+    %% Whatever this sweep sends or starts answers from the address its
+    %% packets were sent to.
+    SweepState = State#listener_state{socket_state = quic_socket:set_source(SocketState, Source)},
+    dispatch_recv_sweep(filter_sweep(State#listener_state.datagram_filter, Items), SweepState),
     {noreply, State};
 %% Handle socket going passive (backpressure with {active, N}) - gen_udp only
 handle_info(
@@ -886,15 +889,17 @@ handle_info(_Info, State) ->
 %% of once per datagram, and its batched receive path engages even for
 %% sparse per-connection traffic. Bounded to keep the listener
 %% responsive under floods. Returns [{Addr, Packets}] in arrival order.
-drain_recv_sweep(_Socket, _Backend, Budget, Acc) when Budget =< 0 ->
+%% The first argument is the socket for gen_udp. For the socket backend it
+%% is the local address of the sweep, and packets to another one wait.
+drain_recv_sweep(_SocketOrSource, _Backend, Budget, Acc) when Budget =< 0 ->
     lists:reverse(Acc);
-drain_recv_sweep(Socket, Backend, Budget, Acc) ->
+drain_recv_sweep(SocketOrSource, Backend, Budget, Acc) ->
     receive
-        {udp, Socket, IP, Port, Packet} when Backend =:= gen_udp ->
-            drain_recv_sweep(Socket, Backend, Budget - 1, [{{IP, Port}, [Packet]} | Acc]);
-        {gro_packets, IP, Port, Packets} when Backend =:= socket ->
+        {udp, SocketOrSource, IP, Port, Packet} when Backend =:= gen_udp ->
+            drain_recv_sweep(SocketOrSource, Backend, Budget - 1, [{{IP, Port}, [Packet]} | Acc]);
+        {gro_packets, IP, Port, SocketOrSource, Packets} when Backend =:= socket ->
             drain_recv_sweep(
-                Socket, Backend, Budget - length(Packets), [{{IP, Port}, Packets} | Acc]
+                SocketOrSource, Backend, Budget - length(Packets), [{{IP, Port}, Packets} | Acc]
             )
     after 0 ->
         lists:reverse(Acc)
@@ -1688,10 +1693,10 @@ create_connection_unconditional(
     %% that reuses the shared socket but owns its own batch buffer (so
     %% each connection's outgoing packets can be coalesced via GSO on
     %% Linux + socket backend, or just in-memory batched otherwise).
-    ListenerGSO =
+    #{gso_supported := ListenerGSO, source := Source} =
         case SocketState of
-            undefined -> false;
-            _ -> quic_socket:gso_supported(SocketState)
+            undefined -> #{gso_supported => false, source => []};
+            _ -> quic_socket:info(SocketState)
         end,
     ConnOpts = #{
         role => server,
@@ -1700,6 +1705,7 @@ create_connection_unconditional(
         listener_gso_supported => ListenerGSO,
         send_sender => SendSender,
         send_gso_counter => SendGSOCounter,
+        send_source => Source,
         remote_addr => RemoteAddr,
         initial_dcid => DCID,
         %% original_destination_connection_id transport param: the client's

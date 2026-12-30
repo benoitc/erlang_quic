@@ -34,8 +34,8 @@ kernel_refuses_the_run(Netns, Peer) ->
     {ok, S} = socket:open(inet, dgram, udp),
     try
         Packets = [packet(N, 1200) || N <- [1, 2, 3]],
-        Dest = #{family => inet, addr => Peer, port => Port},
-        ?assertEqual({gso_refused, eio}, quic_socket:send_runs(S, Dest, [{gso, 1200, Packets}])),
+        Head = #{addr => #{family => inet, addr => Peer, port => Port}},
+        ?assertEqual({gso_refused, eio}, quic_socket:send_runs(S, Head, [{gso, 1200, Packets}])),
         ?assertEqual(Packets, recv_all(Recv))
     after
         socket:close(S),
