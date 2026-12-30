@@ -495,6 +495,9 @@
     %% Pid of the client-side receiver process when
     %% client_socket_backend = socket; undefined otherwise.
     client_receiver :: pid() | undefined,
+    %% A client's server also sends from these: its preferred address, and
+    %% the address dialed once the client has moved from it.
+    server_addrs = #{} :: #{{term(), term()} => []},
     remote_addr :: {inet:ip_address(), inet:port_number()},
 
     %% Owner process (receives {quic, Conn, Event} messages where Conn is pid())

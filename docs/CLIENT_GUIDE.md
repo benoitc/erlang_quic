@@ -360,6 +360,11 @@ To prevent migration (e.g., for server-side load balancing):
 %% You must close it yourself after the connection terminates.
 ```
 
+The client only takes packets from the address it connected to, or from the
+server's preferred address (RFC 9000 Section 9). If a connect to a host with
+several addresses times out, check that the server answers from the address
+you used.
+
 ### IPv6 and Happy Eyeballs (RFC 8305)
 
 `Host` may be a hostname, an IP-literal string (IPv4 or IPv6, optionally

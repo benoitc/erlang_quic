@@ -59,6 +59,19 @@ served as before.
   takes the place of the one that has waited longest in the handshake.
   Nodes that are connected keep their place, and other listeners work as
   before.
+- A client now drops packets that do not come from the address it connected
+  to or from the server's preferred address (RFC 9000 Section 9). Before, it
+  also answered packets from other addresses. This can stop a client from
+  connecting to a server that listens on all the addresses of a host and
+  answers from another one than the client used: bind such a server to its
+  address with `extra_socket_opts => [{ip, Addr}]`. With
+  `socket_backend => adapter` nothing changes.
+- The distribution listener now follows the `inet_dist_use_interface`
+  setting of the `kernel` application, as TCP distribution does, and
+  listens on that address only. It was ignored before, and the listener
+  used all the addresses of the host. A node that others dial on a
+  secondary address needs it now, because they drop answers that come from
+  another address.
 - With `reset_stream_at` enabled, out-of-order data still buffered on a
   stream when the peer's RESET_STREAM_AT
   (draft-ietf-quic-reliable-stream-reset-11 Section 4) ended its

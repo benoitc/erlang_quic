@@ -276,6 +276,15 @@
 %% What a QUIC variable-length integer can carry (RFC 9000 Section 16).
 -define(IS_VARINT(N), (is_integer(N) andalso N >= 0 andalso N =< 16#3FFFFFFFFFFFFFFF)).
 
+%% RFC 9000 Section 9: a client MUST discard packets from an unknown server
+%% address. With the adapter backend the addresses are the caller's own.
+-define(UNKNOWN_SERVER(Udp, IP, Port, S),
+    ((Udp =:= udp orelse Udp =:= udp_batch) andalso
+        {IP, Port} =/= S#state.remote_addr andalso
+        not is_map_key({IP, Port}, S#state.server_addrs) andalso
+        (S#state.cfg)#conn_cfg.client_socket_backend =/= adapter)
+).
+
 %%====================================================================
 %% API
 %%====================================================================
@@ -1724,6 +1733,10 @@ idle(
             NewPending = Pending ++ [{StreamId, Data, Fin}],
             {keep_state, State#state{pending_data = NewPending}, [{reply, From, ok}]}
     end;
+idle(info, {Udp, Socket, IP, Port, _}, #state{socket = Socket} = State) when
+    ?UNKNOWN_SERVER(Udp, IP, Port, State)
+->
+    {keep_state, State};
 idle(info, {udp, Socket, _IP, _Port, Data}, #state{socket = Socket} = State) ->
     NewState = handle_packet(Data, State),
     %% Flush batched packets and timers after processing incoming data
@@ -1852,6 +1865,10 @@ handshaking(
             NewPending = Pending ++ [{StreamId, Data, Fin}],
             {keep_state, State#state{pending_data = NewPending}, [{reply, From, ok}]}
     end;
+handshaking(info, {Udp, Socket, IP, Port, _}, #state{socket = Socket} = State) when
+    ?UNKNOWN_SERVER(Udp, IP, Port, State)
+->
+    {keep_state, State};
 handshaking(info, {udp, Socket, _IP, _Port, Data}, #state{socket = Socket} = State) ->
     NewState = handle_packet(Data, State),
     %% Flush batched packets and timers after processing incoming data
@@ -2315,6 +2332,10 @@ connected({call, From}, {migrate, _Opts}, #state{remote_addr = RemoteAddr} = Sta
                     {keep_state, State, [{reply, From, {error, Reason}}]}
             end
     end;
+connected(info, {Udp, Socket, IP, Port, _}, #state{socket = Socket} = State) when
+    ?UNKNOWN_SERVER(Udp, IP, Port, State)
+->
+    {keep_state, State};
 connected(info, {udp, Socket, IP, Port, Data}, #state{socket = Socket} = State) ->
     %% Track packet source for PATH_RESPONSE routing (RFC 9000 Section 8.2.2)
     State1 = State#state{current_packet_source = {IP, Port}, recv_pass = true},
@@ -5932,6 +5953,8 @@ drain_recv_msgs(State, 0) ->
     State;
 drain_recv_msgs(#state{socket = Socket, cfg = #conn_cfg{role = client}} = State, N) ->
     receive
+        {Udp, Socket, IP, Port, _} when ?UNKNOWN_SERVER(Udp, IP, Port, State) ->
+            drain_recv_msgs(State, N - 1);
         {udp, Socket, IP, Port, Data} ->
             %% Collect the rest of the queued same-source datagrams so a
             %% train is opened as one batch instead of per message.
@@ -16739,7 +16762,14 @@ update_path_bytes_sent(IP, Port, Bytes, #state{mig = #mig{alt_paths = AltPaths}}
 %% Client validates the preferred address before migrating to it.
 %% Prefers IPv6 over IPv4 when both are available.
 -spec record_preferred_address(#preferred_address{}, #state{}) -> #state{}.
-record_preferred_address(#preferred_address{cid = CID, stateless_reset_token = Token} = PA, State) ->
+record_preferred_address(#preferred_address{cid = CID, stateless_reset_token = Token} = PA, State0) ->
+    State = State0#state{
+        server_addrs = #{
+            State0#state.remote_addr => [],
+            {PA#preferred_address.ipv4_addr, PA#preferred_address.ipv4_port} => [],
+            {PA#preferred_address.ipv6_addr, PA#preferred_address.ipv6_port} => []
+        }
+    },
     %% RFC 9000 Section 9.6: the client must use the CID the preferred
     %% address carries, which has an implicit sequence number of 1.
     case quic_cid:add_preferred_address_cid(State#state.cid_pool_state, CID, Token) of

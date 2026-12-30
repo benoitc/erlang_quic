@@ -84,6 +84,27 @@ max_connections_test_() ->
     end}.
 
 %%====================================================================
+%% Listen address
+%%====================================================================
+
+%% As TCP distribution, the listener follows `inet_dist_use_interface'.
+listen_address_test_() ->
+    {setup, fun pki/0, fun cleanup_pki/1, fun(Pki) ->
+        Bind = ["-kernel", "inet_dist_use_interface", "{127,0,0,1}"],
+        [
+            {"default", ?_assertMatch({{0, 0, 0, 0}, _}, listen_address(file_creds(Pki), []))},
+            {"set", ?_assertMatch({{127, 0, 0, 1}, _}, listen_address(file_creds(Pki), Bind))}
+        ]
+    end}.
+
+listen_address(DistOpts, Args) ->
+    with_peer(supervised, DistOpts, Args, fun(Peer) ->
+        {ok, _} = peer:call(Peer, quic_dist, listen, [cfgtest], 30000),
+        {ok, Address} = peer:call(Peer, quic, get_server_sockname, [?SERVER]),
+        Address
+    end).
+
+%%====================================================================
 %% Malformed settings
 %%====================================================================
 

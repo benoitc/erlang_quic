@@ -789,6 +789,7 @@ start_quic_server(Name, Port, Config, _ExtraOpts) ->
                 %% A peer that has not passed the cookie check must not
                 %% keep a node of the cluster out.
                 replace_waiting => true,
+                extra_socket_opts => dist_interface(),
                 connection_handler => fun(Conn) ->
                     handle_new_connection(Conn, VerifyHost)
                 end
@@ -814,6 +815,16 @@ start_quic_server(Name, Port, Config, _ExtraOpts) ->
             end;
         {error, Reason} ->
             {error, {credentials, Reason}}
+    end.
+
+%% @private
+%% The address to listen on, all of them by default. It is the setting TCP
+%% distribution has. A node dials another only at an address it answers from
+%% (RFC 9000 Section 9), so a host with several may need it.
+dist_interface() ->
+    case application:get_env(kernel, inet_dist_use_interface) of
+        {ok, Ip} -> [{ip, Ip}];
+        undefined -> []
     end.
 
 %% @private
