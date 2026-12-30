@@ -20,7 +20,7 @@ All notable changes to this project will be documented in this file.
 - `max_owner_queue` now also counts for the owner of an HTTP/3 connection.
   While that process has more messages waiting, HTTP/3 datagrams for it are
   dropped, as QUIC already did for its own owner, and so are session tickets,
-  for both. On a server, the client also gets no new streams until the
+  for both. A QUIC owner that is behind gets no `path_changed` either. On a server, the client also gets no new streams until the
   owner given with `owner` has caught up: requests opened and cancelled
   filled its mailbox. Set the limit in `quic_opts`; `quic_h3:accept/2` takes
   it too, for datagrams and tickets. `infinity` turns it off.

@@ -335,7 +335,8 @@ connection_loop(Conn, Peer) ->
   has caught up, of the latest address only. Until then it can read data from
   the new address first.
 - `path_changed` is another message, sent without the option once a move to
-  another IP address is validated.
+  another IP address is validated. It is skipped while the owner is over
+  `max_owner_queue`.
 
 ### Choosing the owner by ALPN
 

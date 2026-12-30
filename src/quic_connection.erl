@@ -18249,13 +18249,17 @@ complete_migration(
     #path_state{status = validated, is_nat_rebinding = false} = NewPath,
     #state{owner = Owner, current_path = OldPath} = State
 ) ->
-    %% Notify owner of path change (for logging/monitoring)
+    %% Notify owner of path change (for logging/monitoring), unless it is
+    %% behind: a peer can move every round trip.
     OldAddr =
         case OldPath of
             #path_state{remote_addr = A} -> A;
             undefined -> undefined
         end,
-    Owner ! {quic, self(), {path_changed, OldAddr, NewPath#path_state.remote_addr}},
+    _ = [
+        Owner ! {quic, self(), {path_changed, OldAddr, NewPath#path_state.remote_addr}}
+     || not owner_behind(State)
+    ],
     State1 = reset_path_estimates(State),
     State1#state{
         remote_addr = NewPath#path_state.remote_addr,

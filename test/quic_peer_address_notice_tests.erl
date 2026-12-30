@@ -158,7 +158,8 @@ slow_owner_test_() ->
     [
         {spawn, fun told_the_latest_when_caught_up/0},
         {spawn, fun not_told_of_a_round_trip/0},
-        {spawn, fun told_before_the_next_data/0}
+        {spawn, fun told_before_the_next_data/0},
+        {spawn, fun no_path_changed_while_behind/0}
     ].
 
 %% Every packet can come from a new port: a slow owner gets one notice
@@ -181,6 +182,22 @@ told_the_latest_when_caught_up() ->
     ),
     ?assertEqual([{peer_address_changed, ?OLD, {{127, 0, 0, 1}, 41105}}], events()),
     ?assertEqual(undefined, (S3#state.mig)#mig.untold_addr).
+
+%% A validated move is only reported to an owner that keeps up.
+no_path_changed_while_behind() ->
+    S0 = state(),
+    S1 = (recv(5, ?OLD, [ping], with_spare_cid(S0)))#state{
+        cfg = (S0#state.cfg)#conn_cfg{max_owner_queue = 50}
+    },
+    Moved = fun() ->
+        S2 = answer(7, recv(6, ?FAR, [ping], S1)),
+        ?assertEqual(?FAR, S2#state.remote_addr),
+        ?assertEqual(idle, (S2#state.mig)#mig.migration_state),
+        events()
+    end,
+    ?assertMatch([{path_changed, _, ?FAR}], Moved()),
+    [self() ! filler || _ <- lists:seq(1, 100)],
+    ?assertEqual([], Moved()).
 
 %% The owner caught up between two packets, before the timer.
 told_before_the_next_data() ->
