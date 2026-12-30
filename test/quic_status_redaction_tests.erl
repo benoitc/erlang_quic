@@ -421,7 +421,7 @@ issued_reset_token_redacted_test() ->
             S = quic_connection:send_frame(Frame, S0#state{coalesce = Coalesce}),
             ?assertNotEqual(nomatch, binary:match(term_to_binary(S), Token)),
             #{data := Shown} = quic_connection:format_status(#{data => S}),
-            assert_absent([Token], Shown)
+            ?assertEqual(nomatch, binary:match(term_to_binary(Shown), Token))
         end,
         [true, false]
     ).

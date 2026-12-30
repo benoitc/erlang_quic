@@ -1645,7 +1645,9 @@ format_status(Status) ->
     ).
 
 redact_status_data(data, #state{cfg = Cfg, hs = Hs} = State) ->
-    State#state{
+    %% The packet being built can hold a reset token, already encoded.
+    State1 = quic_redact:fields(State, [#state.pend_payload]),
+    State1#state{
         cfg = quic_redact:fields(Cfg, [
             #conn_cfg.stateless_reset_secret,
             #conn_cfg.client_private_key,
