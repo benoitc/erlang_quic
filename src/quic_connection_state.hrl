@@ -126,6 +126,9 @@
     %% stream_limit, tell the owner once the peer's MAX_STREAMS lets it
     %% open again.
     notify_streams_available = false :: boolean(),
+    %% Option notify_peer_address: tell the owner each time the address
+    %% the peer is sent to changes (RFC 9000 Section 9.3).
+    notify_peer_address = false :: boolean(),
 
     %% Key-exchange + signature negotiation (RFC 9846 §4.2.4 / §4.3.3)
     tls_groups = [x25519] :: [atom()],
@@ -480,7 +483,10 @@
     pass_rx = 0 :: non_neg_integer(),
     %% While the current path is on a preferred-address socket, the
     %% listening socket and its sender, sent through again on return
-    main_sock :: {term(), term()} | undefined
+    main_sock :: {term(), term()} | undefined,
+    %% Option notify_peer_address: the address the owner knows, while the
+    %% notice of a newer one waits for it to catch up on its mailbox
+    untold_addr :: {inet:ip_address(), inet:port_number()} | undefined
 }).
 
 -record(state, {
@@ -739,7 +745,11 @@
     %% A delivery for a DIFFERENT stream flushes the pending one
     %% first, so the owner observes stream_data messages in exact
     %% arrival order; only adjacent chunks of one stream merge.
-    pend_deliver = none :: none | {non_neg_integer(), [binary()], boolean()},
+    %% With notify_peer_address, `held' while a pass from another address
+    %% has not decided whether the peer moved: the owner's events, newest
+    %% first, which follow the notice of the new address.
+    pend_deliver = none ::
+        none | {non_neg_integer(), [binary()], boolean()} | {held, [term()]},
     %% 1-RTT ACK decimation (RFC 9002 §6.2). Count of ack-eliciting
     %% 1-RTT packets received since the last emitted ACK. When it
     %% reaches ?ACK_PACKET_TOLERANCE (default 2) the ACK is sent

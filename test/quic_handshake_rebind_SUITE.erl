@@ -19,7 +19,8 @@
 -export([
     control_plain_handshake/1,
     completes_after_a_rebind_before_the_first_reply/1,
-    challenges_the_new_path/1
+    challenges_the_new_path/1,
+    owner_is_told_before_the_handshake_ends/1
 ]).
 
 -define(CONNECT_MS, 15000).
@@ -31,7 +32,8 @@ all() ->
     [
         control_plain_handshake,
         completes_after_a_rebind_before_the_first_reply,
-        challenges_the_new_path
+        challenges_the_new_path,
+        owner_is_told_before_the_handshake_ends
     ].
 
 init_per_suite(Config) ->
@@ -93,6 +95,40 @@ challenges_the_new_path(_Config) ->
         ?assert(lists:member(Challenge, Responses)),
         quic:close(Conn, normal)
     end).
+
+%% With notify_peer_address the server's owner hears of the new port, and
+%% what it hears agrees with quic:peername/1.
+owner_is_told_before_the_handshake_ends(_Config) ->
+    Test = self(),
+    {ok, Server} = quic_test_echo_server:start(#{
+        notify_peer_address => true,
+        connection_handler => fun(ConnPid, _ConnRef) ->
+            {ok, Peer} = quic:peername(ConnPid),
+            Test ! {first_address, ConnPid, Peer},
+            ok = quic:set_owner_sync(ConnPid, Test),
+            {ok, Test}
+        end
+    }),
+    try
+        Conn = connect_through_bridge(maps:get(port, Server), #{rebind_at => 2}),
+        {ServerConn, Old} =
+            receive
+                {first_address, Pid, Peer} -> {Pid, Peer}
+            after ?CONNECT_MS -> ct:fail("no server connection")
+            end,
+        New =
+            receive
+                {quic, ServerConn, {peer_address_changed, Old, Addr}} -> Addr;
+                {quic, ServerConn, {connected, _}} -> ct:fail("connected came first")
+            after ?CONNECT_MS -> ct:fail("not told")
+            end,
+        connected_within(Conn, ?CONNECT_MS),
+        ?assertNotEqual(Old, New),
+        ?assertEqual({ok, New}, quic:peername(ServerConn)),
+        quic:close(Conn, normal)
+    after
+        quic_test_echo_server:stop(Server)
+    end.
 
 %%====================================================================
 %% Harness
