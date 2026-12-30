@@ -127,6 +127,7 @@ peer_goaway_after_local_goaway_test_() ->
         assert_owner_message({goaway_sent, 0}, H3Conn, 500),
         send_peer_goaway(H3Conn, FakeQuicConn, 8),
         assert_owner_message({goaway, 8}, H3Conn, 500),
+        H3Conn ! {quic, FakeQuicConn, fins_acked},
         assert_owner_message({closed, normal}, H3Conn, 500),
         stop_h3(H3Conn, FakeQuicConn)
     end}.

@@ -546,8 +546,8 @@ no_content_ended_streams_are_remembered_and_bounded_test() ->
         {error, unknown_stream},
         quic_h3_connection:do_send_trailers(1000, [{<<"x">>, <<"1">>}], State1)
     ),
-    %% no_content_ended, seven #state fields before the last
-    {Ended, Order} = element(tuple_size(State1) - 7, State1),
+    %% no_content_ended, nine #state fields before the last
+    {Ended, Order} = element(tuple_size(State1) - 9, State1),
     ?assertEqual({128, 128}, {sets:size(Ended), queue:len(Order)}).
 
 %% A cancelled stream is unknown again, though its response ended it.
@@ -1391,9 +1391,10 @@ a_goaway_drains_once_the_last_stream_finishes_test() ->
         Body = quic_h3_frame:encode_data(<<"hi">>),
         {ok, State1} = quic_h3_connection:handle_stream_data(0, Body, true, State),
         {ok, State2} = quic_h3_connection:do_respond(0, 200, [], <<"ok">>, State1),
+        {keep_state, State3} = quic_h3_connection:maybe_close_if_drained(State2),
         ?assertMatch(
             {next_state, closing, _},
-            quic_h3_connection:maybe_close_if_drained(State2)
+            quic_h3_connection:goaway_sent(info, {quic, Conn, fins_acked}, State3)
         )
     after
         stop_conn(Conn)
@@ -4098,7 +4099,9 @@ make_test_state(Overrides) ->
         ending_claims => #{},
         sweep_claims_at => 128,
         control_await => 0,
-        encoder_await => 0
+        encoder_await => 0,
+        owner_reads => false,
+        request_end_stream => false
     },
     Merged = maps:merge(Default, Overrides),
     %% Build the state tuple in the same order as the record definition
@@ -4140,7 +4143,8 @@ make_test_state(Overrides) ->
         maps:get(answered_unread, Merged), maps:get(request_handlers, Merged),
         maps:get(unread_streams, Merged), maps:get(ending_claims, Merged),
         maps:get(sweep_claims_at, Merged), maps:get(control_await, Merged),
-        maps:get(encoder_await, Merged)}.
+        maps:get(encoder_await, Merged), maps:get(owner_reads, Merged),
+        maps:get(request_end_stream, Merged)}.
 
 %%====================================================================
 %% WT_STREAM placement (draft-ietf-webtrans-http3-17 §4.3)

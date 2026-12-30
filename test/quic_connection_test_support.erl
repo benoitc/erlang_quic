@@ -34,6 +34,8 @@
     with_keys_and_socket/1,
     server_with_peer_cid/1,
     pending_peer_path/1,
+    old_path/1,
+    age_old_path_probe/2,
     zero_rtt_client/1,
     next_app_pn/1,
     after_own_key_update/1,
@@ -70,7 +72,10 @@
     peer_cids/1,
     await_spare_cid/2,
     local_cids/1,
+    next_local_cid_seq/1,
+    cid_reissue_timer/1,
     pending_frames/1,
+    drop_pending/1,
     ack_counters/1,
     state_for_admission/4,
     send_snapshot/2,
@@ -370,6 +375,16 @@ server_with_peer_cid(DCID) ->
 
 -spec pending_peer_path(#state{}) -> #path_state{} | undefined.
 pending_peer_path(#state{mig = #mig{pending_peer_validation = Path}}) -> Path.
+
+-spec old_path(#state{}) -> #path_state{} | undefined.
+old_path(#state{mig = #mig{old_path_validation = Path}}) -> Path.
+
+%% Moves the last challenge to an old path Ms into the past.
+-spec age_old_path_probe(non_neg_integer(), #state{}) -> #state{}.
+age_old_path_probe(Ms, #state{mig = #mig{old_path_probe = {SentAt, Path}} = Mig} = State) ->
+    State#state{mig = Mig#mig{old_path_probe = {SentAt - Ms, Path}}};
+age_old_path_probe(_Ms, State) ->
+    State.
 %% A connection whose own key update to phase 1 the peer has confirmed:
 %% the previous keys are still held, and packets up to Largest arrived.
 -spec after_own_key_update(non_neg_integer()) -> #state{}.
@@ -715,9 +730,8 @@ complete_migration(Owner, OldPath, NewPath) ->
     }.
 zero_byte_fin_in_queue() ->
     Entry = {stream_data, 0, 0, <<>>, true, 0},
-    PQ = quic_pqueue:in(Entry, 3, quic_pqueue:new()),
     State = #state{
-        send_queue = PQ,
+        send_waiting = quic_stream_queue:in(Entry, 3, quic_stream_queue:new()),
         send_queue_bytes = 0,
         send_queue_count = 1,
         send_queue_version = 1
@@ -725,7 +739,7 @@ zero_byte_fin_in_queue() ->
     #{
         empty_by_count => (State#state.send_queue_count =:= 0),
         empty_by_bytes => (State#state.send_queue_bytes =:= 0),
-        queue_empty => quic_pqueue:is_empty(State#state.send_queue)
+        queue_empty => quic_connection:next_to_send(State) =:= empty
     }.
 
 coalesce_small_stream(DataSize) ->
@@ -736,9 +750,8 @@ coalesce_small_stream(DataSize) ->
 coalesce_small_stream(DataSize, StreamWindow, ConnWindow) ->
     Data = binary:copy(<<0>>, DataSize),
     Entry = {stream_data, 0, 0, Data, false, DataSize},
-    PQ = quic_pqueue:in(Entry, 3, quic_pqueue:new()),
     State0 = #state{
-        send_queue = PQ,
+        send_waiting = quic_stream_queue:in(Entry, 3, quic_stream_queue:new()),
         send_queue_bytes = DataSize,
         send_queue_count = 1,
         send_queue_version = 1,
@@ -870,15 +883,7 @@ requeued_offsets(Where) ->
         {timeout, _, pacing_timeout} -> ok
     after 0 -> ok
     end,
-    queued_offsets(S2#state.send_queue).
-
-queued_offsets(PQ) ->
-    case quic_pqueue:out(PQ) of
-        {{value, {stream_data, _Sid, Offset, _Data, _Fin, _Size}}, Rest} ->
-            [Offset | queued_offsets(Rest)];
-        {empty, _} ->
-            []
-    end.
+    [Offset || {_, Offset, _} <- queued_entries(S2)].
 
 %% A state that has not yet seen the peer's Initial: the peer pool is
 %% empty, as both init paths leave it. Sequence 0 must come from
@@ -925,9 +930,18 @@ await_spare_cid(Conn, BudgetMs) ->
 -spec pending_frames(#state{}) -> [term()].
 pending_frames(#state{pend_frames = Frames}) -> lists:reverse(Frames).
 
+-spec drop_pending(#state{}) -> #state{}.
+drop_pending(#state{} = S) -> S#state{pend_payload = [], pend_frames = [], pend_size = 0}.
+
 %% The CIDs we have issued, including sequence 0.
 -spec local_cids(#state{}) -> [#cid_entry{}].
 local_cids(#state{cid_pool_state = Pool}) -> quic_cid:local_entries(Pool).
+
+-spec next_local_cid_seq(#state{}) -> non_neg_integer().
+next_local_cid_seq(#state{cid_pool_state = #cid_pool_state{next_local_seq = Next}}) -> Next.
+
+-spec cid_reissue_timer(#state{}) -> reference() | undefined.
+cid_reissue_timer(#state{cid_reissue_timer = Ref}) -> Ref.
 
 %% ACK bookkeeping, for the functions that take and return #state{}.
 %% The timer reference comes back raw so a test can tell "still the same
@@ -1055,8 +1069,11 @@ datagrams_out(#state{socket = Socket}) ->
     N.
 
 -spec queue_head(#state{}) -> term().
-queue_head(#state{send_queue = PQ}) ->
-    quic_pqueue:peek(PQ).
+queue_head(State) ->
+    case quic_connection:next_to_send(State) of
+        empty -> empty;
+        Entry -> {value, Entry}
+    end.
 
 %% Queue Data at Offset and advance the stream's send offset past it, as
 %% a congestion-blocked write leaves it.
@@ -1070,23 +1087,22 @@ queue_stream(State, StreamId, Offset, Data) ->
         }
     }.
 
-%% {StreamId, Offset, Size} of every queued entry, in the order the queue
-%% holds them, then the parked ones by stream.
+%% {StreamId, Offset, Size} of every queued entry: lost data, new data in
+%% the order it is served, then the data of blocked streams by stream.
 -spec queued_entries(#state{}) -> [{non_neg_integer(), non_neg_integer(), non_neg_integer()}].
-queued_entries(#state{send_queue = PQ} = State) ->
+queued_entries(#state{send_queue = PQ, send_waiting = Waiting} = State) ->
+    Lost = lists:append([queue:to_list(Bucket) || Bucket <- tuple_to_list(PQ)]),
     [
         {StreamId, Offset, Size}
-     || Bucket <- tuple_to_list(PQ),
-        {_Kind, StreamId, Offset, _Data, _Fin, Size} <- queue:to_list(Bucket)
+     || {_Kind, StreamId, Offset, _Data, _Fin, Size} <- Lost ++ quic_stream_queue:to_list(Waiting)
     ] ++ parked_entries(State).
 
-%% {StreamId, Offset, Size} of every parked entry, by stream then offset.
+%% {StreamId, Offset, Size} of what the blocked streams have waiting, by stream.
 -spec parked_entries(#state{}) -> [{non_neg_integer(), non_neg_integer(), non_neg_integer()}].
-parked_entries(#state{send_parked = Parked}) ->
+parked_entries(#state{send_waiting = Waiting}) ->
     [
         {StreamId, Offset, Size}
-     || {_, Q} <- lists:sort(maps:to_list(Parked)),
-        {_Kind, StreamId, Offset, _Data, _Fin, Size} <- queue:to_list(Q)
+     || {_Kind, StreamId, Offset, _Data, _Fin, Size} <- quic_stream_queue:blocked(Waiting)
     ].
 
 %% Like state_for_admission/4 with one stream per {StreamId, Urgency,

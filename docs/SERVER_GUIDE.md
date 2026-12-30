@@ -78,6 +78,10 @@ quic:start_server(my_server, 4433,
     Opts#{extra_socket_opts => [{ip, {16#2001, 16#db8, 0, 0, 0, 0, 0, 1}}]}).
 ```
 
+Bind to a specific address when the host has several. A server that listens
+on all of them may answer from another address than the one the client used,
+and clients drop those packets (RFC 9000 Section 9).
+
 Use `quic:get_server_sockname/1` to read the resolved `{IP, Port}` the listener
 actually bound to, which is the reliable way to learn the address when it depends
 on `inet6`, `{ip, _}` or `{ifaddr, _}`.

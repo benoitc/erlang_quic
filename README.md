@@ -43,6 +43,8 @@ Pure Erlang QUIC implementation (RFC 9000/9001).
 - Per-connection owner override via `connection_handler` callback for
   multi-tenant servers
 - Per-stream handler registration to redirect body data to worker pids
+- One process per connection for all its requests and bodies
+  (`handler => none`)
 - CLI escripts `quic_h3_client` and `quic_h3_server`, built with
   `rebar3 as h3_client escriptize` / `rebar3 as h3_server escriptize` into
   `_build/<profile>/bin/`

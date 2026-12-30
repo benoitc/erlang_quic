@@ -123,9 +123,8 @@ All tests live under `test/`; module names in the table are bare
 
 HTTP/3 priorities are integrated end-to-end: the `priority` header and
 the `PRIORITY_UPDATE` frame both land urgency / incremental on the
-relevant H3 stream, and QUIC's send scheduler uses the urgency value
-as a bucket index into an 8-bucket priority queue
-(`src/quic_connection.erl` `pqueue_in/3` / `pqueue_out/2`).
+relevant H3 stream, and QUIC's send scheduler serves the streams by
+urgency (`src/quic_stream_queue.erl`).
 
 | Section | Requirement | Test |
 |---|---|---|
@@ -182,16 +181,15 @@ depends on these primitives.
 
 ## Scheduler behaviour
 
-The QUIC send queue (`src/quic_connection.erl`) uses an 8-bucket
-priority queue. `pqueue_in/3` inserts at `element(Urgency+1, PQ)`;
-`pqueue_out/1` scans buckets 0..7 and dequeues the first non-empty
-one. Streams without a PRIORITY_UPDATE signal default to urgency 3
+The QUIC send queue (`src/quic_stream_queue.erl`) keeps the streams
+that have data waiting ordered by urgency, and serves the lowest first.
+Streams without a PRIORITY_UPDATE signal default to urgency 3
 per RFC 9218 §4.1. The H3 layer propagates per-stream urgency into
-the QUIC stream via `quic:set_stream_priority/4`, so enqueues of
-stream data land in the correct bucket.
+the QUIC stream via `quic:set_stream_priority/4`, which also moves the
+data the stream has waiting already.
 
 One known behaviour difference from a strict RFC 9218 §4.2 read:
-within a single urgency bucket, entries are served FIFO by enqueue
+within a single urgency, entries are served FIFO by enqueue
 order. RFC 9218 allows an implementation to serve `incremental=0`
 streams in strict per-stream order (finish stream A fully before
 starting stream B) — we do not. Head-of-line risk is bounded

@@ -736,7 +736,10 @@ setopts(Conn, Opts) when is_pid(Conn), is_list(Opts) ->
 %% Section 9.5 forbids reusing one, so migrating is not possible until the
 %% peer issues another. The first spare arrives shortly after the
 %% connection is established, so a migration attempted immediately can
-%% fail and succeed on retry.
+%% fail and succeed on retry. The same error is returned while twice
+%% `active_connection_id_limit' retired connection IDs still await
+%% acknowledgement, which calling this in quick succession can reach; it
+%% clears when the acknowledgement arrives (RFC 9000 Section 5.1.2).
 %%
 %% Only a client migrates (RFC 9000 Section 9); on a server connection
 %% this returns `{error, not_supported_on_server}'.

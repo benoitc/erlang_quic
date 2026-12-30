@@ -323,7 +323,10 @@ Unregister a stream handler.
 ```
 
 Future data will be sent to the connection owner. A `manual` stream goes
-back to `auto`, since nothing is left to consume its data.
+back to `auto`, since nothing is left to consume its data, unless the
+server was started with `handler => none`: the owner then consumes
+it. What the handler was given counts as consumed; what the owner was given
+before is still owed.
 
 #### consume/3
 
@@ -366,7 +369,8 @@ On a client, pass the option to `request/3` instead. Notes:
 - Data buffered before you registered is handed to you like any other
   and has to be consumed too.
 - If the handler exits or calls `unset_stream_handler/2`, the stream goes
-  back to `auto`.
+  back to `auto`. On a server started with `handler => none` it
+  goes back to the owner instead, still `manual`.
 
 #### get_settings/1
 
@@ -411,7 +415,8 @@ Start an HTTP/3 server.
 | `require_client_cert` | boolean | No | Ask for a client certificate and refuse a client that sends none. Needs `cacerts` or `cacertfile` too. Default `false` |
 | `cacerts` | [binary()] | No | CA certificates (DER) to check client certificates against |
 | `cacertfile` | file path | No | PEM file holding those CA certificates, read once at start |
-| `handler` | fun/5 or module | No | Request handler |
+| `handler` | fun/5, module or `none` | No | Request handler. `none` starts no process per request: the connection's owner is sent the requests and their bodies, and returns credit with `consume/3`; see [Serve a connection from one process](#serve-a-connection-from-one-process) |
+| `request_end_stream` | boolean | No | Send the owner `{request, StreamId, Method, Path, Headers, EndStream}`; `EndStream` is `true` for a request without a body. Default `false` |
 | `settings` | map | No | HTTP/3 settings |
 | `quic_opts` | map | No | Additional QUIC options; an option given here wins over the same one above |
 | `defer_requests_until_settings` | boolean | No | Hold each request, and each stream a `stream_type_handler` would see, until the client's SETTINGS arrive, so `get_peer_settings/1` is a map in the handler. What is held counts against `max_buffered_body`. WebTransport draft-17 requires it. Default `false` |
@@ -419,6 +424,7 @@ Start an HTTP/3 server.
 The handler can be:
 - A function: `fun(Conn, StreamId, Method, Path, Headers) -> ok`
 - A module implementing `handle_request/5`
+- `none`: the connection's owner answers
 
 **Example:**
 
@@ -456,7 +462,8 @@ picks each connection's owner with an `alpn_handler`, and the hook calls
 
 | Option | Type | Required | Description |
 |--------|------|----------|-------------|
-| `handler` | fun/5 or module | No | Request handler, as for `start_server/3` |
+| `handler` | fun/5, module or `none` | No | Request handler, as for `start_server/3` |
+| `request_end_stream` | boolean | No | Say in the `request` event whether the request has a body, as for `start_server/3`. Default `false` |
 | `owner` | pid | No | Receives the owner events (datagrams, claimed streams). Default: the caller, which inside `alpn_handler` is the QUIC connection process, so pass it |
 | `settings` | map | No | HTTP/3 settings |
 | `stream_type_handler` | fun/3 | No | Claims peer streams by their first varint |
@@ -827,10 +834,92 @@ pid per H3 connection via the `connection_handler` option:
 
 The returned map's `owner`, `handler`, `stream_type_handler`,
 `h3_datagram_enabled`, `max_buffered_body`,
-`defer_requests_until_settings`, and `settings` keys replace
+`defer_requests_until_settings`, `request_end_stream`
+and `settings` keys replace
 the listener defaults for that single connection; absent keys inherit. A
 `max_buffered_body` that is not a byte count fails the listener at start,
 or that one connection when it comes from this hook.
+
+### Serve a connection from one process
+
+By default each request runs in a process of its own, which registers for
+the body with `set_stream_handler/3,4`. When you already run one process
+per connection, as a web framework or a proxy does, let that process
+receive everything: requests, bodies, trailers and resets come to it in
+arrival order, with no extra process and no call per request.
+
+Return the owner from `connection_handler`, with `handler => none`:
+
+```erlang
+{ok, _} = quic_h3:start_server(my_server, 4433, #{
+    cert => Cert, key => Key,
+    connection_handler => fun(_QuicConn) ->
+        #{
+            owner => spawn(fun() -> loop(#{}) end),
+            handler => none,
+            request_end_stream => true
+        }
+    end
+}).
+```
+
+Then handle the events of all the connection's requests in one loop, and
+return credit with `consume/3` once you have processed a piece:
+
+```erlang
+loop(Bodies) ->
+    receive
+        {quic_h3, Conn, {request, Id, _Method, _Path, _Headers, true}} ->
+            _ = quic_h3:respond(Conn, Id, 200, [], <<"no body">>),
+            loop(Bodies);
+        {quic_h3, _Conn, {request, Id, _Method, _Path, _Headers, false}} ->
+            loop(Bodies#{Id => 0});
+        {quic_h3, Conn, {data, Id, Data, Fin}} ->
+            #{Id := Size0} = Bodies,
+            Size = Size0 + byte_size(Data),
+            _ = quic_h3:consume(Conn, Id, byte_size(Data)),
+            case Fin of
+                true ->
+                    _ = quic_h3:respond(Conn, Id, 200, [], integer_to_binary(Size)),
+                    loop(maps:remove(Id, Bodies));
+                false ->
+                    loop(Bodies#{Id := Size})
+            end;
+        {quic_h3, _Conn, {stream_reset, Id, _Code}} ->
+            loop(maps:remove(Id, Bodies));
+        {quic_h3, _Conn, {closed, _Reason}} ->
+            ok;
+        {quic_h3, _Conn, _Other} ->
+            loop(Bodies)
+    end.
+```
+
+Notes:
+
+- A client can send at most one stream window per request past what you
+  consumed, and unconsumed bytes earn no connection credit, so a slow
+  owner slows the client down instead of filling its mailbox.
+- `EndStream` is `true` when the request ended with its HEADERS; no
+  `data` event follows. Otherwise the body ends with a `data` event whose
+  `Fin` is `true`, possibly empty. Trailers come before that last event.
+- Without `request_end_stream`, the event is
+  `{request, StreamId, Method, Path, Headers}` and every request ends
+  with a `data` event.
+- To hand one stream to another process, for a WebSocket for example,
+  call `set_stream_handler/4` with `#{flow_control => auto}` or `manual`.
+  Pieces you were already sent stay in your mailbox: forward them, and
+  consume them yourself, since they stay owed whoever has the stream.
+- If that process ends or calls `unset_stream_handler/2`, the stream comes
+  back to you, `manual`. What it was given and had not consumed counts as
+  consumed, so it must not consume that any more.
+- `consume/3` counts against what the caller was given first, then against
+  the rest.
+- If you answer before the body has ended, you still receive the rest.
+  Keep consuming it, or ask the client to stop with
+  `quic:stop_sending(quic_h3:get_quic_conn(Conn), StreamId, 16#100)`
+  (`H3_NO_ERROR`).
+- Set `owner`. Without it the events go to the listener process, which
+  drops them, and nothing answers.
 
 #### `connection_handler` vs `set_stream_handler/3`
 
@@ -993,16 +1082,19 @@ The connection owner process receives messages in the form `{quic_h3, Conn, Even
 | `{closed, Reason}` | Connection closed, carrying why: `normal` for a local close or a drained GOAWAY, `owner_down` when the owning process went away, `{h3_error, ErrorCode, Phrase}` for a protocol error, `{peer_closed, application, ErrorCode, Phrase}` when the peer closed with an error code (a peer closing with H3_NO_ERROR reads as `normal`), otherwise the reason the QUIC connection reported |
 | `{error, ErrorCode, Phrase}` | Protocol error, sent just before the `closed` that follows it |
 | `{session_ticket, Ticket}` | Resumption ticket from the server |
-| `{early_data_rejected, StreamIds}` | Server refused 0-RTT; these streams must be retried |
+| `{early_data_rejected, StreamIds}` | Server refused 0-RTT; these streams must be retried. Their IDs are given to the next requests |
 
 #### Request/Response Events
 
 | Event | Description |
 |-------|-------------|
 | `{request, StreamId, Method, Path, Headers}` | Request received (server) |
+| `{request, StreamId, Method, Path, Headers, EndStream}` | The same with `request_end_stream => true`. `EndStream` is `true` for a request without a body, and no `data` event follows it |
 | `{response, StreamId, Status, Headers}` | Response headers received (client). `Status` is the parsed status, and `Headers` is the field section as it arrived, `:status` included. Do not prepend `Status` to `Headers`: the pseudo-header is already there, and two of one is a malformed response. Interim (1xx) responses come as this event too, up to 1 MiB of headers per request; past that the stream is reset with `H3_EXCESSIVE_LOAD` |
 | `{data, StreamId, Data, Fin}` | Body data received |
 | `{trailers, StreamId, Trailers}` | Trailers received |
+| `{stream_reset, StreamId, ErrorCode}` | The peer reset the stream, or this side did for an error or a `cancel/2,3`. Nothing more comes for it. Sent to the process registered for the stream if there is one |
+| `{stop_sending, StreamId, ErrorCode}` | The peer wants no more of what you send on the stream; it can still send its own side. Sent to the process registered for the stream if there is one |
 | `{send_ready, StreamId}` | The send queue has drained after a write on `StreamId` was refused with `send_queue_full`; sent to the refused caller, not the owner |
 
 #### Push Events

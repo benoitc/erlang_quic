@@ -2,6 +2,165 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.6.0] - 2026-12-30
+
+### Added
+- One process can serve every request of an HTTP/3 connection. With
+  `handler => none`, `quic_h3` starts no process per request: the
+  connection's owner receives the requests and their bodies, in order with
+  trailers and resets, and answers them. It returns credit for the bodies
+  with `quic_h3:consume/3`, so a client can send at most one stream window
+  per request past what was consumed (RFC 9000 Section 4.1), and no call to
+  `quic_h3:set_stream_handler/4` is needed. A single stream can still be
+  given to another process with `quic_h3:set_stream_handler/3,4`.
+- `request_end_stream => true` adds a last element to the `request` event
+  the owner receives: `true` when the request has no body. No empty final
+  `data` event follows such a request.
+
+These are options of `quic_h3:start_server/3` and `quic_h3:accept/2`,
+and of the map a `connection_handler` returns. Without them requests are
+served as before.
+
+### Fixed
+- An empty HTTP/3 DATA frame in the middle of a body is no longer
+  delivered as an empty `data` or `push_data` event. Such a frame uses no
+  receive credit, so with manual flow control a peer that sent only
+  those could still fill the mailbox of the process reading the body (RFC
+  9000 Section 4.1). The last event of a body can still be empty.
+- A stream could stop sending for good although the peer had granted it
+  more credit (RFC 9000 Section 4.1). It happened when streams waited for
+  credit while the application kept writing or changed a stream's
+  priority: large uploads from a client, or large responses from a server,
+  to a peer that reads slowly. Releases since 2.7.0 are affected.
+- Lost data that has to be sent again, and the end of a stream (a FIN
+  without data), no longer wait behind another stream's new data when the
+  connection's credit is used up. They need no credit (RFC 9000 Section
+  4.1), and a peer that waited for them before reading on never granted
+  any.
+- `quic:set_stream_priority/4` now applies to the data a stream already has
+  waiting, not only to what is written afterwards.
+- After a GOAWAY, an HTTP/3 connection closed as soon as its last request
+  had ended, and the part of the response the client had not received yet
+  was lost. It now stays open until the client has acknowledged the
+  responses (RFC 9114 Section 5.2).
+- An HTTP/3 request can arrive just before the client's SETTINGS, which
+  travel on another stream. A handler that answered it at once then waited
+  forever, the client got no response, and a `quic_h3:goaway/1` was
+  ignored. Both now take effect once the SETTINGS are in.
+- When the server rejected 0-RTT, the rejected streams kept their IDs, and
+  each one cost the connection one of the streams the server allows, for
+  good. The next streams now take these IDs, so an ID named in
+  `early_data_rejected` can come back from the next `quic:open_stream/1`
+  (RFC 9001 Section 4.6.2). Read that message before you open another
+  stream.
+- After a rejection of 0-RTT, an HTTP/3 client did not open its control and
+  QPACK streams again. The server never got its SETTINGS, and requests
+  could fail with `unknown_stream`. The connection also ended when the
+  rejection came while the client was opening those streams.
+- Peers that connected to a distribution listener without going through the
+  distribution handshake could hold all of its `max_connections`, and a
+  node of the cluster was then refused. At the limit, a new connection now
+  takes the place of the one that has waited longest in the handshake.
+  Nodes that are connected keep their place, and other listeners work as
+  before.
+- A client now drops packets that do not come from the address it connected
+  to or from the server's preferred address (RFC 9000 Section 9). Before, it
+  also answered packets from other addresses. This can stop a client from
+  connecting to a server that listens on all the addresses of a host and
+  answers from another one than the client used: bind such a server to its
+  address with `extra_socket_opts => [{ip, Addr}]`. With
+  `socket_backend => adapter` nothing changes.
+- The distribution listener now follows the `inet_dist_use_interface`
+  setting of the `kernel` application, as TCP distribution does, and
+  listens on that address only. It was ignored before, and the listener
+  used all the addresses of the host. A node that others dial on a
+  secondary address needs it now, because they drop answers that come from
+  another address.
+- With `reset_stream_at` enabled, out-of-order data still buffered on a
+  stream when the peer's RESET_STREAM_AT
+  (draft-ietf-quic-reliable-stream-reset-11 Section 4) ended its
+  receive side stayed counted against the connection's receive buffer
+  limit, and was kept in memory while the send side of a bidirectional
+  stream was open. A long-lived connection was in the end closed with
+  FLOW_CONTROL_ERROR "recv buffer overflow" while it buffered nothing.
+  The data is now dropped and no longer counted.
+- A peer that retired each new connection ID as soon as it was issued
+  got a replacement for every RETIRE_CONNECTION_ID frame, hundreds from
+  one packet, each sent in a packet of its own. A connection now
+  replaces at most 32 retired connection IDs per second and issues the
+  rest when the second is over (RFC 9000 Section 5.1.1). A peer that
+  retires all eight of its connection IDs at once still gets eight new
+  ones at once.
+- A connection kept every peer connection ID it had retired when a path
+  was dropped or replaced, for as long as the peer left the
+  RETIRE_CONNECTION_ID unacknowledged, and a peer that kept supplying new
+  IDs made that list grow without limit. With twice
+  `active_connection_id_limit` retirements unacknowledged, a new path is
+  no longer given a connection ID of its own until one is acknowledged, as
+  when the peer has no spare one. `quic:migrate/1,2` then returns
+  `{error, no_available_connection_id}`, which a client calling it faster
+  than the peer's acknowledgements arrive can see; the next call after an
+  acknowledgement succeeds (RFC 9000 Section 5.1.2).
+- Handling an ACK frame no longer costs time in proportion to the
+  control frames waiting for the congestion window. Every ACK frame
+  used to take all of them out, pack them into packets and put them
+  back when the window had no room, so a packet of ACK frames could
+  keep a connection with many frames waiting busy for a second.
+- A PTO probe takes only the waiting control frames that fit it. It
+  used to pack all of them.
+- A PATH_RESPONSE that has to wait for the congestion window no longer
+  walks the waiting control frames, and it goes out before them.
+- When 16384 control frames wait, the ones a newer frame has replaced
+  are dropped first, and the connection is closed only if more than
+  12288 are left.
+- When the loss timer declares a packet lost, the waiting control
+  frames are sent with the room that gives. A retransmission used to
+  wait behind them for the next acknowledgement or PTO probe.
+- An ACK frame that acknowledges no packet, declares none lost and
+  shows no loss to have been spurious no longer tries to send the
+  waiting control frames. With the window partly open, each such frame
+  used to build the first waiting packet and put it back.
+- A control frame the peer never acknowledged was queued again by every
+  PTO probe and loss repair, in ever more copies, until the connection
+  closed with INTERNAL_ERROR. A packet now carries identical control
+  frames once, a lost or probed packet is repaired with each of its
+  frames once, and a full queue drops the repeats before the connection
+  is closed.
+- An ACK frame that acknowledges none of the packets in flight no
+  longer costs time in proportion to their number.
+- A server that sees its client's address change challenges the address
+  it was using before, as RFC 9000 Section 9.3.3 requires. It sent that
+  full-size packet for every change, however fast they came, and did not
+  count it as in flight. A challenge that is not yet answered is now
+  repeated at most once per retry interval (RFC 9000 Section 8.2.1). It
+  is sent even when the congestion window is full, and counts as in
+  flight (RFC 9002 Section 2).
+  The new address is challenged at once, as before.
+- A distribution peer that closed its connection with an error code
+  before the distribution handshake completed made the node write a
+  state machine report and a crash report to the error log, on the
+  accepting side and on the dialing side. Such a close now ends the
+  connection attempt without a report and is logged at debug level. A
+  close with an error code on an established connection is reported as
+  before.
+- The status of a distribution controller, which those reports print,
+  shows the sizes of its handshake buffers instead of their contents,
+  which are what the peer sent before the cookie check.
+- A distribution connection could hold back messages the connection had
+  no room for until the node had something new to send to the same
+  peer. They are now sent as soon as there is room.
+- A node that dials another over distribution kept up to its whole
+  connection window, 256 MiB, of what the other side sent before the
+  distribution handshake had checked that side's cookie, instead of
+  64 KiB. A dial now advertises a connection window of 64 KiB and grants
+  nothing more until its handshake completes; the configured window
+  applies from then on. An accepting node with an `auth_callback` that
+  names the peer now keeps its 64 KiB limit until the cookie check too.
+- An accepting distribution node set no limit on the number of streams
+  a peer could send on before its cookie had been checked, only on their
+  bytes. It now closes the connection when data arrives on more than the
+  16 data streams a node uses.
+
 ## [3.5.0] - 2026-12-29
 
 ### Added

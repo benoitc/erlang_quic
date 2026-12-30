@@ -786,6 +786,10 @@ start_quic_server(Name, Port, Config, _ExtraOpts) ->
                 max_udp_payload_size => ?DIST_MAX_UDP_PAYLOAD_SIZE,
                 pmtu_enabled => false,
                 max_connections => Config#quic_dist_config.max_connections,
+                %% A peer that has not passed the cookie check must not
+                %% keep a node of the cluster out.
+                replace_waiting => true,
+                extra_socket_opts => dist_interface(),
                 connection_handler => fun(Conn) ->
                     handle_new_connection(Conn, VerifyHost)
                 end
@@ -811,6 +815,16 @@ start_quic_server(Name, Port, Config, _ExtraOpts) ->
             end;
         {error, Reason} ->
             {error, {credentials, Reason}}
+    end.
+
+%% @private
+%% The address to listen on, all of them by default. It is the setting TCP
+%% distribution has. A node dials another only at an address it answers from
+%% (RFC 9000 Section 9), so a host with several may need it.
+dist_interface() ->
+    case application:get_env(kernel, inet_dist_use_interface) of
+        {ok, Ip} -> [{ip, Ip}];
+        undefined -> []
     end.
 
 %% @private
@@ -1289,6 +1303,10 @@ connect_to_node(Kernel, Node, IP, Port, MyNode, Type, Timer, Config) ->
                 %% Higher flow control limits for distribution to avoid blocking
                 %% during large message transfers (code loading, large terms)
                 max_data => ?DIST_INITIAL_MAX_DATA,
+                %% The peer has not shown its cookie yet: it gets a
+                %% connection window of handshake size, and max_data when
+                %% the controller completes the handshake.
+                hold_credit => ?QUIC_DIST_HANDSHAKE_BUFFER_MAX,
                 max_stream_data_bidi_local => ?DIST_INITIAL_MAX_STREAM_DATA,
                 max_stream_data_bidi_remote => ?DIST_INITIAL_MAX_STREAM_DATA,
                 max_stream_data_uni => ?DIST_INITIAL_MAX_STREAM_DATA,

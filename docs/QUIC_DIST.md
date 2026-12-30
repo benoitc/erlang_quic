@@ -561,7 +561,18 @@ falling back to a default.
 | `max_stream_data_bidi_local` | integer | 524288 | Stream flow control limit, streams we open (bytes) |
 | `max_stream_data_bidi_remote` | integer | 524288 | Stream flow control limit, peer-opened streams (bytes) |
 | `max_stream_data_uni` | integer | 524288 | Stream flow control limit, unidirectional (bytes) |
-| `max_connections` | integer \| `infinity` | 1024 | Connections the distribution listener accepts at once; a positive integer or `infinity`, anything else fails `listen` with `{bad_config, {max_connections, Value}}` |
+| `max_connections` | integer \| `infinity` | 1024 | Connections the distribution listener accepts at once; a positive integer or `infinity`, anything else fails `listen` with `{bad_config, {max_connections, Value}}`. At the limit, a new connection replaces the one that has waited longest in the distribution handshake; connected nodes keep their place |
+
+### Listen Address
+
+A node listens on all the addresses of its host. When the host has several,
+the node may answer from another address than the one it was dialed on, and
+the dialing node drops that answer (RFC 9000 Section 9). Bind the node to the
+address the others use with the `kernel` setting TCP distribution has too:
+
+```bash
+erl -proto_dist quic -kernel inet_dist_use_interface '{192,168,1,10}' ...
+```
 
 ### Extension Hooks
 

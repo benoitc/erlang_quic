@@ -36,7 +36,8 @@ These are our words, not the RFC's.
 | Run | A sequence of packets that share a shape and can be handled in one step: contiguous stream data on the send side, uniform sizes for GSO. See `split_uniform_runs/1` in `quic_socket` |
 | Opened | A packet that has been decrypted and parsed, before its frames are applied. `fold_opened/2` folds a list of them into the state |
 | Recv pass | One trip through the receive path for a batch of packets. The `recv_pass` flag defers ACK and delivery work until the pass ends, so a train produces one flush rather than one per packet |
-| pqueue | The send queue: a bucket per urgency level 0 to 7, RFC 9218 priorities |
+| Schedule | The streams that may send, by urgency (RFC 9218) and then in the order their data was queued. Each stream keeps its own waiting data in offset order. See `quic_stream_queue` |
+| pqueue | Lost stream data to send again: a bucket per urgency level 0 to 7. See `quic_pqueue` |
 | amp_rx, amp_tx | Bytes received from and sent to an unvalidated address. The anti-amplification limit caps `amp_tx` at three times `amp_rx` |
 | Reclaimed stream | A closed stream whose state has been dropped, tracked so late frames for it are not mistaken for a new stream |
 | Lean path | A fast path taken when nothing unusual applies, for example a bulk stream with both flow control windows wide open |

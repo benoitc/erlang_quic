@@ -544,6 +544,25 @@ push_cleanup_removes_stream_buffers_test() ->
 
 %% Same hand-built tuple as quic_h3_compliance_tests, same hazard: a new
 %% record field not added here shifts every later one.
+%% An empty DATA frame within a pushed body is not an event; the end is.
+empty_push_data_is_not_sent_test() ->
+    _ = push_events(),
+    State0 = make_test_state(#{
+        role => client,
+        local_max_push_id => 10,
+        promised_pushes => #{5 => {0, [{<<":method">>, <<"GET">>}]}}
+    }),
+    Headers = quic_h3_frame:encode({headers, quic_qpack:encode([{<<":status">>, <<"200">>}])}),
+    Empty = quic_h3_frame:encode({data, <<>>}),
+    Start = <<(quic_h3_frame:encode_stream_type(push))/binary, 5, Headers/binary>>,
+    {ok, State1} = quic_h3_connection:handle_stream_data(3, Start, false, State0),
+    {ok, State2} = quic_h3_connection:handle_stream_data(
+        3, binary:copy(Empty, 100), false, State1
+    ),
+    ?assertEqual([], [E || {push_data, _, _, _} = E <- push_events()]),
+    {ok, _} = quic_h3_connection:handle_stream_data(3, Empty, true, State2),
+    ?assertEqual([{push_data, 5, <<>>, true}, {push_complete, 5}], push_events()).
+
 make_test_state_matches_the_record_test() ->
     ?assertEqual(
         quic_h3_connection:state_record_size(), tuple_size(make_test_state(#{}))
@@ -625,7 +644,9 @@ make_test_state(Overrides) ->
         ending_claims => #{},
         sweep_claims_at => 128,
         control_await => 0,
-        encoder_await => 0
+        encoder_await => 0,
+        owner_reads => false,
+        request_end_stream => false
     },
     Merged = maps:merge(Default, Overrides),
     {state, maps:get(quic_conn, Merged), maps:get(quic_ref, Merged), maps:get(role, Merged),
@@ -663,4 +684,5 @@ make_test_state(Overrides) ->
         maps:get(answered_unread, Merged), maps:get(request_handlers, Merged),
         maps:get(unread_streams, Merged), maps:get(ending_claims, Merged),
         maps:get(sweep_claims_at, Merged), maps:get(control_await, Merged),
-        maps:get(encoder_await, Merged)}.
+        maps:get(encoder_await, Merged), maps:get(owner_reads, Merged),
+        maps:get(request_end_stream, Merged)}.

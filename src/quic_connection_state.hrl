@@ -456,6 +456,8 @@
     %% Old path validation for anti-spoofing defense (RFC 9000 Section 9.3.2)
     %% When detecting apparent migration, probe both old and new paths
     old_path_validation :: #path_state{} | undefined,
+    %% The last challenge sent to an old path and when (monotonic ms)
+    old_path_probe :: {integer(), #path_state{}} | undefined,
     %% The last validated peer address, while sending to an unvalidated one
     validated_addr :: {inet:ip_address(), inet:port_number()} | undefined,
     %% and the CID sent to it
@@ -493,6 +495,9 @@
     %% Pid of the client-side receiver process when
     %% client_socket_backend = socket; undefined otherwise.
     client_receiver :: pid() | undefined,
+    %% A client's server also sends from these: its preferred address, and
+    %% the address dialed once the client has moved from it.
+    server_addrs = #{} :: #{{term(), term()} => []},
     remote_addr :: {inet:ip_address(), inet:port_number()},
 
     %% Owner process (receives {quic, Conn, Event} messages where Conn is pid())
@@ -524,6 +529,9 @@
     credit_timer :: reference() | undefined,
     %% `auto' streams whose MAX_STREAM_DATA is waiting on credit_timer
     credit_withheld = sets:new([{version, 2}]) :: sets:set(non_neg_integer()),
+    %% Set while the owner holds all credit back (the hold_credit option):
+    %% the connection limit to grant when it lets go.
+    credit_hold :: non_neg_integer() | undefined,
     %% Cached max stream recv window (avoids O(n) scan for connection flow control)
     fc_max_stream_recv_window = ?DEFAULT_INITIAL_MAX_STREAM_DATA :: non_neg_integer(),
 
@@ -531,6 +539,9 @@
     streams = #{} :: #{non_neg_integer() => #stream_state{}},
     next_stream_id_bidi :: non_neg_integer(),
     next_stream_id_uni :: non_neg_integer(),
+    %% Our streams the server never saw, because it rejected the 0-RTT they
+    %% were opened in, lowest first. The next streams we open take their IDs.
+    rejected_stream_ids = [] :: [non_neg_integer()],
     max_streams_bidi_local :: non_neg_integer(),
     max_streams_bidi_remote :: non_neg_integer(),
     max_streams_uni_local :: non_neg_integer(),
@@ -627,8 +638,8 @@
     prev_keys_retire_timer :: reference() | undefined,
     prev_keys_retire_deadline = undefined :: integer() | undefined,
 
-    %% Pending data - priority queue with 8 buckets (one per urgency 0-7)
-    %% Each bucket is a queue:queue() for FIFO within same priority
+    %% Lost stream data to send again - priority queue with 8 buckets (one
+    %% per urgency 0-7), each a queue:queue()
     send_queue = {
         queue:new(),
         queue:new(),
@@ -639,9 +650,8 @@
         queue:new(),
         queue:new()
     } :: tuple(),
-    %% Queued entries of streams with no room in their own window, by offset,
-    %% each above every offset its stream has in send_queue
-    send_parked = #{} :: #{non_neg_integer() => queue:queue()},
+    %% New stream data accepted and not sent yet
+    send_waiting = quic_stream_queue:new() :: quic_stream_queue:queue(),
     %% Pre-connection pending sends (simple list, processed when connected)
     pending_data = [] :: [{non_neg_integer(), iodata(), boolean()}],
 
@@ -653,6 +663,8 @@
     hold_peer_streams = false :: boolean(),
     %% The owner asked to hear `send_ready' once the send queue drains.
     send_ready_wanted = false :: boolean(),
+    %% The owner asked to hear once every stream we ended is acknowledged.
+    fins_acked_wanted = false :: boolean(),
     %% Send queue entry count. Used as an O(1) emptiness check because
     %% send_queue_bytes can legitimately be 0 while an entry is queued
     %% (e.g. an empty FIN-only stream send enqueued under pacing).
@@ -694,6 +706,9 @@
     %% Both connection ID pools and both active_connection_id_limits
     %% (RFC 9000 Section 5.1), owned by quic_cid.
     cid_pool_state = #cid_pool_state{} :: quic_cid:pool(),
+    %% Replacements issued for retired CIDs since cid_reissue_timer was armed
+    cid_reissued = 0 :: non_neg_integer(),
+    cid_reissue_timer :: reference() | undefined,
 
     %% PMTU Discovery (RFC 8899)
     pmtu_state :: #pmtu_state{} | undefined,
