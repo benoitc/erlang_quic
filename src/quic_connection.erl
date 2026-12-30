@@ -17989,15 +17989,26 @@ current_path_validated(
 current_path_validated(_Path, State) ->
     State.
 
-%% A path the peer left before it was validated has answered: there is an
-%% address to go back to now. It shares the CID in use.
+%% Another path than the one in use has answered while no address was
+%% validated: there is one to go back to now, under the CID of that path
+%% (RFC 9000 Section 9.3.2). The CID it replaces is not needed any more.
 left_path_validated(
-    #path_state{remote_addr = Addr, via = Via, dcid = DCID},
-    #state{dcid = DCID, mig = #mig{validated_addr = none} = Mig} = State
+    #path_state{remote_addr = Addr, via = Via} = Path,
+    #state{dcid = Used, mig = #mig{validated_addr = none, alt_paths = Paths} = Mig} = State
 ) ->
     case Via =:= current_via(State) of
-        true -> State#state{mig = Mig#mig{validated_addr = Addr}};
-        false -> State
+        true ->
+            DCID = path_dcid(Path, State),
+            State1 = State#state{
+                mig = Mig#mig{
+                    validated_addr = Addr,
+                    validated_dcid = DCID,
+                    alt_paths = [P || P <- Paths, not is_path(Addr, Via, P)]
+                }
+            },
+            retire_left_dcids([validated_dcid(Mig, Used)], [DCID, Used], State1);
+        false ->
+            State
     end;
 left_path_validated(_Path, State) ->
     State.
@@ -18102,7 +18113,9 @@ handle_peer_path_validated(PendingPath, #state{mig = #mig{path_validation_timer 
     },
     State1 = (use_via(PendingPath#path_state.via, State))#state{dcid = NewDCID},
     %% Complete migration to the new peer address
-    State2 = retire_left_dcids([OldDCID, UsedDCID], complete_migration(ValidatedPath, State1)),
+    State2 = retire_left_dcids(
+        [OldDCID, UsedDCID], [NewDCID], complete_migration(ValidatedPath, State1)
+    ),
     %% Datagrams held under another CID are not sent to the new path: loss
     %% recovery repeats what they carried.
     Held =
@@ -18128,9 +18141,10 @@ handle_peer_path_validated(PendingPath, #state{mig = #mig{path_validation_timer 
     %% active migration reset PMTU to the base size; search again.
     maybe_send_pmtu_probe(maybe_send_new_token(State3)).
 
-%% Retire the CIDs of the paths the peer left, with what is kept of them.
-retire_left_dcids(DCIDs, #state{dcid = Current, mig = Mig} = State) ->
-    case lists:usort(DCIDs) -- [Current] of
+%% Retire the CIDs of the paths the peer left, unless in use, with what is
+%% kept of those paths.
+retire_left_dcids(DCIDs, InUse, #state{mig = Mig} = State) ->
+    case lists:usort(DCIDs) -- InUse of
         [] ->
             State;
         Left ->

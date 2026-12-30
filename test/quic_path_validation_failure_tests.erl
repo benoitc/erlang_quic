@@ -100,6 +100,30 @@ the_unvalidated_address_left_is_challenged_within_its_limit_test() ->
         ?assertEqual(Old, (give_up(S3))#state.remote_addr)
     end).
 
+%% The client left its first address, answered from a second one under a CID
+%% of its own, and a third does not answer: the server goes back to the
+%% second, under that CID.
+a_validated_address_with_its_own_cid_is_gone_back_to_test() ->
+    Second = {{127, 0, 0, 1}, 40002},
+    S0 = validated(state()),
+    S1 = quic_connection:challenge_handshake_peer(?SPOOFED, 100, false, S0),
+    Path = #path_state{
+        remote_addr = Second,
+        status = validating,
+        challenge_data = <<7:64>>,
+        dcid = <<"cid-two2">>,
+        dcid_seq = 1
+    },
+    Mig = S1#state.mig,
+    S2 = S1#state{mig = Mig#mig{alt_paths = [Path | Mig#mig.alt_paths]}},
+    S3 = quic_connection:handle_path_response(<<7:64>>, S2),
+    ?assertEqual(
+        {Second, <<"cid-two2">>},
+        {(S3#state.mig)#mig.validated_addr, (S3#state.mig)#mig.validated_dcid}
+    ),
+    S4 = give_up(S3),
+    ?assertEqual({Second, <<"cid-two2">>}, {S4#state.remote_addr, S4#state.dcid}).
+
 nothing_is_sent_past_the_limit_of_the_address_left_test() ->
     with_socket(fun(Old, Sock) ->
         _ = left_unvalidated(Old, 400, 1200),
