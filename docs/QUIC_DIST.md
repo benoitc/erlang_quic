@@ -749,6 +749,7 @@ logger:set_module_level(quic_dist_controller, debug).
 ## Security Considerations
 
 1. **Use verify_peer in production**: With `verify_none` only the distribution cookie authenticates a node, and the cookie exchange is not bound to the QUIC connection, so anyone on the path can relay it. Each node's certificate must name the host in its node name (an IP address in its subjectAltName for `name@10.0.0.1`).
+   Without `verify_peer`, or an `auth_callback` that names the node, a node accepts at most 100,000 unknown node names from peers that never show the cookie. OTP makes an atom of each before it checks the cookie, and atoms are never freed. Past that, a node it has never seen is refused until a restart, and the log says `dist_unknown_names_refused`.
 2. **Certificate management**: Use short-lived certificates with auto-renewal
 3. **Distribution cookie**: The Erlang distribution cookie is still used for application-level authentication
 4. **ALPN**: Connections use `erlang-dist` ALPN to prevent protocol confusion

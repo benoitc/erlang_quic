@@ -30,20 +30,20 @@ page still holds.
 
 **For the maintainer to decide:**
 
-- **`src/h3/quic_h3.erl` counts 498 lines of code of the 500 the lint
+- **`src/h3/quic_h3.erl` counts 496 lines of code of the 500 the lint
   allows** (490 before). The next option added there fails the lint.
   Question 2 below cannot wait for another HTTP/3 change. Primary problem:
   **module organisation**.
 
 **Can wait:**
 
-- In `quic_connection`, the comment in `start_peer_path_validation/7` still
-  says the limit for an unvalidated address is not enforced. Primary
-  problem: **documentation**, in the source.
+- In `quic_connection`, the comment in `handle_path_response/2` calls it a
+  limitation that a PATH_RESPONSE is taken on any path. RFC 9000 Section
+  8.2.3 asks for it. Primary problem: **documentation**, in the source.
 - `quic_interop_client` waits for a `path_validated` event that is never
   sent. Primary problem: **code complexity**.
 - `docs/HTTP3.md` is 1,572 lines. The split stays proposed.
-- `quic_connection` is 18,856 lines (18,778 before).
+- `quic_connection` is 18,948 lines (18,778 before).
 - The tshark crash of the interop runner came back twice; a new run of the
   case passed (question 4).
 

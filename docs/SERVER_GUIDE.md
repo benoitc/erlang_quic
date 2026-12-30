@@ -321,14 +321,19 @@ connection_loop(Conn, Peer) ->
     end.
 ```
 
-- The message comes before the stream data and datagrams that came from the
-  new address.
+- The message comes before the stream data and datagrams that arrived with
+  the move.
+- The address is where the connection sends, as `quic:peername/1` says. Data
+  can come from another address without a message: a late packet from the old
+  one, or a move the server cannot follow yet because it has no unused
+  connection ID for the new path.
 - The new address may not be validated yet: someone who can copy the
   client's packets can make it appear for a moment (RFC 9000 Section 9.3.2).
   When it does not validate you get a second message, back to the old
   address. Do not use the address alone to grant access.
 - An owner with more than `max_owner_queue` messages waiting is told once it
-  has caught up, of the latest address only.
+  has caught up, of the latest address only. Until then it can read data from
+  the new address first.
 - `path_changed` is another message, sent without the option once a move to
   another IP address is validated.
 

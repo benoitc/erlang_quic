@@ -9,11 +9,37 @@ All notable changes to this project will be documented in this file.
   the peer's address changes: `{peer_address_changed, OldAddr, NewAddr}`,
   for a NAT rebinding, a migration, or the return to the old address when
   the new one does not validate (RFC 9000 Section 9.3). It comes before the
-  data sent from the new address, so a server that needs the client's
+  data that arrived with the move, so a server that needs the client's
   address for each request can keep it instead of calling
-  `quic:peername/1` every time. The new address may not be validated yet.
-  `quic_h3:connect/3` and `quic_h3:start_server/3` take the option too. It
-  is off by default.
+  `quic:peername/1` every time. An owner with more than `max_owner_queue`
+  messages waiting is told once it has caught up, of the latest address
+  only. The new address may not be validated yet. `quic_h3:connect/3` and
+  `quic_h3:start_server/3` take the option too. It is off by default.
+
+### Changed
+- `max_owner_queue` now also counts for the owner of an HTTP/3 connection.
+  While that process has more messages waiting, HTTP/3 datagrams for it are
+  dropped, as QUIC already did for its own owner. Set it in `quic_opts`, or
+  among the options of `quic_h3:accept/2`; `infinity` turns the limit off.
+
+### Fixed
+- A client that changed address during the handshake, before its first
+  address was validated, and did not validate the new one, was sent data at
+  the first address without a limit. The server now closes the connection
+  silently, since it has no validated address to go back to (RFC 9000
+  Section 9.3.2). The owner gets `{closed, path_validation_failed}`.
+- A connection kept encrypting with the same AES-GCM keys past their limit
+  when the peer never confirmed a key update. It now closes with
+  AEAD_LIMIT_REACHED before it gets there, and starts key updates a little
+  earlier (RFC 9001 Section 6.6).
+- An Erlang distribution listener with `verify_none` still let a peer that
+  does not know the cookie add atoms, one for each new node name it
+  announced: OTP makes the atom before it checks the cookie. A node now
+  accepts 100,000 such names in its life. After that a node it has never
+  seen cannot connect; known nodes still can, and names of nodes that show
+  the cookie do not count. With `verify_peer` there is no such limit.
+- Crash reports and `sys:get_status/1` could show the stateless reset token
+  of a connection ID that was being sent to the peer.
 
 ## [3.6.0] - 2026-12-30
 

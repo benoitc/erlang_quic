@@ -471,6 +471,7 @@ picks each connection's owner with an `alpn_handler`, and the hook calls
 | `stream_type_handler` | fun/3 | No | Claims peer streams by their first varint |
 | `h3_datagram_enabled` | boolean | No | Enable HTTP datagrams (RFC 9297). Default `false` |
 | `max_buffered_body` | integer | No | Bytes held for the application across the connection's streams. Default 16 MiB |
+| `max_owner_queue` | integer or `infinity` | No | Drop HTTP/3 datagrams, and hold `peer_address_changed`, while the owner has more messages waiting. Default 1000 |
 | `defer_requests_until_settings` | boolean | No | Hold requests until the client's SETTINGS arrive. Default `false` |
 | `stream_reset_final_size` | boolean | No | Report a claimed stream's reset with its final size. Default `false` |
 | `notify_streams_available` | boolean | No | Send `{streams_available, Dir}` after an open refused with `stream_limit`. Default `false` |
@@ -1081,7 +1082,7 @@ The connection owner process receives messages in the form `{quic_h3, Conn, Even
 | `connected` | H3 connection established, SETTINGS exchanged |
 | `goaway_sent` | GOAWAY sent, no new streams accepted |
 | `{goaway, StreamId}` | GOAWAY received from peer |
-| `{peer_address_changed, OldAddr, NewAddr}` | With `notify_peer_address => true`: the peer is now at `NewAddr`, which may not be validated yet. Sent before the requests that come from there, and again if it goes back |
+| `{peer_address_changed, OldAddr, NewAddr}` | With `notify_peer_address => true`: the peer is now at `NewAddr`, which may not be validated yet. Sent before the requests that arrived with the move, and again if it goes back. An owner past `max_owner_queue` is told once it has caught up |
 | `{streams_available, bidi}` | With `notify_streams_available => true`: a request refused with `stream_limit` would now open. One message per refusal, none after GOAWAY |
 | `{closed, Reason}` | Connection closed, carrying why: `normal` for a local close or a drained GOAWAY, `owner_down` when the owning process went away, `{h3_error, ErrorCode, Phrase}` for a protocol error, `{peer_closed, application, ErrorCode, Phrase}` when the peer closed with an error code (a peer closing with H3_NO_ERROR reads as `normal`), otherwise the reason the QUIC connection reported |
 | `{error, ErrorCode, Phrase}` | Protocol error, sent just before the `closed` that follows it |
