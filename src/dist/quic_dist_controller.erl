@@ -199,7 +199,10 @@
     auth_node = undefined :: node() | undefined,
     %% Server role under verify_peer: the peer's certificate must name
     %% the host part of its dist name.
-    verify_host = false :: boolean()
+    verify_host = false :: boolean(),
+    %% The peer announced a name we did not know, and has not shown the
+    %% cookie yet (quic_dist_auth:admit_name/1)
+    new_name = false :: boolean()
 }).
 
 %%====================================================================
@@ -343,7 +346,12 @@ set_node(Controller, Node) ->
 -spec claim_node(
     Controller :: pid(),
     Claim :: {static, string()} | {dynamic, string()} | malformed
-) -> ok | {error, {auth_identity_mismatch, node(), term()} | {cert_host_mismatch, term()}}.
+) ->
+    ok
+    | {error,
+        {auth_identity_mismatch, node(), term()}
+        | {cert_host_mismatch, term()}
+        | too_many_unknown_names}.
 claim_node(Controller, Claim) ->
     gen_statem:call(Controller, {claim_node, Claim}).
 
@@ -647,16 +655,24 @@ init_state(EventType, Event, State) ->
     handle_common_event(EventType, Event, init_state, State).
 
 %% @private
-%% No atom is made from an unauthenticated name; dist_util names the
-%% peer. A node the auth callback authenticated is held to that name
+%% No atom is made from an unauthenticated name here, but dist_util makes
+%% one before it checks the cookie, so how many it may make is limited. A node the auth callback authenticated is held to that name
 %% alone; otherwise, under verify_peer, to the host its certificate names.
 handle_claim_node(From, Claim, #state{auth_node = undefined, verify_host = true} = State) ->
     case peer_cert_names_host(claimed_host(Claim), State#state.conn) of
         true -> {keep_state, State, [{reply, From, ok}]};
         false -> refuse_cert_host(From, claimed(Claim), State)
     end;
-handle_claim_node(From, _Claim, #state{auth_node = undefined} = State) ->
-    {keep_state, State, [{reply, From, ok}]};
+handle_claim_node(From, Claim, #state{auth_node = undefined, new_name = Counted} = State) ->
+    case Counted orelse quic_dist_auth:admit_name(Claim) of
+        known ->
+            {keep_state, State, [{reply, From, ok}]};
+        refused ->
+            Reply = {error, too_many_unknown_names},
+            {stop_and_reply, normal, [{reply, From, Reply}], State};
+        _New ->
+            {keep_state, State#state{new_name = true}, [{reply, From, ok}]}
+    end;
 handle_claim_node(From, {static, Name}, #state{auth_node = AuthNode} = State) when
     is_list(Name)
 ->
@@ -668,6 +684,13 @@ handle_claim_node(From, {static, Name}, #state{auth_node = AuthNode} = State) wh
     end;
 handle_claim_node(From, Claim, State) ->
     refuse_claim(From, Claim, State).
+
+%% The peer knows the cookie: its name no longer counts.
+cookie_checked(#state{new_name = true} = State) ->
+    ok = quic_dist_auth:name_verified(),
+    State#state{new_name = false};
+cookie_checked(State) ->
+    State.
 
 refuse_claim(From, Claimed, #state{conn = Conn, auth_node = AuthNode} = State) ->
     ?LOG_DEBUG(
@@ -775,8 +798,9 @@ handshaking({call, From}, {recv, Length}, State) ->
             {keep_state, State1#state{recv_waiters = Waiters}}
     end;
 %% Handshake complete notification with DHandle
-handshaking(info, {handshake_complete, Node, DHandle}, State) ->
+handshaking(info, {handshake_complete, Node, DHandle}, State0) ->
     ?LOG_INFO(#{what => handshake_complete, node => Node}, ?QUIC_LOG_META),
+    State = cookie_checked(State0),
 
     %% Set up distribution control machinery
     %% This is required for process-based distribution to work properly
@@ -809,7 +833,7 @@ handshaking(info, {handshake_complete, Node, DHandle}, State) ->
 %% Legacy handshake complete notification (for backward compatibility)
 handshaking(info, {handshake_complete, Node}, State) ->
     ?LOG_WARNING(#{what => handshake_complete_no_dhandle, node => Node}, ?QUIC_LOG_META),
-    State1 = State#state{node = Node},
+    State1 = (cookie_checked(State))#state{node = Node},
     release_handshake_credit(State1),
     {next_state, connected, State1};
 handshaking(EventType, Event, State) ->
