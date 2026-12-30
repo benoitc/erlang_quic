@@ -270,6 +270,11 @@
 %% suites (the only ones negotiated): force a key update before
 %% encrypting 2^23 packets under one key.
 -define(AEAD_CONFIDENTIALITY_LIMIT, 16#800000).
+%% A key update starts before the limit, and the connection closes if the
+%% peer has not confirmed one by the second mark. The room left covers what
+%% goes out between two events, and the close itself.
+-define(KEY_UPDATE_AT, (?AEAD_CONFIDENTIALITY_LIMIT - 16#80000)).
+-define(KEY_CLOSE_AT, (?AEAD_CONFIDENTIALITY_LIMIT - 16#40000)).
 
 -include("quic_connection_state.hrl").
 
@@ -2402,6 +2407,18 @@ connected(info, {path_validation_timeout, _StaleToken}, State) ->
     {keep_state, State};
 connected(info, {path_probe_timeout, Addr, Data}, State) ->
     {keep_state, handle_path_probe_timeout(Addr, Data, State)};
+%% RFC 9001 Section 6.6: the keys are near their limit and the peer has not
+%% confirmed the last key update, so the connection closes.
+connected(cast, aead_limit, State) ->
+    case key_update_overdue(State) of
+        true ->
+            Closed = close_with_error(
+                app, transport, ?QUIC_AEAD_LIMIT_REACHED, 0, <<"confidentiality limit">>, State
+            ),
+            check_state_transition(connected, flush_event(Closed, event));
+        false ->
+            {keep_state, State}
+    end;
 connected(cast, {close, Reason}, State) ->
     emit_qlog_state_change(connected, draining, State),
     State1 = initiate_close(Reason, State),
@@ -4968,7 +4985,7 @@ send_app_packet_now(Payload0, Frames0, State0, Pend, CCState) ->
             true -> Now;
             false -> State#state.last_activity
         end,
-    {NewKeyState, KeyLimit} = count_sealed(State#state.key_state, 1),
+    {NewKeyState, KeyAction} = count_sealed(State#state.key_state, 1),
     {AckTimer, AckCount} = sent_ack_fields(AckFields, State),
     bump_packet_sent(PacketSize, State),
     {PendPayload, PendFrames, PendSize, Coalesce} =
@@ -5006,7 +5023,7 @@ send_app_packet_now(Payload0, Frames0, State0, Pend, CCState) ->
             acked -> note_ack_sent(State1);
             none -> State1
         end,
-    after_sealed(KeyLimit, note_amp_send(Packet, PacketSize, AmpRoom, Hold, State2)).
+    after_sealed(KeyAction, note_amp_send(Packet, PacketSize, AmpRoom, Hold, State2)).
 
 %% An ack-eliciting packet carries the pending ACK when it fits the data
 %% budget (RFC 9000 §13.2.1 lets an ACK ride on any 1-RTT packet), so an
@@ -16089,23 +16106,43 @@ normalize_alpn_list(_) ->
 maybe_force_key_update(#state{key_state = undefined} = State, _N) ->
     State;
 maybe_force_key_update(#state{key_state = KeyState} = State, N) ->
-    {NewKeyState, KeyLimit} = count_sealed(KeyState, N),
-    after_sealed(KeyLimit, State#state{key_state = NewKeyState}).
+    {NewKeyState, KeyAction} = count_sealed(KeyState, N),
+    after_sealed(KeyAction, State#state{key_state = NewKeyState}).
 
-%% The key state with N more packets sealed, and whether that reached the
-%% confidentiality limit with no update in progress.
+%% The key state with N more packets sealed, and what the confidentiality
+%% limit asks for: a key update, or a close when the last update is not
+%% confirmed, so that another is not possible.
 count_sealed(undefined, _N) ->
-    {undefined, false};
-count_sealed(KeyState, N) ->
-    NewCount = KeyState#key_update_state.send_count + N,
-    {
-        KeyState#key_update_state{send_count = NewCount},
-        NewCount >= ?AEAD_CONFIDENTIALITY_LIMIT andalso
-            KeyState#key_update_state.update_state =:= idle
-    }.
+    {undefined, none};
+count_sealed(#key_update_state{send_count = Count, update_state = Update} = KeyState, N) ->
+    NewCount = Count + N,
+    Action =
+        case Update of
+            idle when NewCount >= ?KEY_UPDATE_AT -> update;
+            idle -> none;
+            _ when Count < ?KEY_CLOSE_AT, NewCount >= ?KEY_CLOSE_AT -> close;
+            _ -> none
+        end,
+    {KeyState#key_update_state{send_count = NewCount}, Action}.
 
-after_sealed(true, State) -> initiate_key_update(State);
-after_sealed(false, State) -> State.
+after_sealed(none, State) ->
+    State;
+after_sealed(update, State) ->
+    initiate_key_update(State);
+after_sealed(close, State) ->
+    %% The send path cannot change state: `connected' closes.
+    gen_statem:cast(self(), aead_limit),
+    State.
+
+%% ChaCha20-Poly1305 has no limit that can be reached.
+key_update_overdue(#state{
+    key_state = #key_update_state{
+        send_count = Count, update_state = Update, current_keys = {#crypto_keys{cipher = Cipher}, _}
+    }
+}) ->
+    Update =/= idle andalso Count >= ?KEY_CLOSE_AT andalso Cipher =/= chacha20_poly1305;
+key_update_overdue(_State) ->
+    false.
 
 initiate_key_update(#state{key_state = KeyState} = State) ->
     #key_update_state{
