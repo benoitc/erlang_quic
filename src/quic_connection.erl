@@ -7233,7 +7233,8 @@ unopened_local_violation(StreamId, State) ->
             true -> State#state.next_stream_id_uni;
             false -> State#state.next_stream_id_bidi
         end,
-    case is_locally_initiated(StreamId, State) andalso StreamId >= Next of
+    Unopened = StreamId >= Next orelse lists:member(StreamId, State#state.rejected_stream_ids),
+    case is_locally_initiated(StreamId, State) andalso Unopened of
         true -> {StreamId, <<"frame for an unopened local stream">>};
         false -> none
     end.
@@ -11820,10 +11821,27 @@ maybe_notify_streams_available(Dir, #state{streams_blocked = Blocked, owner = Ow
 %% Whether the peer's stream limit lets us open one more stream in Dir
 %% (RFC 9000 Section 4.6), the check do_open_stream/1 and
 %% do_open_unidirectional_stream/1 make.
-can_open_local_stream(bidi, #state{next_stream_id_bidi = Next, max_streams_bidi_remote = Max} = S) ->
-    (Next - local_stream_pattern(bidi, S)) div 4 < Max;
-can_open_local_stream(uni, #state{next_stream_id_uni = Next, max_streams_uni_remote = Max} = S) ->
-    (Next - local_stream_pattern(uni, S)) div 4 < Max.
+can_open_local_stream(bidi, #state{max_streams_bidi_remote = Max} = S) ->
+    (next_local_stream(bidi, S) - local_stream_pattern(bidi, S)) div 4 < Max;
+can_open_local_stream(uni, #state{max_streams_uni_remote = Max} = S) ->
+    (next_local_stream(uni, S) - local_stream_pattern(uni, S)) div 4 < Max.
+
+%% The ID of the next stream we open. RFC 9001 Section 4.6.2: a rejection
+%% of 0-RTT resets the streams opened in it, so their IDs come first. Any
+%% ID skipped would stay open at the server (RFC 9000 Section 2.1).
+next_local_stream(Dir, #state{rejected_stream_ids = Rejected} = State) ->
+    case [Id || Id <- Rejected, is_unidirectional(Id) =:= (Dir =:= uni)] of
+        [Id | _] -> Id;
+        [] when Dir =:= bidi -> State#state.next_stream_id_bidi;
+        [] -> State#state.next_stream_id_uni
+    end.
+
+local_stream_opened(Id, #state{next_stream_id_bidi = Id} = State) ->
+    State#state{next_stream_id_bidi = Id + 4};
+local_stream_opened(Id, #state{next_stream_id_uni = Id} = State) ->
+    State#state{next_stream_id_uni = Id + 4};
+local_stream_opened(Id, #state{rejected_stream_ids = Rejected} = State) ->
+    State#state{rejected_stream_ids = lists:delete(Id, Rejected)}.
 
 local_stream_pattern(bidi, #state{cfg = #conn_cfg{role = client}}) -> 0;
 local_stream_pattern(bidi, #state{cfg = #conn_cfg{role = server}}) -> 1;
@@ -11832,7 +11850,6 @@ local_stream_pattern(uni, #state{cfg = #conn_cfg{role = server}}) -> 3.
 
 do_open_stream(
     #state{
-        next_stream_id_bidi = NextId,
         max_streams_bidi_remote = Max,
         streams = Streams,
         cfg = #conn_cfg{
@@ -11840,6 +11857,7 @@ do_open_stream(
         }
     } = State
 ) ->
+    NextId = next_local_stream(bidi, State),
     %% RFC 9000 §4.6: Check cumulative stream count against peer's limit.
     LocalPattern =
         case Role of
@@ -11878,8 +11896,7 @@ do_open_stream(
                 recv_buffer = gb_trees:empty(),
                 final_size = undefined
             },
-            NewState = State#state{
-                next_stream_id_bidi = NextId + 4,
+            NewState = (local_stream_opened(NextId, State))#state{
                 streams = maps:put(NextId, StreamState, Streams)
             },
             {ok, NextId, NewState}
@@ -11888,7 +11905,6 @@ do_open_stream(
 %% Open a new unidirectional stream
 do_open_unidirectional_stream(
     #state{
-        next_stream_id_uni = NextId,
         max_streams_uni_remote = Max,
         streams = Streams,
         cfg = #conn_cfg{
@@ -11896,6 +11912,7 @@ do_open_unidirectional_stream(
         }
     } = State
 ) ->
+    NextId = next_local_stream(uni, State),
     %% RFC 9000 §4.6: MAX_STREAMS value of N permits opening streams with IDs
     %% less than 4*N + stream_type_offset. Check against NextId (cumulative count
     %% of streams opened) rather than current map size, since completed streams
@@ -11931,8 +11948,7 @@ do_open_unidirectional_stream(
                 recv_buffer = gb_trees:empty(),
                 final_size = undefined
             },
-            NewState = State#state{
-                next_stream_id_uni = NextId + 4,
+            NewState = (local_stream_opened(NextId, State))#state{
                 streams = maps:put(NextId, StreamState, Streams)
             },
             {ok, NextId, NewState}
@@ -12652,6 +12668,7 @@ reset_zero_rtt_streams(RejectedIds, #state{streams = Streams, owner = Owner} = S
     Owner ! {quic, self(), {early_data_rejected, RejectedIds}},
     State#state{
         streams = NewStreams,
+        rejected_stream_ids = lists:sort(RejectedIds),
         hs = (State#state.hs)#hs{
             zero_rtt_stream_ids = sets:new([{version, 2}]),
             early_data_sent = 0

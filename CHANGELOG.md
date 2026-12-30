@@ -43,6 +43,16 @@ served as before.
   had ended, and the part of the response the client had not received yet
   was lost. It now stays open until the client has acknowledged the
   responses (RFC 9114 Section 5.2).
+- When the server rejected 0-RTT, the rejected streams kept their IDs, and
+  each one cost the connection one of the streams the server allows, for
+  good. The next streams now take these IDs, so an ID named in
+  `early_data_rejected` can come back from the next `quic:open_stream/1`
+  (RFC 9001 Section 4.6.2). Read that message before you open another
+  stream.
+- After a rejection of 0-RTT, an HTTP/3 client did not open its control and
+  QPACK streams again. The server never got its SETTINGS, and requests
+  could fail with `unknown_stream`. The connection also ended when the
+  rejection came while the client was opening those streams.
 - With `reset_stream_at` enabled, out-of-order data still buffered on a
   stream when the peer's RESET_STREAM_AT
   (draft-ietf-quic-reliable-stream-reset-11 Section 4) ended its

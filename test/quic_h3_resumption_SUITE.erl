@@ -24,6 +24,8 @@
 -export([init_per_testcase/2, end_per_testcase/2]).
 -export([
     a_resumed_connection_issues_a_new_ticket/1,
+    requests_work_after_a_rejection/1,
+    a_rejection_at_any_moment/1,
     resumption_with_early_data_on_one_scheduler/1,
     resumption_without_early_data_on_one_scheduler/1
 ]).
@@ -39,6 +41,8 @@ suite() ->
 all() ->
     [
         a_resumed_connection_issues_a_new_ticket,
+        requests_work_after_a_rejection,
+        a_rejection_at_any_moment,
         resumption_with_early_data_on_one_scheduler,
         resumption_without_early_data_on_one_scheduler
     ].
@@ -53,10 +57,18 @@ end_per_suite(Config) ->
 
 init_per_testcase(a_resumed_connection_issues_a_new_ticket, Config) ->
     Config;
+init_per_testcase(requests_work_after_a_rejection, Config) ->
+    Config;
+init_per_testcase(a_rejection_at_any_moment, Config) ->
+    Config;
 init_per_testcase(_Case, Config) ->
     [{schedulers, erlang:system_flag(schedulers_online, 1)} | Config].
 
 end_per_testcase(a_resumed_connection_issues_a_new_ticket, _Config) ->
+    ok;
+end_per_testcase(requests_work_after_a_rejection, _Config) ->
+    ok;
+end_per_testcase(a_rejection_at_any_moment, _Config) ->
     ok;
 end_per_testcase(_Case, Config) ->
     erlang:system_flag(schedulers_online, ?config(schedulers, Config)),
@@ -78,6 +90,59 @@ a_resumed_connection_issues_a_new_ticket(Config) ->
     Result = request_and_ticket(Resumed),
     quic_h3:close(Resumed),
     ?assertMatch({ok, #session_ticket{}}, Result).
+
+%% The control and QPACK streams go with rejected early data (RFC 9001
+%% Section 4.6.2): the client opens them again, with the IDs they had, so
+%% the server gets its SETTINGS (RFC 9114 Section 7.2.4).
+requests_work_after_a_rejection(Config) ->
+    {ok, First} = connect(port(Config), #{}),
+    {ok, Ticket} = request_and_ticket(First),
+    quic_h3:close(First),
+    Test = self(),
+    Handler = fun(Conn, StreamId, _Method, _Path, _Headers) ->
+        Test ! {client_settings, quic_h3:get_peer_settings(Conn)},
+        quic_h3:respond(Conn, StreamId, 200, [], <<"ok">>)
+    end,
+    %% Another server, which knows nothing of the ticket.
+    {ok, Other} = quic_test_h3_server:start(#{handler => Handler}),
+    try
+        {ok, Conn} = connect(maps:get(port, Other), #{session_ticket => Ticket}),
+        %% How much of the early data went out before the rejection varies,
+        %% and with it the streams `early_data_rejected' names. What holds
+        %% is that their IDs are used again: this is the fourth stream.
+        {ok, Uni} = quic_h3:open_uni_stream(Conn, 16#54),
+        ?assertEqual(14, Uni),
+        ?assertMatch({ok, #session_ticket{}}, request_and_ticket(Conn)),
+        receive
+            {client_settings, Settings} -> ?assert(is_map(Settings))
+        after 0 -> ct:fail(no_request)
+        end,
+        quic_h3:close(Conn)
+    after
+        quic_test_h3_server:stop(Other)
+    end.
+
+%% The rejection can come while the client opens those streams, or sends
+%% requests. The request made next is always answered.
+a_rejection_at_any_moment(Config) ->
+    {ok, Other} = quic_test_h3_server:start(#{}),
+    try
+        Results = [
+            begin
+                {ok, First} = connect(port(Config), #{}),
+                {ok, Ticket} = request_and_ticket(First),
+                quic_h3:close(First),
+                {ok, Conn} = connect(maps:get(port, Other), #{session_ticket => Ticket}),
+                Result = request_and_ticket(Conn),
+                quic_h3:close(Conn),
+                element(1, Result)
+            end
+         || _ <- lists:seq(1, ?ROUNDS)
+        ],
+        ?assertEqual([], [R || R <- Results, R =/= ok])
+    after
+        quic_test_h3_server:stop(Other)
+    end.
 
 %% Every round resumes with the ticket the previous connection issued,
 %% sends its request as 0-RTT, and the server accepts it.

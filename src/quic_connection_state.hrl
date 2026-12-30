@@ -536,6 +536,9 @@
     streams = #{} :: #{non_neg_integer() => #stream_state{}},
     next_stream_id_bidi :: non_neg_integer(),
     next_stream_id_uni :: non_neg_integer(),
+    %% Our streams the server never saw, because it rejected the 0-RTT they
+    %% were opened in, lowest first. The next streams we open take their IDs.
+    rejected_stream_ids = [] :: [non_neg_integer()],
     max_streams_bidi_local :: non_neg_integer(),
     max_streams_bidi_remote :: non_neg_integer(),
     max_streams_uni_local :: non_neg_integer(),

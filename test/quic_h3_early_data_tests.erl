@@ -8,6 +8,9 @@
 -module(quic_h3_early_data_tests).
 
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("quic/include/quic.hrl").
+-include_lib("quic/include/quic_qlog.hrl").
+-include_lib("quic/src/quic_connection_state.hrl").
 
 setup() ->
     meck:new(quic, [passthrough]),
@@ -235,3 +238,126 @@ fake_quic_loop() ->
         stop -> ok;
         _ -> fake_quic_loop()
     end.
+
+%%====================================================================
+%% 0-RTT rejected while the critical streams are being opened
+%%====================================================================
+
+%% The client makes seven calls to open its critical streams and send
+%% SETTINGS. The rejection comes before call N, and the connection is up
+%% at once or only after the client has made its calls. Either way there is
+%% one stream of each type in the end, and SETTINGS on the control stream.
+rejection_while_opening_test_() ->
+    [
+        {
+            lists:concat(["before call ", N, ", then ", Then]),
+            {setup, fun setup/0, fun teardown/1, fun() -> rejection_while_opening(N, Then) end}
+        }
+     || N <- lists:seq(1, 8), Then <- [handshaking, connected]
+    ].
+
+rejection_while_opening(N, Then) ->
+    meck:expect(quic, open_unidirectional_stream, fun(QC) ->
+        quic_call(QC, open_unidirectional_stream)
+    end),
+    meck:expect(quic, send_data, fun(QC, Id, Data, Fin) ->
+        quic_call(QC, {send_data, Id, Data, Fin})
+    end),
+    Quic = spawn_link(fun() -> quic_process(N, Then) end),
+    {ok, H3Conn} = start_client_h3(Quic),
+    Quic ! {owner, H3Conn},
+    ok = quic_h3_connection:prime(H3Conn),
+    ?assertMatch({early_data, _}, sys:get_state(H3Conn)),
+    Quic ! connect,
+    ok = quic_call(Quic, sync),
+    ?assertMatch({h3_connecting, _}, sys:get_state(H3Conn)),
+    Sent = quic_call(Quic, sent),
+    Type = fun(T) -> iolist_to_binary(quic_h3_frame:encode_stream_type(T)) end,
+    [Control] = [S || S <- Sent, binary:part(S, 0, 1) =:= Type(control)],
+    ?assert(byte_size(Control) > 1),
+    ?assertEqual(
+        lists:sort([Type(qpack_encoder), Type(qpack_decoder)]), lists:sort(Sent -- [Control])
+    ),
+    %% No ID was left out: the next stream is the fourth.
+    ?assertEqual({ok, 14}, quic_call(Quic, open_unidirectional_stream)),
+    stop_h3(H3Conn, Quic).
+
+quic_call(Quic, Call) ->
+    Ref = make_ref(),
+    Quic ! {call, {self(), Ref}, Call},
+    receive
+        {Ref, Reply} -> Reply
+    after 5000 -> error({no_reply, Call})
+    end.
+
+%% The client's side of a QUIC connection in the handshake, without the
+%% process around it: quic_connection's own state functions answer.
+quic_process(N, Then) ->
+    receive
+        {owner, Owner} -> ok
+    end,
+    S = quic_connection_test_support:zero_rtt_client([0]),
+    quic_loop(#{
+        calls_left => N,
+        'then' => Then,
+        name => handshaking,
+        sent => #{},
+        state => S#state{
+            owner = Owner,
+            streams = #{},
+            next_stream_id_bidi = 0,
+            next_stream_id_uni = 2,
+            max_streams_uni_remote = 100,
+            max_data_remote = 1000000
+        }
+    }).
+
+quic_loop(#{state := S, sent := Sent} = Q) ->
+    receive
+        connect ->
+            #{state := S1} = Q1 = reject(Q),
+            S1#state.owner ! {quic, self(), {connected, #{}}},
+            quic_loop(Q1#{name := connected});
+        {call, From, sync} ->
+            %% The connection process has read `connected' and made its calls.
+            Self = self(),
+            Owner = S#state.owner,
+            spawn_link(fun() ->
+                _ = sys:get_state(Owner),
+                Self ! {synced, From}
+            end),
+            quic_loop(Q);
+        {synced, {Pid, Ref}} ->
+            Pid ! {Ref, ok},
+            quic_loop(Q);
+        {call, {Pid, Ref}, sent} ->
+            Pid ! {Ref, [iolist_to_binary(D) || D <- maps:values(Sent)]},
+            quic_loop(Q);
+        {call, {Pid, Ref}, Call} ->
+            #{state := S1, name := Name} = Q1 = count_call(Q),
+            {keep_state, S2, [{reply, _, Reply}]} = quic_connection:Name({call, Pid}, Call, S1),
+            Pid ! {Ref, Reply},
+            quic_loop(note_sent(Call, Reply, Q1#{state := S2}));
+        stop ->
+            ok
+    end.
+
+count_call(#{calls_left := 1, 'then' := Then} = Q) -> (reject(Q))#{name := Then};
+count_call(#{calls_left := Left} = Q) -> Q#{calls_left := Left - 1}.
+
+%% The server's EncryptedExtensions turned the early data down.
+reject(#{calls_left := 0} = Q) ->
+    Q;
+reject(#{state := #state{hs = HS} = S, sent := Sent} = Q) ->
+    S1 = quic_connection:finalize_zero_rtt_state(S#state{hs = HS#hs{early_data_accepted = false}}),
+    Q#{calls_left := 0, state := S1, sent := maps:with(maps:keys(S1#state.streams), Sent)}.
+
+%% Data for a stream that is gone is dropped once the connection is up.
+note_sent(
+    {send_data, Id, Data, _}, ok, #{state := #state{streams = Streams}, sent := Sent} = Q
+) when
+    is_map_key(Id, Streams)
+->
+    Q#{sent := Sent#{Id => [maps:get(Id, Sent, []), Data]}};
+note_sent(_Call, _Reply, Q) ->
+    Q.

@@ -951,14 +951,14 @@ early_request(From, Headers, Opts, State) ->
 %%====================================================================
 
 early_data(enter, _OldState, State) ->
-    case open_critical_streams(State) of
+    case start_critical_streams(State) of
         {ok, State1} ->
-            case send_settings(State1) of
-                {ok, State2} -> {keep_state, State2};
-                {error, Reason} -> critical_streams_failed(Reason, State1)
-            end;
-        {error, Reason} ->
-            critical_streams_failed(Reason, State)
+            {keep_state, State1};
+        {error, Reason, State1} when Reason =:= not_connected; Reason =:= unknown_stream ->
+            %% 0-RTT was rejected meanwhile. `h3_connecting' opens the rest.
+            {keep_state, State1};
+        {error, Reason, State1} ->
+            critical_streams_failed(Reason, State1)
     end;
 early_data({call, From}, {request, Headers, Opts}, #state{role = client} = State) ->
     case early_data_allowed(Headers, Opts) of
@@ -967,6 +967,12 @@ early_data({call, From}, {request, Headers, Opts}, #state{role = client} = State
     end;
 early_data({call, From}, {request, _Headers, _Opts}, #state{role = server}) ->
     {keep_state_and_data, [{reply, From, {error, server_cannot_request}}]};
+early_data(info, {quic, _QuicConn, Event}, #state{settings_sent = false}) when
+    ?IS_STREAM_EVENT(Event)
+->
+    %% The rejection of 0-RTT took the critical streams with it (RFC 9001
+    %% Section 4.6.2). `h3_connecting' opens them again.
+    {keep_state_and_data, [postpone]};
 early_data(
     info,
     {quic, QuicConn, {stream_data, StreamId, Data, Fin}},
@@ -1139,16 +1145,9 @@ h3_connecting(enter, _OldState, #state{settings_sent = true} = _State) ->
     keep_state_and_data;
 h3_connecting(enter, _OldState, State) ->
     %% Open critical streams and send SETTINGS
-    case open_critical_streams(State) of
-        {ok, State1} ->
-            case send_settings(State1) of
-                {ok, State2} ->
-                    {keep_state, State2};
-                {error, Reason} ->
-                    critical_streams_failed(Reason, State1)
-            end;
-        {error, Reason} ->
-            critical_streams_failed(Reason, State)
+    case start_critical_streams(State) of
+        {ok, State1} -> {keep_state, State1};
+        {error, Reason, State1} -> critical_streams_failed(Reason, State1)
     end;
 h3_connecting(
     info,
@@ -1622,40 +1621,51 @@ handle_quic_down(Reason, #state{owner = Owner} = State0) ->
 %% Internal: Critical Streams
 %%====================================================================
 
-open_critical_streams(#state{quic_conn = QuicConn} = State) ->
-    case open_typed_stream(QuicConn, control) of
-        {ok, ControlStreamId} ->
-            case open_typed_stream(QuicConn, qpack_encoder) of
-                {ok, EncoderStreamId} ->
-                    case open_typed_stream(QuicConn, qpack_decoder) of
-                        {ok, DecoderStreamId} ->
-                            {ok, State#state{
-                                local_control_stream = ControlStreamId,
-                                local_encoder_stream = EncoderStreamId,
-                                local_decoder_stream = DecoderStreamId
-                            }};
-                        {error, _} = Error ->
-                            Error
-                    end;
-                {error, _} = Error ->
-                    Error
+start_critical_streams(State) ->
+    case open_critical_streams(State) of
+        {ok, State1} ->
+            case send_settings(State1) of
+                {ok, _} = Ok -> Ok;
+                {error, Reason} -> {error, Reason, State1}
             end;
-        {error, _} = Error ->
+        Error ->
             Error
     end.
 
+%% Those not open yet: a rejection of 0-RTT takes the ones it was sent on.
+open_critical_streams(State) ->
+    lists:foldl(fun open_critical_stream/2, {ok, State}, [
+        {control, #state.local_control_stream},
+        {qpack_encoder, #state.local_encoder_stream},
+        {qpack_decoder, #state.local_decoder_stream}
+    ]).
+
 %% A unidirectional stream that starts with its type (RFC 9114 Section 6.2).
-open_typed_stream(QuicConn, Type) ->
+open_critical_stream({Type, Field}, {ok, #state{quic_conn = QuicConn} = State0}) when
+    element(Field, State0) =:= undefined
+->
     case quic:open_unidirectional_stream(QuicConn) of
         {ok, StreamId} ->
-            case
-                quic:send_data(QuicConn, StreamId, quic_h3_frame:encode_stream_type(Type), false)
-            of
-                ok -> {ok, StreamId};
-                {error, _} = Error -> Error
+            State = take_early_data_rejection(State0),
+            TypeBin = quic_h3_frame:encode_stream_type(Type),
+            case quic:send_data(QuicConn, StreamId, TypeBin, false) of
+                ok -> {ok, setelement(Field, State, StreamId)};
+                {error, Reason} -> {error, Reason, State}
             end;
-        {error, _} = Error ->
-            Error
+        {error, Reason} ->
+            {error, Reason, State0}
+    end;
+open_critical_stream(_Stream, Result) ->
+    Result.
+
+%% A stream opened after a rejection can have the ID of one it took. The
+%% rejection is then in the mailbox, and has to be read before the ID is
+%% used.
+take_early_data_rejection(#state{quic_conn = QuicConn} = State) ->
+    receive
+        {quic, QuicConn, {early_data_rejected, StreamIds}} ->
+            forward_early_data_rejected(StreamIds, State)
+    after 0 -> State
     end.
 
 %% Streams cannot be opened on a connection that closed under us; its
@@ -1668,6 +1678,9 @@ critical_streams_failed(Reason, #state{quic_conn = QC, quic_ref = Ref} = State) 
         {stop, {error, Reason}}
     end.
 
+send_settings(#state{local_control_stream = undefined} = State) ->
+    %% Rejected with the 0-RTT it was sent in, and not open again yet.
+    {ok, State};
 send_settings(
     #state{
         quic_conn = QuicConn,
@@ -4965,12 +4978,19 @@ validate_outbound_request_headers(Headers, State) ->
         throw:{header_error, Reason} -> {error, Reason}
     end.
 
-send_request_validated({Headers, Marked}, Opts, QuicConn, Encoder, NextId, State) ->
+send_request_validated({Headers, Marked}, Opts, QuicConn, Encoder, NextId, State0) ->
     %% end_stream defaults to true for requests without body (GET, HEAD, etc.)
     EndStream = maps:get(end_stream, Opts, true),
     Flow = maps:get(flow_control, Opts, auto),
     case quic:open_stream(QuicConn) of
         {ok, StreamId} ->
+            State =
+                case State0 of
+                    #state{has_early_keys = true, quic_connected = false} ->
+                        take_early_data_rejection(State0);
+                    _ ->
+                        State0
+                end,
             %% Before HEADERS, so no response byte is credited by delivery.
             ok =
                 case Flow of
@@ -6785,10 +6805,25 @@ forward_session_ticket(T, #state{owner = Owner}) ->
 
 %% Forward an early_data_rejected notification from the QUIC layer to
 %% the H3 owner and drop the affected streams. RFC 9001 Section 4.6.2.
-forward_early_data_rejected(StreamIds, #state{owner = Owner, streams = Streams} = State) ->
-    NewStreams = lists:foldl(fun maps:remove/2, Streams, rejected_ids_list(StreamIds)),
+%% The IDs are given out again, so nothing may be left of these streams.
+forward_early_data_rejected(StreamIds, #state{owner = Owner} = State0) ->
+    Rejected = rejected_ids_list(StreamIds),
+    State = lists:foldl(fun forget_watchers/2, State0, Rejected),
     Owner ! {quic_h3, self(), {early_data_rejected, StreamIds}},
-    State#state{streams = NewStreams}.
+    State1 = State#state{streams = maps:without(Rejected, State#state.streams)},
+    Keep = fun(StreamId) ->
+        case lists:member(StreamId, Rejected) of
+            true -> undefined;
+            false -> StreamId
+        end
+    end,
+    Control = Keep(State#state.local_control_stream),
+    State1#state{
+        settings_sent = State#state.settings_sent andalso Control =/= undefined,
+        local_control_stream = Control,
+        local_encoder_stream = Keep(State#state.local_encoder_stream),
+        local_decoder_stream = Keep(State#state.local_decoder_stream)
+    }.
 
 rejected_ids_list(L) when is_list(L) -> L;
 rejected_ids_list(S) -> sets:to_list(S).

@@ -539,7 +539,8 @@ When resuming with a stored ticket:
 2. Client sends 0-RTT packets (type 0x01) immediately
 3. Server validates PSK and derives matching keys
 4. Server processes early data or rejects it; the client's owner then gets
-   `early_data_rejected` with the streams to retry
+   `early_data_rejected` with the streams to retry, whose IDs the next
+   streams take
 5. Client falls back to 1-RTT if early data rejected
 
 A HelloRetryRequest counts as the rejection, at once (RFC 9001 Section
