@@ -112,6 +112,7 @@
     register_cid/3,
     retire_cid/2,
     address_validated/2,
+    admitted/2,
     has_auth_method/1,
     validate_reset_secret/1,
     validate_lb_config/1,
@@ -219,7 +220,8 @@
     cid_index :: ets:tid(),
     %% The server's connections whose client address is not yet validated,
     %% and the others, one row each: `connections' has a row per
-    %% connection ID
+    %% connection ID. A waiting connection (admitted/2) also has the time
+    %% it started.
     counted :: {Unvalidated :: ets:tid(), Validated :: ets:tid()},
     max_unvalidated = ?DEFAULT_MAX_UNVALIDATED_CONNECTIONS :: non_neg_integer() | infinity,
     tickets_table :: ets:tid(),
@@ -332,6 +334,13 @@ retire_cid(Listener, CID) ->
 -spec address_validated(pid(), pid()) -> ok.
 address_validated(Listener, ConnPid) ->
     gen_server:cast(Listener, {address_validated, ConnPid}).
+
+%% @private With the `replace_waiting' option: the connection is one to
+%% keep. Until then it is waiting, and at `max_connections' the one that
+%% has waited longest gives its place to a new client. Used by quic_dist.
+-spec admitted(pid(), pid()) -> ok.
+admitted(Listener, ConnPid) ->
+    gen_server:cast(Listener, {admitted, ConnPid}).
 
 %%====================================================================
 %% gen_server callbacks
@@ -769,6 +778,9 @@ handle_cast(
     #listener_state{counted = {Unvalidated, ValidatedTab}} = State
 ) ->
     ets:insert(ValidatedTab, ets:take(Unvalidated, ConnPid)),
+    {noreply, State};
+handle_cast({admitted, ConnPid}, #listener_state{counted = {Unvalidated, ValidatedTab}} = State) ->
+    [ets:insert(Tab, {ConnPid}) || Tab <- [Unvalidated, ValidatedTab], ets:member(Tab, ConnPid)],
     {noreply, State};
 handle_cast(_Msg, State) ->
     {noreply, State}.
@@ -1583,26 +1595,46 @@ spawn_with_limit(Validated, OrigDCID, RetrySCID, Packet, DCID, Version, RemoteAd
             ?LOG_DEBUG(#{what => connection_limit_reached}, ?QUIC_LOG_META),
             send_refusal(?QUIC_CONNECTION_REFUSED, Packet, DCID, Version, RemoteAddr, State);
         false ->
+            ok = make_room(State),
             create_connection_unconditional(
                 Validated, OrigDCID, RetrySCID, Packet, DCID, Version, RemoteAddr, State
             )
     end.
 
+%% The rows of the connections not admitted yet, as {Since, ConnPid}.
+-define(WAITING, [{{'$1', '$2'}, [], [{{'$2', '$1'}}]}]).
+
 %% Optional cap on concurrent connections (`max_connections' option,
 %% default `infinity'). A client with a validated address competes only with the other
 %% validated connections, so connections that never validate cannot
 %% hold the cap.
-connection_limit_reached(Validated, #listener_state{
-    counted = {Unvalidated, ValidatedTab}, opts = Opts
-}) ->
+connection_limit_reached(
+    Validated, #listener_state{counted = {Unvalidated, ValidatedTab}, opts = Opts} = State
+) ->
     case maps:get(max_connections, Opts, infinity) of
         infinity ->
             false;
         Max when is_integer(Max), Validated ->
-            ets:info(ValidatedTab, size) >= Max;
+            ets:info(ValidatedTab, size) >= Max andalso not can_make_room(State);
         Max when is_integer(Max) ->
             ets:info(ValidatedTab, size) + ets:info(Unvalidated, size) >= Max
     end.
+
+%% At the limit, the connection that has waited longest gives its place up.
+make_room(#listener_state{counted = {_, ValidatedTab}, opts = Opts} = State) ->
+    %% An atom is greater than any size.
+    Full = ets:info(ValidatedTab, size) >= maps:get(max_connections, Opts, infinity),
+    case Full andalso ets:select(ValidatedTab, ?WAITING) of
+        [_ | _] = Waiting ->
+            {_Since, ConnPid} = lists:min(Waiting),
+            discard_connection(ConnPid, State);
+        _ ->
+            ok
+    end.
+
+can_make_room(#listener_state{counted = {_, ValidatedTab}, opts = Opts}) ->
+    maps:get(replace_waiting, Opts, false) andalso
+        ets:select(ValidatedTab, ?WAITING, 1) =/= '$end_of_table'.
 
 unvalidated_limit_reached(#listener_state{max_unvalidated = infinity}) ->
     false;
@@ -1709,7 +1741,13 @@ create_connection_unconditional(
                     true -> ValidatedTab;
                     false -> Unvalidated
                 end,
-            ets:insert(CountTab, {ConnPid}),
+            ets:insert(
+                CountTab,
+                case maps:get(replace_waiting, Opts, false) of
+                    true -> {ConnPid, erlang:monotonic_time()};
+                    false -> {ConnPid}
+                end
+            ),
 
             %% The handler runs before the connection sees the packet, so
             %% ownership has moved before the handshake can complete.

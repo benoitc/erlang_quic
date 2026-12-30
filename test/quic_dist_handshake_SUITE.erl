@@ -11,6 +11,7 @@
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("quic/include/quic_dist.hrl").
 
 -export([
     all/0,
@@ -23,8 +24,11 @@
 
 -export([
     wrong_cookie_refused/1,
-    atom_cache_flag_rejected/1
+    atom_cache_flag_rejected/1,
+    idle_peers_do_not_keep_a_node_out/1
 ]).
+
+-define(MAX_CONNECTIONS, 4).
 
 %% Run on the peers.
 -export([
@@ -42,7 +46,7 @@ suite() ->
     [{timetrap, {minutes, 3}}].
 
 all() ->
-    [wrong_cookie_refused, atom_cache_flag_rejected].
+    [wrong_cookie_refused, atom_cache_flag_rejected, idle_peers_do_not_keep_a_node_out].
 
 init_per_suite(Config) ->
     CertDir = filename:join(?config(priv_dir, Config), "certs"),
@@ -52,8 +56,16 @@ init_per_suite(Config) ->
 end_per_suite(_Config) ->
     ok.
 
-init_per_testcase(_Case, Config) ->
-    case quic_dist_peer:start("hs", 2, ?config(certs, Config)) of
+init_per_testcase(Case, Config) ->
+    Args =
+        case Case of
+            idle_peers_do_not_keep_a_node_out ->
+                Max = integer_to_list(?MAX_CONNECTIONS),
+                ["-quic", "dist", "[{max_connections," ++ Max ++ "}]"];
+            _ ->
+                []
+        end,
+    case quic_dist_peer:start("hs", 2, ?config(certs, Config), Args) of
         {ok, Peers} -> [{peers, Peers} | Config];
         {error, Reason} -> ct:fail({peer_start_failed, Reason})
     end.
@@ -98,6 +110,29 @@ atom_cache_flag_rejected(Config) ->
         end,
         [{A, TracerA}, {B, TracerB}]
     ).
+
+%% Peers that connect and never start the distribution handshake hold all
+%% the connections B accepts. A gets in all the same, and once it is in,
+%% more of them do not push it out.
+idle_peers_do_not_keep_a_node_out(Config) ->
+    [#{peer := A, node := NodeA}, #{peer := B, node := NodeB, port := Port}] =
+        ?config(peers, Config),
+    {ok, _} = application:ensure_all_started(quic),
+    _ = [idle_peer(Port) || _ <- lists:seq(1, ?MAX_CONNECTIONS)],
+    ?assertEqual(pong, peer:call(A, net_adm, ping, [NodeB], ?CALL_MS)),
+    _ = [idle_peer(Port) || _ <- lists:seq(1, 2 * ?MAX_CONNECTIONS)],
+    timer:sleep(500),
+    ?assertEqual([NodeA], peer:call(B, erlang, nodes, [], ?CALL_MS)),
+    ?assertEqual([NodeB], peer:call(A, erlang, nodes, [], ?CALL_MS)).
+
+idle_peer(Port) ->
+    {ok, Conn} = quic:connect(
+        "127.0.0.1", Port, #{alpn => [?QUIC_DIST_ALPN], verify => false}, self()
+    ),
+    receive
+        {quic, Conn, {connected, _}} -> Conn
+    after 5000 -> ct:fail(idle_peer_refused)
+    end.
 
 ping(_Peer, _Node, 0) ->
     pang;

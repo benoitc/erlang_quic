@@ -509,13 +509,14 @@ dialing_credit_is_released_on_handshake_complete_test() ->
     gen_statem:stop(Ctrl),
     Conn ! stop.
 
-%% The accepting side holds no credit back and has none to release.
-accepting_side_releases_nothing_test() ->
+%% The accepting side holds no credit back. Its connection is told, so that
+%% the listener keeps it at max_connections.
+accepting_side_tells_its_connection_test() ->
     {Conn, Ctrl} = handshaking_controller(),
     _ = conn_events(Conn),
     Ctrl ! {handshake_complete, 'b@host'},
     ?assertEqual(connected, wait_for_state(Ctrl, connected, 40)),
-    ?assertEqual([], [C || {conn_cast, C} <- conn_events(Conn)]),
+    ?assertEqual([release_credit], [C || {conn_cast, C} <- conn_events(Conn)]),
     gen_statem:stop(Ctrl),
     Conn ! stop.
 

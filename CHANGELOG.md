@@ -53,6 +53,12 @@ served as before.
   QPACK streams again. The server never got its SETTINGS, and requests
   could fail with `unknown_stream`. The connection also ended when the
   rejection came while the client was opening those streams.
+- Peers that connected to a distribution listener without going through the
+  distribution handshake could hold all of its `max_connections`, and a
+  node of the cluster was then refused. At the limit, a new connection now
+  takes the place of the one that has waited longest in the handshake.
+  Nodes that are connected keep their place, and other listeners work as
+  before.
 - With `reset_stream_at` enabled, out-of-order data still buffered on a
   stream when the peer's RESET_STREAM_AT
   (draft-ietf-quic-reliable-stream-reset-11 Section 4) ended its

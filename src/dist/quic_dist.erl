@@ -786,6 +786,9 @@ start_quic_server(Name, Port, Config, _ExtraOpts) ->
                 max_udp_payload_size => ?DIST_MAX_UDP_PAYLOAD_SIZE,
                 pmtu_enabled => false,
                 max_connections => Config#quic_dist_config.max_connections,
+                %% A peer that has not passed the cookie check must not
+                %% keep a node of the cluster out.
+                replace_waiting => true,
                 connection_handler => fun(Conn) ->
                     handle_new_connection(Conn, VerifyHost)
                 end

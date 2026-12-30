@@ -65,6 +65,47 @@ gone_pool_listener_leaves_the_count(Stop) ->
         ?assertEqual(ok, wait_counts({0, 0}))
     end).
 
+%% With `replace_waiting' a new client takes the place of the connection
+%% that has waited longest, never that of an admitted one, and is refused
+%% when all are admitted.
+the_longest_waiting_gives_way_test_() ->
+    {timeout, 30, fun() ->
+        with_server(#{replace_waiting => true}, fun(Port) ->
+            Pairs = [connected_pair(Port) || _ <- lists:seq(1, ?MAX)],
+            [{Kept, Admitted}, {Oldest, OldestServer}, {Second, _} | Rest] = Pairs,
+            ok = quic_connection:release_credit(Admitted),
+            _ = sys:get_state(Admitted),
+            {New, NewServer} = connected_pair(Port),
+            ?assertEqual(ok, gone(Oldest)),
+            ?assertNot(lists:member(OldestServer, server_connections())),
+            ?assertEqual(ok, wait_counts({0, ?MAX})),
+            {Newer, NewerServer} = connected_pair(Port),
+            ?assertEqual(ok, gone(Second)),
+            Left = [S || {_, S} <- Rest] ++ [NewServer, NewerServer],
+            [quic_connection:release_credit(S) || S <- Left],
+            [sys:get_state(S) || S <- Left],
+            ?assertMatch({closed, _}, connect(Port, #{})),
+            ?assert(lists:member(Admitted, server_connections())),
+            [quic:close(C, normal) || C <- [Kept, New, Newer | [C || {C, _} <- Rest]]]
+        end)
+    end}.
+
+connected_pair(Port) ->
+    Before = server_connections(),
+    Conn = connected(Port, #{}),
+    [Server] = server_connections() -- Before,
+    {Conn, Server}.
+
+server_connections() ->
+    {ok, Servers} = quic:get_server_connections(?MODULE),
+    Servers.
+
+gone(Conn) ->
+    receive
+        {quic, Conn, {closed, _}} -> ok
+    after 5000 -> still_open
+    end.
+
 with_server(Extra, Fun) ->
     {ok, _} = application:ensure_all_started(quic),
     {Cert, Key} = quic_test_echo_server:cert_and_key(),

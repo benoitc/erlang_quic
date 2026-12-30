@@ -423,7 +423,9 @@ hold_peer_streams(Conn) ->
 %% credit: no MAX_DATA, no MAX_STREAMS, and no MAX_STREAM_DATA for an
 %% `auto' stream. The option's value is the connection window advertised
 %% in the handshake; `max_data' is granted at the release. A release
-%% before the connection is up takes effect when it is. Used by quic_dist.
+%% before the connection is up takes effect when it is. On a server it
+%% tells the listener to keep the connection (quic_listener:admitted/2).
+%% Used by quic_dist.
 -spec release_credit(pid()) -> ok.
 release_credit(Conn) ->
     gen_statem:cast(Conn, release_credit).
@@ -2592,6 +2594,13 @@ handle_common_event(cast, release_credit, _StateName, #state{credit_hold = Hold}
     Hold =/= undefined
 ->
     {keep_state_and_data, postpone};
+handle_common_event(cast, release_credit, _StateName, #state{
+    cfg = #conn_cfg{role = server, listener = Listener}
+}) when
+    is_pid(Listener)
+->
+    ok = quic_listener:admitted(Listener, self()),
+    keep_state_and_data;
 handle_common_event(cast, release_credit, _StateName, _State) ->
     keep_state_and_data;
 handle_common_event(cast, {set_stream_flow_control, StreamId, Mode}, StateName, State) ->

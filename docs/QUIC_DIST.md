@@ -561,7 +561,7 @@ falling back to a default.
 | `max_stream_data_bidi_local` | integer | 524288 | Stream flow control limit, streams we open (bytes) |
 | `max_stream_data_bidi_remote` | integer | 524288 | Stream flow control limit, peer-opened streams (bytes) |
 | `max_stream_data_uni` | integer | 524288 | Stream flow control limit, unidirectional (bytes) |
-| `max_connections` | integer \| `infinity` | 1024 | Connections the distribution listener accepts at once; a positive integer or `infinity`, anything else fails `listen` with `{bad_config, {max_connections, Value}}` |
+| `max_connections` | integer \| `infinity` | 1024 | Connections the distribution listener accepts at once; a positive integer or `infinity`, anything else fails `listen` with `{bad_config, {max_connections, Value}}`. At the limit, a new connection replaces the one that has waited longest in the distribution handshake; connected nodes keep their place |
 
 ### Extension Hooks
 

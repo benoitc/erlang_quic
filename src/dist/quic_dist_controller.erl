@@ -1977,10 +1977,8 @@ over_handshake_bound(StreamId, _Data, Buffers) when
 over_handshake_bound(_StreamId, Data, Buffers) ->
     buffered_bytes(Buffers) + byte_size(Data) > ?QUIC_DIST_HANDSHAKE_BUFFER_MAX.
 
-release_handshake_credit(#state{role = client, conn = Conn}) ->
-    quic_connection:release_credit(Conn);
-release_handshake_credit(_State) ->
-    ok.
+release_handshake_credit(#state{conn = Conn}) ->
+    quic_connection:release_credit(Conn).
 
 before_cookie_check(#state{role = server, cookie_checked = Checked}) -> not Checked;
 before_cookie_check(_State) -> false.
