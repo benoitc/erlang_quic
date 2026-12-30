@@ -30,7 +30,7 @@ page still holds.
 
 **For the maintainer to decide:**
 
-- **`src/h3/quic_h3.erl` counts 496 lines of code of the 500 the lint
+- **`src/h3/quic_h3.erl` counts 499 lines of code of the 500 the lint
   allows** (490 before). The next option added there fails the lint.
   Question 2 below cannot wait for another HTTP/3 change. Primary problem:
   **module organisation**.
@@ -43,9 +43,16 @@ page still holds.
 - `quic_interop_client` waits for a `path_validated` event that is never
   sent. Primary problem: **code complexity**.
 - `docs/HTTP3.md` is 1,572 lines. The split stays proposed.
-- `quic_connection` is 18,948 lines (18,778 before).
+- `quic_connection` is 19,047 lines (18,778 before).
 - The tshark crash of the interop runner came back twice; a new run of the
   case passed (question 4).
+
+**Found by the release audit** and fixed in the same pull request: see Fixed
+in the CHANGELOG. One is left for later:
+
+- A message of a STREAM frame costs the owner a mailbox entry whatever its
+  size (#711). Flow-control credit bounds it, at about 6 million messages
+  with the default windows.
 
 **Specifications:** no RFC in the tables is newly obsoleted or updated, and
 every draft is at the revision the code follows. Errata submitted since

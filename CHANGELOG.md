@@ -19,8 +19,11 @@ All notable changes to this project will be documented in this file.
 ### Changed
 - `max_owner_queue` now also counts for the owner of an HTTP/3 connection.
   While that process has more messages waiting, HTTP/3 datagrams for it are
-  dropped, as QUIC already did for its own owner. Set it in `quic_opts`, or
-  among the options of `quic_h3:accept/2`; `infinity` turns the limit off.
+  dropped, as QUIC already did for its own owner, and so are session tickets,
+  for both. On a server, the client also gets no new streams until the
+  owner given with `owner` has caught up: requests opened and cancelled
+  filled its mailbox. Set the limit in `quic_opts`; `quic_h3:accept/2` takes
+  it too, for datagrams and tickets. `infinity` turns it off.
 
 ### Fixed
 - A client that changed address during the handshake, before its first
@@ -28,16 +31,20 @@ All notable changes to this project will be documented in this file.
   the first address without a limit. The server now closes the connection
   silently, since it has no validated address to go back to (RFC 9000
   Section 9.3.2). The owner gets `{closed, path_validation_failed}`.
+- The limit on what a server sends to an address that is not validated yet
+  was lifted when the client moved on to the server's preferred address
+  before answering (RFC 9000 Sections 8 and 9.6.2).
 - A connection kept encrypting with the same AES-GCM keys past their limit
   when the peer never confirmed a key update. It now closes with
   AEAD_LIMIT_REACHED before it gets there, and starts key updates a little
-  earlier (RFC 9001 Section 6.6).
+  earlier. Packets sent to validate a path now count too (RFC 9001 Section
+  6.6).
 - An Erlang distribution listener with `verify_none` still let a peer that
   does not know the cookie add atoms, one for each new node name it
   announced: OTP makes the atom before it checks the cookie. A node now
   accepts 100,000 such names in its life. After that a node it has never
-  seen cannot connect; known nodes still can, and names of nodes that show
-  the cookie do not count. With `verify_peer` there is no such limit.
+  seen, or one that asks for a dynamic name, cannot connect; known nodes
+  still can, and names of nodes that show the cookie do not count. With `verify_peer` there is no such limit.
 - Crash reports and `sys:get_status/1` could show the stateless reset token
   of a connection ID that was being sent to the peer.
 

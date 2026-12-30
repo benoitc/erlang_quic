@@ -65,6 +65,17 @@
 - [x] Packets sent on the old path do not count for the new path's congestion
   control and RTT (Section 9.4)
 
+Left out, on purpose or as optional:
+
+- An address the client left before it was validated gets no PATH_CHALLENGE
+  (Section 9.3.3): the limit of Section 8 on what it may be sent comes first,
+  and the answer would change nothing.
+- No new address validation token is sent after a migration (a SHOULD of
+  Section 9.3). The client keeps the one from the start of the connection.
+- After a client moved to the preferred address, a newer packet at the old
+  server address is still read, and validated as a move back (Section 9.6.2
+  says it SHOULD be dropped).
+
 ### Connection ID Management
 - [x] Multiple connection IDs
 - [x] NEW_CONNECTION_ID frames
@@ -374,7 +385,7 @@ ok = quic:set_stream_reliable_size(Conn, StreamId, byte_size(Header)).
 - `max_stream_data_bidi_remote` - Stream-level limit for streams the peer opens
 - `max_stream_data_uni` - Stream-level limit for unidirectional streams
 - `max_receive_window` - Largest window the receive limits grow to (default: 8 MiB, minimum: 16 KiB)
-- `max_owner_queue` - Receive and stream credit wait, and DATAGRAMs are dropped, while the owner's mailbox holds more messages than this (default: 1000, or `infinity`). For HTTP/3 it also counts for the owner of the HTTP/3 connection: its datagrams are dropped
+- `max_owner_queue` - Receive and stream credit wait, and DATAGRAMs are dropped, while the owner's mailbox holds more messages than this (default: 1000, or `infinity`). Session tickets are dropped too. For HTTP/3 it also counts for the owner of the HTTP/3 connection, and new streams wait for it
 - `max_datagram_frame_size` - Max datagram size to accept (0 = disabled, default: 0)
 - `datagram_recv_queue_len` - Bounded receive queue for inbound datagrams (default: `infinity`; drops oldest on overflow, tracked via `datagram_stats/1`)
 - `reset_stream_at` - Enable RESET_STREAM_AT extension (default: false)
