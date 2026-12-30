@@ -34,6 +34,9 @@ All notable changes to this project will be documented in this file.
 - A client that changes address during the handshake now gets a
   PATH_CHALLENGE at the address it left too, within the limit there (RFC
   9000 Section 9.3.3). If it answers, that is the address to go back to.
+- A probe from an address the client chose was answered under the connection
+  ID in use when the client had given no spare one. It now goes unanswered
+  until there is one (RFC 9000 Section 9.5).
 - A client that moved to another IP address during the handshake kept the
   congestion window and round-trip time of the first one (RFC 9000 Section
   9.4).

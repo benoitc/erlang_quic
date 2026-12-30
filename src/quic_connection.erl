@@ -2405,7 +2405,8 @@ connected(
     case handle_path_validation_timeout(State1) of
         {keep_state, State2} ->
             State3 = tell_peer_address(State#state.remote_addr, State2),
-            {keep_state, flush_event(State3, event)};
+            %% Going back can retire one ID too many, which closes.
+            check_state_transition(connected, flush_event(State3, event));
         no_validated_address ->
             %% RFC 9000 Section 9.3.2: with no validated address to go
             %% back to, the connection closes silently.
@@ -5918,13 +5919,20 @@ server_recv_pass(Packets, RemoteAddr, Via, #state{remote_addr = Before} = State0
     ),
     release_owner_events(tell_peer_address(Before, Decided)).
 
-do_server_recv_pass(Packets, RemoteAddr, Via, State) ->
+do_server_recv_pass(Packets, RemoteAddr, Via, #state{mig = Mig0} = State) ->
+    Elsewhere = {RemoteAddr, Via} =/= {State#state.remote_addr, current_via(State)},
     State1 = State#state{
+        %% Read by a probe that is answered before the pass is decided.
+        mig =
+            case Elsewhere of
+                true -> Mig0#mig{pass_dcid = pass_dcid(Packets, State)};
+                false -> Mig0
+            end,
         current_packet_source = RemoteAddr,
         current_packet_via = Via,
         has_non_probing_frame = false,
         recv_pass = true,
-        hold_pass_frames = {RemoteAddr, Via} =/= {State#state.remote_addr, current_via(State)}
+        hold_pass_frames = Elsewhere
     },
     TotalSize = lists:sum([byte_size(P) || P <- Packets]),
     NewState = handle_packets_batch(Packets, account_path_recv(RemoteAddr, Via, TotalSize, State1)),
@@ -5956,7 +5964,7 @@ do_server_recv_pass(Packets, RemoteAddr, Via, State) ->
                         note_peer_dcid(RemoteAddr, PassDCID, Changed)
                 end;
             false ->
-                NewState
+                NewState#state{mig = (NewState#state.mig)#mig{pass_dcid = undefined}}
         end,
     send_pass_frames(Decided).
 
@@ -16618,6 +16626,8 @@ retire_path_cid(CID, #state{cid_pool_state = Pool} = State) ->
     case quic_cid:retire_peer(Pool, CID) of
         {ok, Pool1, SeqNum} ->
             send_retire_connection_ids([SeqNum], State#state{cid_pool_state = Pool1});
+        {error, retire_limit_exceeded} ->
+            retire_limit_close(State);
         not_found ->
             State
     end.
@@ -16836,7 +16846,17 @@ keep_probed_path(Path, Others, State) ->
 probe_cid_for(Addr, Via, State) ->
     case Via =:= current_via(State) of
         true ->
-            path_cid_for(Addr, false, State);
+            case path_cid_for(Addr, false, State) of
+                {_, _, undefined} = Current ->
+                    %% No unused CID. The one in use only goes to an address
+                    %% the peer did not choose (RFC 9000 Section 9.5).
+                    case State#state.dcid =/= <<>> andalso changed_its_cid(State) of
+                        true -> {State, none, undefined};
+                        false -> Current
+                    end;
+                Bound ->
+                    Bound
+            end;
         false when State#state.dcid =:= <<>> ->
             %% A zero-length CID goes on every path (RFC 9000 Section 5.1.1).
             {State, <<>>, undefined};
@@ -17141,8 +17161,11 @@ challenge_handshake_peer(
         bytes_sent = 0,
         bytes_received = Size,
         dcid = State#state.dcid,
-        %% Another IP is another path (RFC 9000 Section 9.4).
-        is_nat_rebinding = element(1, NewAddr) =:= element(1, State#state.remote_addr),
+        %% Another IP is another path (RFC 9000 Section 9.4), also when the
+        %% peer changes its port there before it was validated.
+        is_nat_rebinding =
+            element(1, NewAddr) =:= element(1, State#state.remote_addr) andalso
+                same_network_path(Mig#mig.pending_peer_validation),
         deadline = erlang:monotonic_time(millisecond) + path_validation_deadline(State)
     },
     State1 = State#state{
@@ -17167,6 +17190,11 @@ challenge_handshake_peer(
     State#state{remote_addr = NewAddr};
 challenge_handshake_peer(_NewAddr, _Size, _Validated, State) ->
     State.
+
+%% Whether the path being validated differs by its port alone from the one
+%% the estimates are of.
+same_network_path(#path_state{is_nat_rebinding = PortOnly}) -> PortOnly;
+same_network_path(undefined) -> true.
 
 %% The path a peer leaves during the handshake is challenged as well (RFC
 %% 9000 Section 9.3.3), once the peer can answer (rechallenge_pending_path/1).
@@ -17316,6 +17344,10 @@ maybe_handle_address_change(
                         Left, initiate_peer_path_validation(NewAddr, false, DataSize, Forgotten)
                     )
             end;
+        #state{mig = #mig{pending_peer_validation = #path_state{} = Next} = Mig} = Moved ->
+            PortOnly = Next#path_state.is_nat_rebinding andalso same_network_path(Left),
+            Pending = Next#path_state{is_nat_rebinding = PortOnly},
+            keep_left_path(Left, Moved#state{mig = Mig#mig{pending_peer_validation = Pending}});
         Moved ->
             keep_left_path(Left, Moved)
     end;
@@ -17850,7 +17882,9 @@ abandon_peer_validation(#state{mig = Mig} = State) ->
             undefined -> State#state.remote_addr;
             Validated -> Validated
         end,
-    DCID = validated_dcid(Mig, State#state.dcid),
+    DCID = quic_cid:dcid_to_go_back_to(
+        State#state.cid_pool_state, validated_dcid(Mig, State#state.dcid), State#state.dcid
+    ),
     %% Datagrams held under the abandoned path's CID are not sent to the
     %% old address; loss recovery repeats what they carried.
     Held =
@@ -18374,12 +18408,7 @@ add_peer_connection_id(SeqNum, RetirePrior, CID, ResetToken, #state{cid_pool_sta
                 State
             );
         {error, retire_limit_exceeded} ->
-            %% RFC 9000 Section 5.1.2
-            close_with_transport_error(
-                ?QUIC_CONNECTION_ID_LIMIT_ERROR,
-                <<"too many unacknowledged RETIRE_CONNECTION_ID">>,
-                State
-            );
+            retire_limit_close(State);
         {ok, NewPool, ToRetire} ->
             %% RFC 9000 §5.1.2: if the CID we are sending with is among
             %% the retired ones, switch to an active CID BEFORE retiring.
@@ -18391,6 +18420,14 @@ add_peer_connection_id(SeqNum, RetirePrior, CID, ResetToken, #state{cid_pool_sta
             %% The entries go once the peer acknowledges their retirement.
             send_retire_connection_ids(ToRetire, State0)
     end.
+
+%% RFC 9000 Section 5.1.2
+retire_limit_close(State) ->
+    close_with_transport_error(
+        ?QUIC_CONNECTION_ID_LIMIT_ERROR,
+        <<"too many unacknowledged RETIRE_CONNECTION_ID">>,
+        State
+    ).
 
 replace_retired_dcid(#state{cid_pool_state = Pool, dcid = DCID} = State) ->
     case quic_cid:replacement_for_retired_dcid(Pool, DCID) of
