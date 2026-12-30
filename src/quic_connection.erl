@@ -17117,18 +17117,25 @@ challenge_handshake_peer(_NewAddr, _Size, _Validated, State) ->
 
 %% A challenge sent during the handshake may have reached a client that
 %% could not decrypt it yet. Now that it can, the same challenge goes
-%% again, so whichever copy is answered completes the validation.
+%% again, so whichever copy is answered completes the validation. The time
+%% to answer starts here: a lossy handshake can have used up the first.
 rechallenge_pending_path(
     #state{
-        mig = #mig{
-            pending_peer_validation =
-                #path_state{
-                    status = validating, remote_addr = Addr, challenge_data = Data
-                } = Path
-        }
+        mig =
+            #mig{
+                pending_peer_validation =
+                    #path_state{
+                        status = validating, remote_addr = Addr, challenge_data = Data
+                    } = Path0
+            } = Mig
     } = State
 ) ->
-    send_path_challenge(Addr, Data, path_dcid(Path, State), State);
+    Path = Path0#path_state{
+        challenge_count = 1,
+        deadline = erlang:monotonic_time(millisecond) + path_validation_deadline(State)
+    },
+    State1 = State#state{mig = Mig#mig{pending_peer_validation = Path}},
+    start_path_validation_timer(send_path_challenge(Addr, Data, path_dcid(Path, State1), State1));
 rechallenge_pending_path(State) ->
     State.
 
@@ -17189,12 +17196,21 @@ maybe_handle_address_change(
     DataSize,
     #state{mig = #mig{migration_state = validating_peer, validated_addr = none}} = State
 ) ->
-    %% No validated address to go back to: the peer is followed, or it
-    %% stays the one being validated.
+    %% No validated address to go back to, so the newer packet is always
+    %% followed: staying would leave the connection on an address someone
+    %% else may have made up. Without an unused CID the path keeps the
+    %% current one, as it did when the peer first moved, unless the peer
+    %% changed its own (RFC 9000 Section 9.5).
     Pending = (State#state.mig)#mig.pending_peer_validation,
-    case maybe_handle_address_change(NewAddr, DataSize, forget_peer_validation(State)) of
-        #state{mig = #mig{migration_state = idle, validated_addr = none}} -> State;
-        Moved -> retire_abandoned_path_cid(Pending, Moved)
+    Left = forget_peer_validation(State),
+    case maybe_handle_address_change(NewAddr, DataSize, Left) of
+        #state{mig = #mig{migration_state = idle, validated_addr = none}} ->
+            case changed_its_cid(State) of
+                true -> State;
+                false -> initiate_peer_path_validation(NewAddr, false, DataSize, Left)
+            end;
+        Moved ->
+            retire_abandoned_path_cid(Pending, Moved)
     end;
 maybe_handle_address_change(
     NewAddr, DataSize, #state{mig = #mig{migration_state = validating_peer}} = State

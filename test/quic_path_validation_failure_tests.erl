@@ -69,6 +69,24 @@ the_address_left_is_validated_when_the_peer_returns_test() ->
     ?assertMatch(N when is_integer(N), quic_connection:amp_room(S2)),
     ?assertMatch({next_state, draining, _}, expire(S2)).
 
+%% Another IP this time, and the peer has given no CID to spare: a newer
+%% packet still brings the server back from an address someone made up.
+a_newer_packet_ends_a_spurious_move_to_another_ip_test() ->
+    Far = {{127, 0, 0, 9}, 40001},
+    S1 = quic_connection:challenge_handshake_peer(Far, 100, false, state()),
+    S2 = quic_connection:maybe_handle_address_change(?OLD, 200, S1),
+    ?assertEqual(?OLD, S2#state.remote_addr),
+    ?assertEqual(S1#state.dcid, S2#state.dcid),
+    ?assertMatch(
+        #path_state{remote_addr = ?OLD, bytes_received = 200},
+        quic_connection_test_support:pending_peer_path(S2)
+    ),
+    ?assert(quic_connection:amp_room(S2) =< 600),
+    %% And on to a third one.
+    S3 = quic_connection:maybe_handle_address_change(Far, 300, S2),
+    ?assertEqual(Far, S3#state.remote_addr),
+    ?assertMatch({next_state, draining, _}, expire(S3)).
+
 %% The timer of the connection fires after the deadline.
 expire(#state{mig = Mig} = S) ->
     Token = make_ref(),

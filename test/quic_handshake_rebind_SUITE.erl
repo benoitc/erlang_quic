@@ -21,7 +21,8 @@
     completes_after_a_rebind_before_the_first_reply/1,
     challenges_the_new_path/1,
     owner_is_told_before_the_handshake_ends/1,
-    closes_when_no_address_validates/1
+    closes_when_no_address_validates/1,
+    a_lossy_handshake_leaves_time_to_validate/1
 ]).
 
 -define(CONNECT_MS, 15000).
@@ -35,7 +36,8 @@ all() ->
         completes_after_a_rebind_before_the_first_reply,
         challenges_the_new_path,
         owner_is_told_before_the_handshake_ends,
-        closes_when_no_address_validates
+        closes_when_no_address_validates,
+        a_lossy_handshake_leaves_time_to_validate
     ].
 
 init_per_suite(Config) ->
@@ -160,6 +162,19 @@ closes_when_no_address_validates(_Config) ->
     after
         quic_test_echo_server:stop(Server)
     end.
+
+%% The server's replies are lost for longer than a validation may take. The
+%% client can only answer the challenge once its handshake is over, and
+%% gets the whole time from there.
+a_lossy_handshake_leaves_time_to_validate(_Config) ->
+    with_server(fun(Port) ->
+        Until = erlang:monotonic_time(millisecond) + 4000,
+        Lossy = fun(_, _N) -> erlang:monotonic_time(millisecond) < Until end,
+        Conn = connect_through_bridge(Port, #{rebind_at => 2, drop_in => Lossy}),
+        connected_within(Conn, 2 * ?CONNECT_MS),
+        echo_roundtrip(Conn),
+        quic:close(Conn, normal)
+    end).
 
 %%====================================================================
 %% Harness
