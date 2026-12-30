@@ -146,7 +146,7 @@ count_name() ->
     case atomics:add_get(Ref, 1, 1) of
         N when N =< ?MAX_UNKNOWN_NAMES ->
             new;
-        N ->
+        _ ->
             ok = atomics:sub(Ref, 1, 1),
             %% Said once: a peer decides how often it is refused.
             atomics:exchange(Ref, 2, 1) =:= 0 andalso

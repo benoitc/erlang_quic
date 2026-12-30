@@ -377,6 +377,7 @@ close(_) ->
 %% Once boot completes and the quic application starts normally, it will
 %% detect and adopt these early boot resources.
 ensure_quic_started() ->
+    ok = quic_dist_auth:count_names(),
     case whereis(quic_sup) of
         Pid when is_pid(Pid) ->
             %% quic application is already running, nothing to do
@@ -397,7 +398,6 @@ ensure_quic_minimal() ->
         {module, crypto} ->
             %% Create discovery ETS table if it doesn't exist
             ensure_discovery_table(),
-            ok = quic_dist_auth:count_names(),
             %% Keep secrets out of crash reports before the app starts.
             ok = quic_redact:install_log_filter(),
             %% Mark that we're in early boot mode
