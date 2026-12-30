@@ -48,6 +48,28 @@ chacha20_has_no_limit_to_reach_test() ->
     S = seal_until_told(with_count(?LIMIT - 16#48000, initiated, chacha20_poly1305)),
     ?assertMatch({keep_state, _}, quic_connection:connected(cast, aead_limit, S)).
 
+%% Packets sent to a path of their own use the same keys.
+path_packets_count_test() ->
+    #state{hs = Hs} = S = with_count(10, idle, aes_128_gcm),
+    S0 = S#state{hs = Hs#hs{address_validated = true}},
+    Addr = {{127, 0, 0, 1}, 9},
+    S1 = quic_connection:send_path_frames(
+        Addr, undefined, <<"peer-cid">>, [{path_response, <<1:64>>}], S0
+    ),
+    ?assertEqual(11, count(S1)),
+    S2 = quic_connection:send_path_challenge(Addr, <<2:64>>, <<"peer-cid">>, S1),
+    ?assertEqual(12, count(S2)).
+
+%% RFC 9001 Section 6.1: no key update before the handshake is confirmed,
+%% so without that the limit closes.
+unconfirmed_handshake_closes_test() ->
+    S0 = (with_count(?LIMIT - 16#78000, idle, aes_128_gcm))#state{loss_state = quic_loss:new()},
+    S1 = seal(64, S0),
+    ?assertEqual(idle, update_state(S1)),
+    S2 = seal_until_told(S1),
+    ?assert(count(S2) < ?LIMIT),
+    ?assertMatch({next_state, draining, _}, quic_connection:connected(cast, aead_limit, S2)).
+
 %%====================================================================
 %% Helpers
 %%====================================================================

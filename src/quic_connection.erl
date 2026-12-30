@@ -16133,8 +16133,16 @@ count_sealed(#key_update_state{send_count = Count, update_state = Update} = KeyS
 
 after_sealed(none, State) ->
     State;
-after_sealed(update, State) ->
-    initiate_key_update(State);
+after_sealed(update, #state{loss_state = LossState, key_state = KeyState} = State) ->
+    case LossState =:= undefined orelse quic_loss:handshake_confirmed(LossState) of
+        true ->
+            initiate_key_update(State);
+        false when KeyState#key_update_state.send_count >= ?KEY_CLOSE_AT ->
+            after_sealed(close, State);
+        false ->
+            %% No update before that (RFC 9001 Section 6.1).
+            State
+    end;
 after_sealed(close, State) ->
     %% The send path cannot change state: `connected' closes.
     gen_statem:cast(self(), aead_limit),
@@ -16142,11 +16150,13 @@ after_sealed(close, State) ->
 
 %% ChaCha20-Poly1305 has no limit that can be reached.
 key_update_overdue(#state{
+    loss_state = LossState,
     key_state = #key_update_state{
         send_count = Count, update_state = Update, current_keys = {#crypto_keys{cipher = Cipher}, _}
     }
 }) ->
-    Update =/= idle andalso Count >= ?KEY_CLOSE_AT andalso Cipher =/= chacha20_poly1305;
+    Count >= ?KEY_CLOSE_AT andalso Cipher =/= chacha20_poly1305 andalso
+        (Update =/= idle orelse not quic_loss:handshake_confirmed(LossState));
 key_update_overdue(_State) ->
     false.
 
@@ -16648,7 +16658,7 @@ send_path_challenge(
                     State2 = note_short_challenge(ChallengeData, PacketSize, State1),
                     %% Increment packet number
                     NewPnApp = PNSpace#pn_space{next_pn = PN + 1},
-                    State2#state{pn_app = NewPnApp};
+                    maybe_force_key_update(State2#state{pn_app = NewPnApp}, 1);
                 _ ->
                     State
             end;
@@ -16856,7 +16866,9 @@ send_path_frames(
                         )
                     ),
                     Meta = {app, PN, PacketSize, Frames, true, InFlight},
-                    register_now(Meta, erlang:monotonic_time(millisecond), State1);
+                    maybe_force_key_update(
+                        register_now(Meta, erlang:monotonic_time(millisecond), State1), 1
+                    );
                 %% Over the unvalidated-address limit: not sent, like a
                 %% failed send; the peer's next probe is answered.
                 false ->
