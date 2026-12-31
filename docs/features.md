@@ -71,7 +71,8 @@ Not followed, on purpose:
 - When only the client's port changed, or the client has no spare connection
   ID to offer, the address it left is challenged under the ID in use (Section
   9.3.3), so both addresses see the same ID (Section 9.5). The same happens when
-  the server goes back to that address and the client left it a single ID.
+  the client left the server a single ID, and the server goes back to the
+  earlier address or on to the preferred one.
 - A client that changes address before its hello has fully arrived is not
   asked at the first one (Section 9.3.3): there are no keys yet for a
   challenge, and nothing is sent to that address any more.

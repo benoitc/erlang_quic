@@ -34,10 +34,10 @@ All notable changes to this project will be documented in this file.
   moved to an address it had probed was given it a second time, and the rest
   of a long certificate chain went to the address the client had just left.
   It now counts only what each address sent (RFC 9000 Section 8).
-- A client whose port changed during the handshake with a server that has a
-  long certificate chain could wait until the handshake timed out: the server
-  used what it may send to the new address for a path challenge the client
-  could not read yet. The challenge now waits for the end of the handshake.
+- During the handshake, a server used part of what it may send to a client's
+  new address for a path challenge the client could not read yet. When there
+  is no room for both, the handshake now goes first and the challenge follows,
+  so more handshakes during which the client's port changes complete.
 - A client on its way to the preferred address that changed its port before
   it answered there cost the server a connection ID each time, until none was
   left for another move.
@@ -48,10 +48,19 @@ All notable changes to this project will be documented in this file.
   no longer accepted: a returning client is treated as one without a token.
   Upgrade servers that share a `reset_secret` together.
 - When the peer replaced a connection ID, packets that validate or probe
-  another address could still go out under the old one, and so could data
-  after going back to the earlier address or following the client to one it
-  had probed. They now take a new one, or wait until the peer gives one (RFC
-  9000 Section 5.1.2).
+  another address could still go out under the old one, and so could data:
+  after going back to the earlier address, after following the client to one
+  it had probed or answered from late, or when it had waited for the limit on
+  a new address. The old ID could even come back after the peer acknowledged
+  that it was retired. They now take a new one, or wait until the peer gives
+  one (RFC 9000 Section 5.1.2).
+- A client moved to the server's preferred address under the connection ID
+  that came with it, even if the server had retired that ID since (RFC 9000
+  Section 5.1.2).
+- A path challenge from a client at the preferred address was not answered
+  while the server was validating that address and had no spare connection ID
+  (RFC 9000 Sections 8.2.2 and 9.6.2). What a server sent on one of its
+  sockets also counted for the same client address on the other.
 - The answer to a path challenge was not padded during the handshake, and
   went to the current address instead of the one that asked (RFC 9000 Section
   8.2.2).
@@ -67,6 +76,14 @@ All notable changes to this project will be documented in this file.
 - With `socket_backend => socket` on macOS and FreeBSD, the server started
   but no client could connect. It now uses `gen_udp` there and logs a
   warning.
+
+### Known issues
+- When a server's certificate chain is about 3 KB or longer and the
+  client's port changes during the handshake, the handshake can time out. The
+  server may send the new address only three times the little the client sends
+  from there (RFC 9000 Section 8). With a very long chain this happens more
+  often than in 3.6.1, which sent more than that limit. The client can
+  connect again.
 
 ## [3.6.1] - 2026-12-31
 

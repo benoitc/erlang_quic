@@ -452,7 +452,13 @@ When a client's packets come from another address, the server:
    only the port changed (Section 9.4)
 
 A client moving to the preferred address is the exception: the server answers
-from the original one until the new path is validated (Section 9.6.2). What is
+from the original one until the new path is validated (Section 9.6.2). A
+challenge from the client there is answered as part of that path, under its
+connection ID and within its limit. After a move during the handshake, the
+challenge goes out at once only if that leaves room for the handshake, and
+again when the handshake is complete, since the client cannot be sure to read
+it before. If none of the client's addresses validates, the connection closes
+with `path_validation_failed`. What is
 not followed on purpose is listed under Connection Migration in
 [features.md](features.md).
 

@@ -18931,7 +18931,7 @@ generate_stateless_reset_token(CID, #state{cfg = #conn_cfg{stateless_reset_secre
     quic_cid:generate_reset_token(CID, Secret).
 
 %% RFC 9000 §8.1.3 server-side issuance. A NEW_TOKEN frame binds the
-%% client's current source address to an HMAC-signed envelope so the
+%% client's current source address to an encrypted envelope so the
 %% client can skip the retry round-trip on a future connection.
 %% Requires a token secret; reuses the same listener-wide secret as
 %% stateless reset to avoid spawning a second knob. Only emitted on
@@ -18960,7 +18960,7 @@ maybe_send_new_token(
 %% RFC 9000 §8.1: validate the Token field a client placed in its
 %% Initial. Returns a `validated | {error, Reason} | no_token'
 %% judgement. Clients and tokenless Initials skip; for servers with
-%% a token secret the HMAC + address + freshness (+ ODCID on retry
+%% a token secret the seal + address + freshness (+ ODCID on retry
 %% tokens) are all checked. This is currently advisory — the listener
 %% doesn't yet retry, so validation outcomes only surface in logs.
 maybe_validate_initial_token(<<>>, _State) ->

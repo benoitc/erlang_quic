@@ -175,6 +175,8 @@ It runs in the listener process, once per datagram, so it has to return quickly 
 | `preferred_ipv4` | tuple | - | Preferred IPv4 address for migration |
 | `preferred_ipv6` | tuple | - | Preferred IPv6 address for migration |
 | `lb_config` | map | - | QUIC-LB configuration (draft-ietf-quic-load-balancers-22) |
+| `socket_backend` | `gen_udp` or `socket` | `gen_udp` | How the listener reads and sends datagrams. `socket` is for Linux: it receives and sends in batches, and a server on all the addresses of a host answers from the one the client used. If the system does not tell that address, a `local_address_unavailable` warning is logged. On macOS and FreeBSD you get `gen_udp` and a `socket_backend_unavailable` warning |
+| `reset_secret` | binary of 32 bytes or more | random | Key of the stateless reset tokens and of the address validation tokens. Give servers behind one address the same value, so that each accepts the tokens of the others, and keep it across restarts |
 | `server_send_batching` | boolean | true | Per-connection send batching over the shared listener socket. On Linux + `socket_backend => socket` with UDP_SEGMENT, coalesces outgoing packets into GSO super-datagrams; no-op on macOS / gen_udp. Set to `false` to fall back to direct `gen_udp:send/4`. |
 
 ## Observability
@@ -421,7 +423,8 @@ receive
     {quic, ConnRef, {datagram, Data}} ->
         handle_datagram(ConnRef, Data);
 
-    %% Connection closed
+    %% Connection closed. `path_validation_failed' when the client changed
+    %% address during the handshake and answered from none
     {quic, ConnRef, {closed, Reason}} ->
         handle_closed(ConnRef, Reason)
 end.
