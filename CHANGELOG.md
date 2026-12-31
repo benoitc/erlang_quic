@@ -105,7 +105,6 @@ All notable changes to this project will be documented in this file.
   the way to a preferred address. They are not new, and are listed under
   Connection Migration in `docs/features.md`. A later release will fix them.
 
-||||||| 36567006
 ## [3.6.0] - 2026-12-30
 
 ### Added
