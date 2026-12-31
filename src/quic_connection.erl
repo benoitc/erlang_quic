@@ -4162,19 +4162,23 @@ enqueue_hs(Space, Payload, Frames, State) ->
 
 %% Rebuild and resend what a gate refused, in order.
 -spec drain_pending_hs(#state{}) -> #state{}.
-drain_pending_hs(
-    #state{
-        cfg = #conn_cfg{role = server},
-        hs = #hs{tls_state = TlsState},
-        current_packet_source = {_, _} = Source,
-        remote_addr = Addr
-    } = State
-) when TlsState =/= ?TLS_HANDSHAKE_COMPLETE, Source =/= Addr ->
-    %% The packet being read may move the client: what is held goes out once
-    %% that is decided (peer_decided/1).
-    State;
-drain_pending_hs(#state{} = State) ->
-    lists:foldl(fun drain_space/2, State, [initial, handshake]).
+drain_pending_hs(State) ->
+    case peer_undecided(State) of
+        true -> State;
+        false -> lists:foldl(fun drain_space/2, State, [initial, handshake])
+    end.
+
+%% The handshake packet being read may move the client: what is held goes out
+%% once that is decided (peer_decided/1).
+peer_undecided(#state{
+    cfg = #conn_cfg{role = server},
+    hs = #hs{tls_state = TlsState},
+    current_packet_source = {_, _} = Source,
+    remote_addr = Addr
+}) ->
+    TlsState =/= ?TLS_HANDSHAKE_COMPLETE andalso Source =/= Addr;
+peer_undecided(_State) ->
+    false.
 
 drain_space(Space, #state{hs = #hs{pending_hs = Pending}} = State) ->
     Queued = maps:get(Space, Pending, queue:new()),
@@ -8365,12 +8369,17 @@ note_handshake_ack(_Level, State) ->
 retransmit_lost_handshake(_Level, [], State) ->
     State;
 retransmit_lost_handshake(Level, LostPackets, State) ->
+    Resend =
+        case peer_undecided(State) of
+            true -> fun(Frame, S) -> enqueue_hs(Level, quic_frame:encode(Frame), [Frame], S) end;
+            false -> fun(Frame, S) -> send_at_level(Level, Frame, S) end
+        end,
     lists:foldl(
         fun(#sent_packet{frames = Frames}, Acc) ->
             lists:foldl(
                 fun
                     ({crypto, _Off, _Data} = Frame, Acc1) ->
-                        send_at_level(Level, Frame, Acc1);
+                        Resend(Frame, Acc1);
                     (_Other, Acc1) ->
                         Acc1
                 end,
@@ -9168,7 +9177,7 @@ process_tls_message(
                     %% The server's handshake is confirmed once complete
                     %% (RFC 9001 §4.1.2); tell the client.
                     State2 = send_handshake_done(confirm_handshake(State1)),
-                    State3 = rechallenge_pending_path(State2),
+                    State3 = challenge_after_handshake(State2),
 
                     %% Send NewSessionTicket to enable session resumption
                     send_new_session_ticket(State3);
@@ -17234,17 +17243,14 @@ open_datagram_cost(_State) ->
 
 %% RFC 9000 Section 9: a peer that moves before the handshake is
 %% confirmed is validated, which takes a 1-RTT PATH_CHALLENGE. It is sent
-%% once the handshake is complete (rechallenge_pending_path/1): the client
+%% once the handshake is complete (challenge_after_handshake/1): the client
 %% cannot read it before, and it would take the room the handshake needs. The
 %% client has no other CID yet, so the path keeps the current one.
 %% Validated says whether the address the peer left was validated.
 challenge_handshake_peer(NewAddr, Size, Validated, #state{app_keys = {_, _}} = State0) ->
     {Carried, State} = take_probed_path(NewAddr, Size, State0),
     Mig = State#state.mig,
-    ChallengeData = crypto:strong_rand_bytes(8),
     Path = Carried#path_state{
-        challenge_data = ChallengeData,
-        challenge_count = 1,
         bytes_sent = Carried#path_state.bytes_sent + open_datagram_cost(State),
         dcid = State#state.dcid,
         %% Another IP is another path (RFC 9000 Section 9.4), also when the
@@ -17267,14 +17273,10 @@ challenge_handshake_peer(NewAddr, Size, Validated, #state{app_keys = {_, _}} = S
         }
     },
     State2 = left_in_handshake(Validated, Size, State, State1),
-    start_path_validation_timer(
-        case State2#state.hs of
-            #hs{tls_state = ?TLS_HANDSHAKE_COMPLETE} ->
-                send_path_challenge(NewAddr, ChallengeData, State2#state.dcid, State2);
-            _ ->
-                State2
-        end
-    );
+    case State2#state.hs of
+        #hs{tls_state = ?TLS_HANDSHAKE_COMPLETE} -> challenge_pending_path(State2);
+        _ -> State2
+    end;
 challenge_handshake_peer(
     NewAddr, _Size, _Validated, #state{hs = #hs{address_validated = false}} = State
 ) ->
@@ -17342,7 +17344,7 @@ same_network_path(#path_state{is_nat_rebinding = PortOnly}) -> PortOnly;
 same_network_path(undefined) -> true.
 
 %% The path a peer leaves during the handshake is challenged as well (RFC
-%% 9000 Section 9.3.3), once the peer can answer (rechallenge_pending_path/1).
+%% 9000 Section 9.3.3), once the peer can answer (challenge_after_handshake/1).
 left_in_handshake(Validated, Size, Before, #state{mig = Mig} = State) ->
     #state{remote_addr = Addr, dcid = DCID, hs = Hs, mig = MigBefore} = Before,
     case MigBefore of
@@ -17368,9 +17370,9 @@ keep_left_path(#path_state{remote_addr = Addr, via = Via} = Left, State) ->
     Others = [P || P <- alt_paths(State), not is_path(Addr, Via, P)],
     keep_probed_path(Left, Others, State).
 
-%% Challenge a path left in the handshake, as far as its limit allows: a
+%% Challenge the paths left in the handshake, as far as their limits allow: a
 %% short challenge is followed by a full one once it is answered.
-challenge_left_path(State) ->
+challenge_left_paths(State) ->
     Unasked = fun
         (#path_state{dcid = undefined}) ->
             false;
@@ -17379,41 +17381,49 @@ challenge_left_path(State) ->
         (_) ->
             false
     end,
-    case lists:partition(Unasked, alt_paths(State)) of
-        {[#path_state{remote_addr = Addr, via = Via} = Left0 | Rest], Others} ->
-            case challenge_within(path_room(Addr, Via, State), Left0) of
-                {_, []} ->
-                    State;
-                {Left, Frames} ->
-                    State1 = with_alt_path(Left, Rest ++ Others, State),
-                    send_path_frames(Addr, Via, path_dcid(Left, State1), Frames, State1)
-            end;
-        {[], _} ->
-            State
+    lists:foldl(fun challenge_left_path/2, State, lists:filter(Unasked, alt_paths(State))).
+
+challenge_left_path(#path_state{remote_addr = Addr, via = Via} = Left0, State) ->
+    case challenge_within(path_room(Addr, Via, State), Left0) of
+        {_, []} ->
+            State;
+        {Left, Frames} ->
+            Paths = [
+                case is_path(Addr, Via, P) of
+                    true -> Left;
+                    false -> P
+                end
+             || P <- alt_paths(State)
+            ],
+            State1 = State#state{mig = (State#state.mig)#mig{alt_paths = Paths}},
+            send_path_frames(Addr, Via, path_dcid(Left, State1), Frames, State1)
     end.
 
 %% The handshake is complete, so the client can read a challenge now. The
 %% time to answer starts here.
-rechallenge_pending_path(
+challenge_after_handshake(
     #state{
         mig =
             #mig{
-                pending_peer_validation =
-                    #path_state{
-                        status = validating, remote_addr = Addr, challenge_data = Data
-                    } = Path0
-            } = Mig
+                pending_peer_validation = #path_state{status = validating}
+            }
     } = State
 ) ->
+    challenge_pending_path(State);
+challenge_after_handshake(State) ->
+    State.
+
+challenge_pending_path(#state{mig = Mig} = State) ->
+    #mig{pending_peer_validation = #path_state{remote_addr = Addr} = Path0} = Mig,
+    Data = crypto:strong_rand_bytes(8),
     Path = Path0#path_state{
+        challenge_data = Data,
         challenge_count = 1,
         deadline = erlang:monotonic_time(millisecond) + path_validation_deadline(State)
     },
     State1 = State#state{mig = Mig#mig{pending_peer_validation = Path}},
     State2 = send_path_challenge(Addr, Data, path_dcid(Path, State1), State1),
-    start_path_validation_timer(challenge_left_path(probe_old_path(State2)));
-rechallenge_pending_path(State) ->
-    State.
+    start_path_validation_timer(challenge_left_paths(probe_old_path(State2))).
 
 largest_received(#state{hs = #hs{pn_initial = I, pn_handshake = H}, pn_app = A}) ->
     {I#pn_space.largest_recv, H#pn_space.largest_recv, A#pn_space.largest_recv}.

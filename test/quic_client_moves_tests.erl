@@ -192,7 +192,7 @@ an_address_probed_as_the_client_moves_there_has_one_path_test() ->
         %% The client cannot read a challenge until its handshake is complete.
         ?assertEqual([], received(Sock)),
         Hs = S1#state.hs,
-        _ = quic_connection:rechallenge_pending_path(
+        _ = quic_connection:challenge_after_handshake(
             S1#state{hs = Hs#hs{tls_state = handshake_complete}}
         ),
         ?assertMatch([_ | _], received(Sock)),
@@ -342,6 +342,45 @@ a_held_flight_waits_for_the_address_test() ->
     S2 = quic_connection:drain_pending_hs(quic_connection:peer_decided(S1)),
     ?assertNotEqual(Held, maps:get(initial, (S2#state.hs)#hs.pending_hs, none)).
 
+%% Nor is what was lost sent again to the old address meanwhile.
+a_lost_packet_waits_for_the_address_test() ->
+    with_socket(fun(Addr, Sock) ->
+        S0 = unvalidated((server(2, 0))#state{remote_addr = Addr}),
+        Hs = S0#state.hs,
+        S1 = S0#state{
+            hs = Hs#hs{address_validated = true}, current_packet_source = ?OTHER_IP
+        },
+        Lost = #sent_packet{
+            pn = 0,
+            time_sent = 0,
+            ack_eliciting = true,
+            in_flight = true,
+            size = 100,
+            frames = [{crypto, 0, <<0:800>>}]
+        },
+        S2 = quic_connection:retransmit_lost_handshake(handshake, [Lost], S1),
+        ?assertEqual([], received(Sock)),
+        ?assertEqual(1, queue:len(maps:get(handshake, (S2#state.hs)#hs.pending_hs)))
+    end).
+
+%% The client moved twice before its handshake was complete. Both addresses
+%% it left are challenged once it can answer (Section 9.3.3).
+every_address_left_in_the_handshake_is_challenged_test() ->
+    with_socket(fun(First, Sock1) ->
+        with_socket(fun(Second, Sock2) ->
+            S0 = unvalidated((server(2, 0))#state{remote_addr = First}),
+            S1 = S0#state{hs = (S0#state.hs)#hs{amp_rx = 2400}},
+            S2 = follow(?OTHER_IP, 1300, follow(Second, 1300, S1)),
+            ?assertEqual({[], []}, {received(Sock1), received(Sock2)}),
+            Hs = S2#state.hs,
+            _ = quic_connection:challenge_after_handshake(
+                S2#state{hs = Hs#hs{address_validated = true, tls_state = handshake_complete}}
+            ),
+            ?assertMatch([_ | _], received(Sock1)),
+            ?assertMatch([_ | _], received(Sock2))
+        end)
+    end).
+
 %% The client probed from its validated address while it was being validated
 %% at another: back there, no entry limits it.
 going_back_leaves_no_limit_on_the_validated_address_test() ->
@@ -455,7 +494,8 @@ move(Addr, Size, State) -> quic_connection:maybe_handle_address_change(Addr, Siz
 
 %% A newer Initial of Size bytes comes from Addr during the handshake.
 follow(Addr, Size, #state{hs = #hs{pn_initial = PN} = Hs} = Before) ->
-    After = Before#state{hs = Hs#hs{pn_initial = PN#pn_space{largest_recv = 9}}},
+    Next = [N + 1 || N <- [PN#pn_space.largest_recv], is_integer(N)] ++ [9],
+    After = Before#state{hs = Hs#hs{pn_initial = PN#pn_space{largest_recv = hd(Next)}}},
     quic_connection:follow_handshake_peer(Addr, Size, Before, After).
 
 retired(#state{cid_pool_state = Pool}) ->

@@ -77,7 +77,7 @@ the_address_left_in_the_handshake_is_challenged_test() ->
             ?SPOOFED, 100, true, (validated(state()))#state{remote_addr = Old}
         ),
         ?assertEqual({error, timeout}, gen_udp:recv(Sock, 0, 20)),
-        _ = quic_connection:rechallenge_pending_path(S1),
+        _ = quic_connection:challenge_after_handshake(S1),
         {ok, {_, _, Challenge}} = gen_udp:recv(Sock, 0, 1000),
         ?assert(byte_size(Challenge) >= 1200)
     end).
@@ -273,7 +273,7 @@ probes_from_the_address_left_stay_within_its_limit_test() ->
 %% handshake is over.
 left_unvalidated(Old, Rx, Tx) ->
     #state{hs = Hs} = S = validated(state()),
-    quic_connection:rechallenge_pending_path(
+    quic_connection:challenge_after_handshake(
         quic_connection:challenge_handshake_peer(?SPOOFED, 100, false, S#state{
             remote_addr = Old, hs = Hs#hs{amp_rx = Rx + 100, amp_tx = Tx}
         })

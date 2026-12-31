@@ -81,16 +81,17 @@ challenges_the_new_path(_Config) ->
         Conn = connect_through_bridge(Port, #{rebind_at => 2, drop_in => Record}, Self),
         connected_within(Conn, ?CONNECT_MS),
         echo_roundtrip(Conn),
-        First =
-            receive
-                {new_path_datagram, D} -> D
-            after 0 -> ct:fail("nothing on the new path")
-            end,
-        ?assertMatch(<<0:1, 1:1, _/bitstring>>, First),
         {_, #state{app_keys = {ClientKeys, ServerKeys}, dcid = DCID, cfg = #conn_cfg{scid = SCID}}} =
             sys:get_state(Conn),
-        {path_challenge, Challenge} =
-            lists:keyfind(path_challenge, 1, short_frames(ServerKeys, SCID, First)),
+        %% The handshake goes first: the client cannot read a challenge
+        %% before it is complete.
+        NewPath = recorded(new_path_datagram),
+        ?assertMatch([<<1:1, _/bitstring>> | _], NewPath),
+        [Challenge | _] = [
+            C
+         || <<0:1, 1:1, _/bitstring>> = D <- NewPath,
+            {path_challenge, C} <- short_frames(ServerKeys, SCID, D)
+        ],
         Responses = [
             R
          || D <- recorded(client_datagram),
