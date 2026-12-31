@@ -377,6 +377,7 @@ close(_) ->
 %% Once boot completes and the quic application starts normally, it will
 %% detect and adopt these early boot resources.
 ensure_quic_started() ->
+    ok = quic_dist_auth:count_names(),
     case whereis(quic_sup) of
         Pid when is_pid(Pid) ->
             %% quic application is already running, nothing to do

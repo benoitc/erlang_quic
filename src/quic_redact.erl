@@ -131,6 +131,9 @@ ids(#cid_entry{} = E) ->
     fields(E, [#cid_entry.stateless_reset_token]);
 ids(#preferred_address{} = A) ->
     fields(A, [#preferred_address.stateless_reset_token]);
+%% The frame, as it waits to be sent or acknowledged.
+ids({new_connection_id, _, _, _, Token} = Frame) when is_binary(Token) ->
+    fields(Frame, [5]);
 ids(T) ->
     tuple(T).
 

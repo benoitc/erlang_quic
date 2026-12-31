@@ -8,6 +8,8 @@
 
 -module(quic_dist_auth_gate_tests).
 
+-export([log/2]).
+
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("public_key/include/public_key.hrl").
 -include("quic_dist.hrl").
@@ -197,6 +199,99 @@ claim_creates_no_atom({_, Name} = Claim) ->
     ?assertError(badarg, list_to_existing_atom(Name)),
     gen_statem:stop(Ctrl),
     Conn ! stop.
+
+%% net_kernel makes an atom of the host with a name in front, and a node
+%% does not survive one that does not fit.
+dynamic_host_fits_an_atom_test() ->
+    Host = fun(N) -> {dynamic, lists:duplicate(N, $h)} end,
+    ?assertEqual(ok, claim(Host(241))),
+    ?assertEqual({error, host_too_long}, claim(Host(242))),
+    ?assertEqual({error, host_too_long}, claim(Host(60000))),
+    %% The longest name net_kernel makes for the longest host.
+    Longest = integer_to_list(1 bsl 64, 36) ++ "@" ++ element(2, Host(241)),
+    ?assertEqual(255, length(Longest)),
+    ?assert(is_atom(list_to_atom(Longest))).
+
+%% dist_util makes an atom of the name before it checks the cookie, so a
+%% peer nothing has authenticated can announce only so many new ones.
+unknown_names_are_limited_test_() ->
+    {setup, fun count_so_far/0, fun(N) -> atomics:put(names(), 1, N) end, [
+        {"new names stop at the limit", fun new_names_stop_at_the_limit/0},
+        {"the limit is logged once", fun the_limit_is_logged_once/0},
+        {"the cookie takes a name off the count", fun the_cookie_takes_a_name_off/0}
+    ]}.
+
+%% The count is made on first use.
+count_so_far() ->
+    new = quic_dist_auth:admit_name({dynamic, "host"}),
+    ok = quic_dist_auth:name_verified(),
+    atomics:get(names(), 1).
+
+new_names_stop_at_the_limit() ->
+    ok = atomics:put(names(), 1, 99999),
+    ?assertEqual(ok, claim(new_name())),
+    ?assertEqual(100000, atomics:get(names(), 1)),
+    ?assertEqual({error, too_many_unknown_names}, claim(new_name())),
+    ?assertEqual({error, too_many_unknown_names}, claim({dynamic, "host"})),
+    ?assertEqual(100000, atomics:get(names(), 1)),
+    %% A node seen before still connects.
+    ?assertEqual(ok, claim({static, atom_to_list(node())})),
+    ?assertEqual(100000, atomics:get(names(), 1)).
+
+%% A peer decides how often it is refused, so it is logged once.
+the_limit_is_logged_once() ->
+    ok = atomics:put(names(), 1, 100000),
+    ok = atomics:put(names(), 2, 0),
+    ok = logger:add_handler(?MODULE, ?MODULE, #{config => self(), level => warning}),
+    try
+        [refused = quic_dist_auth:admit_name(new_name()) || _ <- lists:seq(1, 50)],
+        ?assertEqual(1, logged(dist_unknown_names_refused))
+    after
+        ok = logger:remove_handler(?MODULE)
+    end.
+
+%% The logger handler.
+log(#{msg := {report, #{what := What}}}, #{config := Pid}) ->
+    Pid ! {logged, What};
+log(_Event, _Config) ->
+    ok.
+
+logged(What) ->
+    receive
+        {logged, What} -> 1 + logged(What)
+    after 0 -> 0
+    end.
+
+the_cookie_takes_a_name_off() ->
+    ok = atomics:put(names(), 1, 10),
+    {Conn, Ctrl} = unauthenticated_controller(),
+    ok = quic_dist_controller:claim_node(Ctrl, new_name()),
+    ?assertEqual(11, atomics:get(names(), 1)),
+    Ctrl ! {handshake_complete, node()},
+    connected = wait_for_state(Ctrl, connected, 40),
+    ?assertEqual(10, atomics:get(names(), 1)),
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
+%% What the peer is answered, on a connection of its own.
+claim(Claim) ->
+    {Conn, Ctrl} = unauthenticated_controller(),
+    Reply = quic_dist_controller:claim_node(Ctrl, Claim),
+    Conn ! stop,
+    Reply.
+
+unauthenticated_controller() ->
+    Conn = fake_conn(self()),
+    {ok, Ctrl} = start_server_controller(Conn, undefined),
+    true = unlink(Ctrl),
+    handshaking = wait_for_state(Ctrl, handshaking, 40),
+    {Conn, Ctrl}.
+
+new_name() ->
+    {static, "new" ++ integer_to_list(erlang:unique_integer([positive])) ++ "@unknown.host"}.
+
+names() ->
+    persistent_term:get({quic_dist_auth, unknown_names}).
 
 %%====================================================================
 %% Certificate against the host of the announced name (verify_peer)

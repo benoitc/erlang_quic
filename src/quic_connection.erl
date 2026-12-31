@@ -114,6 +114,8 @@
     send_data_async/4,
     set_stream_flow_control/3,
     hold_peer_streams/1,
+    hold_peer_streams/2,
+    mailbox_over/2,
     release_credit/1,
     stream_consumed/3,
     stream_flow_control/3,
@@ -270,6 +272,11 @@
 %% suites (the only ones negotiated): force a key update before
 %% encrypting 2^23 packets under one key.
 -define(AEAD_CONFIDENTIALITY_LIMIT, 16#800000).
+%% A key update starts before the limit, and the connection closes if the
+%% peer has not confirmed one by the second mark. The room left covers what
+%% goes out between two events, and the close itself.
+-define(KEY_UPDATE_AT, (?AEAD_CONFIDENTIALITY_LIMIT - 16#80000)).
+-define(KEY_CLOSE_AT, (?AEAD_CONFIDENTIALITY_LIMIT - 16#40000)).
 
 -include("quic_connection_state.hrl").
 
@@ -426,6 +433,12 @@ set_stream_flow_control(Conn, StreamId, Mode) ->
 -spec hold_peer_streams(pid()) -> ok.
 hold_peer_streams(Conn) ->
     gen_statem:cast(Conn, hold_peer_streams).
+
+%% @private The same. App is told of every stream the owner reads: the peer
+%% gets no more streams while App is behind on its mailbox.
+-spec hold_peer_streams(pid(), App :: pid()) -> ok.
+hold_peer_streams(Conn, App) ->
+    gen_statem:cast(Conn, {hold_peer_streams, App}).
 
 %% @private End the hold a client asked for with the `hold_credit' option
 %% and grant what waited. Under the hold nothing the peer sends earns it
@@ -961,6 +974,7 @@ init({server, Opts}) ->
             require_client_cert = maps:get(require_client_cert, Opts, false),
             stream_reset_final_size = maps:get(stream_reset_final_size, Opts, false),
             notify_streams_available = maps:get(notify_streams_available, Opts, false),
+            notify_peer_address = bool_opt(notify_peer_address, Opts),
             %% TLS 1.3 external PSK config (RFC 9846 §4.3.11). Either or
             %% both may be `undefined'; if both are undefined the server
             %% only accepts cert-authenticated handshakes.
@@ -1464,6 +1478,7 @@ init_client_state(Host, Opts, Owner, SCID, DCID, RemoteAddr, Sock, LocalAddr) ->
             cacerts = maps:get(cacerts, Opts, undefined),
             stream_reset_final_size = maps:get(stream_reset_final_size, Opts, false),
             notify_streams_available = maps:get(notify_streams_available, Opts, false),
+            notify_peer_address = bool_opt(notify_peer_address, Opts),
             client_cert = maps:get(cert, Opts, undefined),
             client_cert_chain = maps:get(cert_chain, Opts, []),
             client_private_key = maps:get(key, Opts, undefined),
@@ -1626,7 +1641,9 @@ format_status(Status) ->
     ).
 
 redact_status_data(data, #state{cfg = Cfg, hs = Hs} = State) ->
-    State#state{
+    %% The packet being built can hold a reset token, already encoded.
+    State1 = quic_redact:fields(State, [#state.pend_payload]),
+    State1#state{
         cfg = quic_redact:fields(Cfg, [
             #conn_cfg.stateless_reset_secret,
             #conn_cfg.client_private_key,
@@ -2386,12 +2403,25 @@ connected(
         }
     },
     {keep_state, State2} = handle_path_validation_timeout(State1),
-    {keep_state, flush_event(State2, event)};
+    State3 = tell_peer_address(State#state.remote_addr, State2),
+    {keep_state, flush_event(State3, event)};
 connected(info, {path_validation_timeout, _StaleToken}, State) ->
     %% Stale token from canceled validation - ignore
     {keep_state, State};
 connected(info, {path_probe_timeout, Addr, Data}, State) ->
     {keep_state, handle_path_probe_timeout(Addr, Data, State)};
+%% RFC 9001 Section 6.6: the keys are near their limit and the peer has not
+%% confirmed the last key update, so the connection closes.
+connected(cast, aead_limit, State) ->
+    case key_update_overdue(State) of
+        true ->
+            Closed = close_with_error(
+                app, transport, ?QUIC_AEAD_LIMIT_REACHED, 0, <<"confidentiality limit">>, State
+            ),
+            check_state_transition(connected, flush_event(Closed, event));
+        false ->
+            {keep_state, State}
+    end;
 connected(cast, {close, Reason}, State) ->
     emit_qlog_state_change(connected, draining, State),
     State1 = initiate_close(Reason, State),
@@ -2606,6 +2636,8 @@ handle_common_event(cast, notify_fins_acked, _StateName, State) ->
     {keep_state, maybe_fins_acked(State#state{fins_acked_wanted = true})};
 handle_common_event(cast, hold_peer_streams, _StateName, State) ->
     {keep_state, State#state{hold_peer_streams = true}};
+handle_common_event(cast, {hold_peer_streams, App}, _StateName, State) ->
+    {keep_state, State#state{hold_peer_streams = application(App, State)}};
 handle_common_event(cast, release_credit, connected, #state{credit_hold = MaxData} = State) when
     MaxData =/= undefined
 ->
@@ -2734,8 +2766,14 @@ handle_common_event(
 ) ->
     State1 = State#state{credit_timer = undefined},
     case StateName of
-        connected -> {keep_state, flush_after_grant(connected, release_withheld_credit(State1))};
-        _ -> {keep_state, State1}
+        connected ->
+            State2 = tell_peer_address(State1#state.remote_addr, State1),
+            {keep_state, flush_after_grant(connected, release_withheld_credit(State2))};
+        handshaking ->
+            %% Nothing is granted before `connected': what waits, waits on.
+            {keep_state, arm_credit_retry(State1)};
+        _ ->
+            {keep_state, State1}
     end;
 handle_common_event(info, {timeout, _StaleRef, credit_retry}, _StateName, State) ->
     {keep_state, State};
@@ -4955,7 +4993,7 @@ send_app_packet_now(Payload0, Frames0, State0, Pend, CCState) ->
             true -> Now;
             false -> State#state.last_activity
         end,
-    {NewKeyState, KeyLimit} = count_sealed(State#state.key_state, 1),
+    {NewKeyState, KeyAction} = count_sealed(State#state.key_state, 1),
     {AckTimer, AckCount} = sent_ack_fields(AckFields, State),
     bump_packet_sent(PacketSize, State),
     {PendPayload, PendFrames, PendSize, Coalesce} =
@@ -4993,7 +5031,7 @@ send_app_packet_now(Payload0, Frames0, State0, Pend, CCState) ->
             acked -> note_ack_sent(State1);
             none -> State1
         end,
-    after_sealed(KeyLimit, note_amp_send(Packet, PacketSize, AmpRoom, Hold, State2)).
+    after_sealed(KeyAction, note_amp_send(Packet, PacketSize, AmpRoom, Hold, State2)).
 
 %% An ack-eliciting packet carries the pending ACK when it fits the data
 %% budget (RFC 9000 §13.2.1 lets an ACK ride on any 1-RTT packet), so an
@@ -5222,13 +5260,14 @@ handle_packet(Data, State) ->
 handle_packet(RemoteAddr, Data, State0) ->
     Size = byte_size(Data),
     State1 = account_path_recv(RemoteAddr, undefined, Size, amp_account_recv(Data, State0)),
-    coalescing_pass(
+    State2 = coalescing_pass(
         fun(S0) ->
             S1 = handle_packet_loop(Data, S0),
             drain_pending_hs(follow_handshake_peer(RemoteAddr, Size, S0, S1))
         end,
-        State1
-    ).
+        hold_owner_events(RemoteAddr, State1)
+    ),
+    release_owner_events(tell_peer_address(State0#state.remote_addr, State2)).
 
 %% Server-side anti-amplification accounting/gating (RFC 9000 §8.1).
 %% A blocked server arms no probe, so a receive that lifts the block has
@@ -5435,13 +5474,14 @@ handle_packets_batch(RemoteAddr, Packets, State0) ->
     State1 = account_path_recv(
         RemoteAddr, undefined, Size, lists:foldl(fun amp_account_recv/2, State0, Packets)
     ),
-    coalescing_pass(
+    State2 = coalescing_pass(
         fun(S0) ->
             S1 = do_handle_packets_batch(Packets, S0),
             drain_pending_hs(follow_handshake_peer(RemoteAddr, Size, S0, S1))
         end,
-        State1
-    ).
+        hold_owner_events(RemoteAddr, State1)
+    ),
+    release_owner_events(tell_peer_address(State0#state.remote_addr, State2)).
 
 %% Handle batch of packets from GRO - process all without re-entering gen_statem
 %% This is more efficient than receiving multiple messages
@@ -5834,6 +5874,8 @@ stream_train_fallback(StreamId, RevChunks, State) ->
 %% deliver_stream_data/4: merged into the pending run under coalescing
 %% (the chunks are adjacent and in order by construction), one message
 %% per chunk in stream order otherwise. Returns the new pend_deliver.
+deliver_stream_train(StreamId, RevChunks, #state{pend_deliver = {held, Events}}) ->
+    {held, [{stream_data, StreamId, Data, false} || {_Off, Data} <- RevChunks] ++ Events};
 deliver_stream_train(
     StreamId,
     RevChunks,
@@ -5861,7 +5903,15 @@ deliver_stream_train(StreamId, RevChunks, State) ->
 %% (source tracking, frame classification, RFC 9000 §9.1 migration
 %% check) without the per-message flushes - the caller flushes once
 %% per drain. Opens the receive pass when it is the first message.
-server_recv_pass(Packets, RemoteAddr, Via, State) ->
+server_recv_pass(Packets, RemoteAddr, Via, #state{remote_addr = Before} = State0) ->
+    %% A notice that waited for the owner goes ahead of what comes next.
+    State = tell_peer_address(Before, State0),
+    Decided = do_server_recv_pass(
+        Packets, RemoteAddr, Via, hold_owner_events(RemoteAddr, State)
+    ),
+    release_owner_events(tell_peer_address(Before, Decided)).
+
+do_server_recv_pass(Packets, RemoteAddr, Via, State) ->
     State1 = State#state{
         current_packet_source = RemoteAddr,
         current_packet_via = Via,
@@ -7739,7 +7789,7 @@ process_frame(
                             %% Valid RESET_STREAM_AT - update stream state. The recv side
                             %% is terminal once the reliable bytes are already delivered.
                             Delivered = Stream#stream_state.recv_offset >= ReliableSize,
-                            {Reset, StateFl} = release_done_recv_buffer(
+                            {Reset, StateFl0} = release_done_recv_buffer(
                                 Stream#stream_state{
                                     state = reset,
                                     final_size = FinalSize,
@@ -7752,7 +7802,9 @@ process_frame(
                             ),
                             NewStreams = maps:put(StreamId, Reset, Streams),
                             %% Notify owner - same message as RESET_STREAM
-                            notify_stream_reset(StreamId, ErrorCode, FinalSize, State),
+                            StateFl = notify_stream_reset(
+                                StreamId, ErrorCode, FinalSize, StateFl0
+                            ),
                             maybe_reclaim_stream(
                                 StreamId,
                                 account_reset_stream_at(
@@ -7791,9 +7843,11 @@ process_frame(
                                                 },
                                                 Streams
                                             ),
-                                            StateFl = flush_pending_delivery(State),
-                                            notify_stream_reset(
-                                                StreamId, ErrorCode, FinalSize, State
+                                            StateFl = notify_stream_reset(
+                                                StreamId,
+                                                ErrorCode,
+                                                FinalSize,
+                                                flush_pending_delivery(State)
                                             ),
                                             maybe_reclaim_stream(
                                                 StreamId,
@@ -7859,9 +7913,9 @@ process_frame(
                                 )
                         end,
                     %% Notify owner - they should stop sending and may send RESET_STREAM
-                    Owner ! {quic, self(), {stop_sending, StreamId, ErrorCode}},
+                    State1 = to_owner({stop_sending, StreamId, ErrorCode}, State),
                     %% The reset drops from the send queue what it does not keep reliable.
-                    answer_stop_sending(StreamId, ErrorCode, Streams, State#state{
+                    answer_stop_sending(StreamId, ErrorCode, Streams, State1#state{
                         streams = NewStreams
                     })
             end
@@ -9773,7 +9827,10 @@ run_alpn_handler(ALPN, #state{cfg = #conn_cfg{alpn_handler = Fn}} = State) ->
 %% the same datagram open streams.
 held_by_handler(State) ->
     receive
-        {'$gen_cast', hold_peer_streams} -> State#state{hold_peer_streams = true}
+        {'$gen_cast', hold_peer_streams} ->
+            State#state{hold_peer_streams = true};
+        {'$gen_cast', {hold_peer_streams, App}} ->
+            State#state{hold_peer_streams = application(App, State)}
     after 0 -> State
     end.
 
@@ -10453,25 +10510,31 @@ credit_allowed(#state{credit_timer = Ref} = State) when Ref =/= undefined ->
     {false, State};
 credit_allowed(State) ->
     case owner_behind(State) of
-        true ->
-            Ref = erlang:start_timer(?CREDIT_RETRY_MS, self(), credit_retry),
-            {false, State#state{credit_timer = Ref}};
-        false ->
-            {true, State}
+        true -> {false, arm_credit_retry(State)};
+        false -> {true, State}
     end.
+
+arm_credit_retry(#state{credit_timer = undefined} = State) ->
+    Ref = erlang:start_timer(?CREDIT_RETRY_MS, self(), credit_retry),
+    State#state{credit_timer = Ref};
+arm_credit_retry(State) ->
+    State.
 
 %% The owner is behind when its mailbox holds more than max_owner_queue
 %% messages.
-owner_behind(#state{cfg = #conn_cfg{max_owner_queue = infinity}}) ->
+owner_behind(#state{owner = Owner, cfg = #conn_cfg{max_owner_queue = Max}}) ->
+    mailbox_over(Owner, Max).
+
+%% @private Shared with quic_h3_connection, for the owner behind it.
+-spec mailbox_over(pid(), pos_integer() | infinity) -> boolean().
+mailbox_over(_Pid, infinity) ->
     false;
-owner_behind(#state{owner = Owner, cfg = #conn_cfg{max_owner_queue = Max}}) when
-    node(Owner) =:= node()
-->
-    case erlang:process_info(Owner, message_queue_len) of
+mailbox_over(Pid, Max) when node(Pid) =:= node() ->
+    case erlang:process_info(Pid, message_queue_len) of
         {message_queue_len, Len} -> Len > Max;
         undefined -> false
     end;
-owner_behind(_State) ->
+mailbox_over(_Pid, _Max) ->
     false.
 
 %% Grant what was withheld, or wait another round if the owner is still
@@ -10482,9 +10545,9 @@ release_withheld_credit(#state{credit_withheld = Withheld} = State) ->
         State#state{credit_withheld = sets:new([{version, 2}])},
         Withheld
     ),
-    State2 = streams_grant(bidi, State1),
-    State3 = streams_grant(uni, State2),
-    conn_grant(State3).
+    %% Streams last: they can wait for the application alone.
+    State2 = conn_grant(State1),
+    streams_grant(uni, streams_grant(bidi, State2)).
 
 %% MAX_DATA when the connection's headroom (limit - received) falls under
 %% half the window. The new limit is anchored on what readers have taken:
@@ -11003,6 +11066,8 @@ bool_opt(Key, Opts) ->
 %% as soon as another stream delivers (exact arrival order is kept:
 %% only adjacent chunks of one stream merge). Otherwise one message
 %% per delivery, as before. Returns the new pend_deliver.
+deliver_stream_data(StreamId, Data, Fin, #state{pend_deliver = {held, Events}}) ->
+    {held, [{stream_data, StreamId, Data, Fin} | Events]};
 deliver_stream_data(
     StreamId,
     Data,
@@ -11027,9 +11092,62 @@ run_binary(RevChunks) -> iolist_to_binary(lists:reverse(RevChunks)).
 
 flush_pending_delivery(#state{pend_deliver = none} = State) ->
     State;
+flush_pending_delivery(#state{pend_deliver = {held, _}} = State) ->
+    State;
 flush_pending_delivery(#state{pend_deliver = {StreamId, Acc, Fin}, owner = Owner} = State) ->
     Owner ! {quic, self(), {stream_data, StreamId, run_binary(Acc), Fin}},
     State#state{pend_deliver = none}.
+
+%% An event that must not overtake stream data already delivered.
+to_owner(Event, #state{pend_deliver = {held, Events}} = State) ->
+    State#state{pend_deliver = {held, [Event | Events]}};
+to_owner(Event, #state{owner = Owner} = State) ->
+    Owner ! {quic, self(), Event},
+    State.
+
+%% Option notify_peer_address: packets from another address are read
+%% before it is known whether the peer moved there. What they carry waits,
+%% so the owner learns the new address first. Held for the packets of one
+%% listener message at most.
+hold_owner_events(
+    RemoteAddr,
+    #state{remote_addr = Current, cfg = #conn_cfg{notify_peer_address = true}} = State
+) when RemoteAddr =/= Current ->
+    (flush_pending_delivery(State))#state{pend_deliver = {held, []}};
+hold_owner_events(_RemoteAddr, State) ->
+    State.
+
+release_owner_events(#state{pend_deliver = {held, Events}, owner = Owner} = State) ->
+    lists:foreach(fun(E) -> Owner ! {quic, self(), E} end, lists:reverse(Events)),
+    State#state{pend_deliver = none};
+release_owner_events(State) ->
+    State.
+
+%% Option notify_peer_address: tell the owner that the peer is no longer
+%% at Before. A peer can move with every packet, so an owner behind on its
+%% mailbox is told once it has caught up, of the latest address only.
+tell_peer_address(_Before, #state{cfg = #conn_cfg{notify_peer_address = false}} = State) ->
+    State;
+tell_peer_address(
+    Before, #state{remote_addr = Before, mig = #mig{untold_addr = undefined}} = State
+) ->
+    State;
+tell_peer_address(Before, #state{remote_addr = Now, mig = Mig} = State) ->
+    Known =
+        case Mig#mig.untold_addr of
+            undefined -> Before;
+            Untold -> Untold
+        end,
+    case Known =/= Now andalso owner_behind(State) of
+        true ->
+            arm_credit_retry(State#state{mig = Mig#mig{untold_addr = Known}});
+        false ->
+            _ = [
+                State#state.owner ! {quic, self(), {peer_address_changed, Known, Now}}
+             || Known =/= Now
+            ],
+            State#state{mig = Mig#mig{untold_addr = undefined}}
+    end.
 
 %% Arm the max_ack_delay timer if not already armed.
 %% The delay is our own advertised maximum, not the peer's: `transport_params'
@@ -11731,7 +11849,7 @@ new_peer_stream(StreamId, State) ->
     }.
 
 %% RFC 9000 Section 4.1: a held stream earns credit only as its reader consumes.
-peer_recv_flow(#state{hold_peer_streams = true}) -> manual;
+peer_recv_flow(#state{hold_peer_streams = Hold}) when Hold; is_pid(Hold) -> manual;
 peer_recv_flow(_State) -> auto.
 
 peer_send_limit(uni_peer_initiated, _State) -> 0;
@@ -11753,11 +11871,30 @@ streams_grant(Dir, State) ->
             bidi -> Bidi >= BidiStep;
             uni -> Uni >= UniStep
         end,
-    case Due andalso credit_allowed(State) of
+    case Due andalso streams_credit_allowed(State) of
         false -> State;
         {false, State1} -> State1;
         {true, State1} -> send_streams_credit(Dir, State1)
     end.
+
+%% Without an owner of its own quic_h3 names its caller, the listener or
+%% this process. They discard the events, so nothing waits for them.
+application(App, #state{cfg = #conn_cfg{listener = Listener}}) when
+    App =:= self(); App =:= Listener
+->
+    true;
+application(App, _State) ->
+    App.
+
+%% A peer that opens and resets streams costs the application behind
+%% quic_h3 a few messages each, which the owner's mailbox does not show.
+streams_credit_allowed(#state{hold_peer_streams = App, cfg = Cfg} = State) when is_pid(App) ->
+    case mailbox_over(App, Cfg#conn_cfg.max_owner_queue) of
+        true -> {false, arm_credit_retry(State)};
+        false -> credit_allowed(State)
+    end;
+streams_credit_allowed(State) ->
+    credit_allowed(State).
 
 send_streams_credit(bidi, #state{streams_reclaimed = {Bidi, Uni}} = State) ->
     N = State#state.max_streams_bidi_local + Bidi,
@@ -12125,12 +12262,13 @@ accept_reset_stream(
     ),
     %% Data delivered earlier in this receive pass reaches the
     %% owner before the reset notification.
-    StateFl = flush_pending_delivery(State),
+    StateFl0 = flush_pending_delivery(State),
     %% After the peer's RESET_STREAM_AT it is Reliable Size 0, already reported.
-    case Stream#stream_state.recv_reset_error of
-        undefined -> notify_stream_reset(StreamId, ErrorCode, FinalSize, State);
-        _ -> ok
-    end,
+    StateFl =
+        case Stream#stream_state.recv_reset_error of
+            undefined -> notify_stream_reset(StreamId, ErrorCode, FinalSize, StateFl0);
+            _ -> StateFl0
+        end,
     State1 = account_reset_stream(Stream, FinalSize, StateFl#state{streams = NewStreams}),
     maybe_reclaim_stream(StreamId, State1).
 
@@ -12166,14 +12304,13 @@ release_done_recv_buffer(Stream, State) ->
 %% The owner hears of a peer's reset; with stream_reset_final_size it is
 %% also told the stream's final size, the bytes the peer counts against
 %% flow control whether or not they arrived.
-notify_stream_reset(StreamId, ErrorCode, FinalSize, #state{owner = Owner, cfg = Cfg}) ->
+notify_stream_reset(StreamId, ErrorCode, FinalSize, #state{cfg = Cfg} = State) ->
     Event =
         case Cfg#conn_cfg.stream_reset_final_size of
             true -> {stream_reset, StreamId, ErrorCode, FinalSize};
             false -> {stream_reset, StreamId, ErrorCode}
         end,
-    Owner ! {quic, self(), Event},
-    ok.
+    to_owner(Event, State).
 
 zero_if_set(undefined) -> undefined;
 zero_if_set(_) -> 0.
@@ -12205,8 +12342,9 @@ reset_unseen_stream(
                                 },
                                 Streams
                             ),
-                            StateFl = flush_pending_delivery(State),
-                            notify_stream_reset(StreamId, ErrorCode, FinalSize, State),
+                            StateFl = notify_stream_reset(
+                                StreamId, ErrorCode, FinalSize, flush_pending_delivery(State)
+                            ),
                             maybe_reclaim_stream(
                                 StreamId,
                                 conn_grant(StateFl#state{
@@ -12848,14 +12986,13 @@ deliver_datagram(Data, State) ->
 push_datagram(
     Data,
     #state{
-        owner = Owner,
         datagram_recv_queue = Queue,
         cfg = #conn_cfg{
             datagram_recv_queue_len = Cap
         }
-    } = State
+    } = State0
 ) ->
-    Owner ! {quic, self(), {datagram, Data}},
+    State = to_owner({datagram, Data}, State0),
     bump(?C_DATAGRAM_RECV_DELIVERED, 1, State),
     case Cap of
         infinity ->
@@ -16004,23 +16141,53 @@ normalize_alpn_list(_) ->
 maybe_force_key_update(#state{key_state = undefined} = State, _N) ->
     State;
 maybe_force_key_update(#state{key_state = KeyState} = State, N) ->
-    {NewKeyState, KeyLimit} = count_sealed(KeyState, N),
-    after_sealed(KeyLimit, State#state{key_state = NewKeyState}).
+    {NewKeyState, KeyAction} = count_sealed(KeyState, N),
+    after_sealed(KeyAction, State#state{key_state = NewKeyState}).
 
-%% The key state with N more packets sealed, and whether that reached the
-%% confidentiality limit with no update in progress.
+%% The key state with N more packets sealed, and what the confidentiality
+%% limit asks for: a key update, or a close when the last update is not
+%% confirmed, so that another is not possible.
 count_sealed(undefined, _N) ->
-    {undefined, false};
-count_sealed(KeyState, N) ->
-    NewCount = KeyState#key_update_state.send_count + N,
-    {
-        KeyState#key_update_state{send_count = NewCount},
-        NewCount >= ?AEAD_CONFIDENTIALITY_LIMIT andalso
-            KeyState#key_update_state.update_state =:= idle
-    }.
+    {undefined, none};
+count_sealed(#key_update_state{send_count = Count, update_state = Update} = KeyState, N) ->
+    NewCount = Count + N,
+    Action =
+        case Update of
+            idle when NewCount >= ?KEY_UPDATE_AT -> update;
+            idle -> none;
+            _ when Count < ?KEY_CLOSE_AT, NewCount >= ?KEY_CLOSE_AT -> close;
+            _ -> none
+        end,
+    {KeyState#key_update_state{send_count = NewCount}, Action}.
 
-after_sealed(true, State) -> initiate_key_update(State);
-after_sealed(false, State) -> State.
+after_sealed(none, State) ->
+    State;
+after_sealed(update, #state{loss_state = LossState, key_state = KeyState} = State) ->
+    case LossState =:= undefined orelse quic_loss:handshake_confirmed(LossState) of
+        true ->
+            initiate_key_update(State);
+        false when KeyState#key_update_state.send_count >= ?KEY_CLOSE_AT ->
+            after_sealed(close, State);
+        false ->
+            %% No update before that (RFC 9001 Section 6.1).
+            State
+    end;
+after_sealed(close, State) ->
+    %% The send path cannot change state: `connected' closes.
+    gen_statem:cast(self(), aead_limit),
+    State.
+
+%% ChaCha20-Poly1305 has no limit that can be reached.
+key_update_overdue(#state{
+    loss_state = LossState,
+    key_state = #key_update_state{
+        send_count = Count, update_state = Update, current_keys = {#crypto_keys{cipher = Cipher}, _}
+    }
+}) ->
+    Count >= ?KEY_CLOSE_AT andalso Cipher =/= chacha20_poly1305 andalso
+        (Update =/= idle orelse not quic_loss:handshake_confirmed(LossState));
+key_update_overdue(_State) ->
+    false.
 
 initiate_key_update(#state{key_state = KeyState} = State) ->
     #key_update_state{
@@ -16520,7 +16687,7 @@ send_path_challenge(
                     State2 = note_short_challenge(ChallengeData, PacketSize, State1),
                     %% Increment packet number
                     NewPnApp = PNSpace#pn_space{next_pn = PN + 1},
-                    State2#state{pn_app = NewPnApp};
+                    maybe_force_key_update(State2#state{pn_app = NewPnApp}, 1);
                 _ ->
                     State
             end;
@@ -16728,7 +16895,9 @@ send_path_frames(
                         )
                     ),
                     Meta = {app, PN, PacketSize, Frames, true, InFlight},
-                    register_now(Meta, erlang:monotonic_time(millisecond), State1);
+                    maybe_force_key_update(
+                        register_now(Meta, erlang:monotonic_time(millisecond), State1), 1
+                    );
                 %% Over the unvalidated-address limit: not sent, like a
                 %% failed send; the peer's next probe is answered.
                 false ->
@@ -17787,7 +17956,7 @@ maybe_migrate_to_preferred_address(
                 State2#state{mig = (State2#state.mig)#mig{preferred_address = undefined}}
             ),
             %% Now start PMTU probing on the new path with correct CID
-            maybe_send_pmtu_probe(State3);
+            tell_peer_address(State#state.remote_addr, maybe_send_pmtu_probe(State3));
         false ->
             State
     end.
@@ -17874,13 +18043,17 @@ complete_migration(
     #path_state{status = validated, is_nat_rebinding = false} = NewPath,
     #state{owner = Owner, current_path = OldPath} = State
 ) ->
-    %% Notify owner of path change (for logging/monitoring)
+    %% Notify owner of path change (for logging/monitoring), unless it is
+    %% behind: a peer can move every round trip.
     OldAddr =
         case OldPath of
             #path_state{remote_addr = A} -> A;
             undefined -> undefined
         end,
-    Owner ! {quic, self(), {path_changed, OldAddr, NewPath#path_state.remote_addr}},
+    _ = [
+        Owner ! {quic, self(), {path_changed, OldAddr, NewPath#path_state.remote_addr}}
+     || not owner_behind(State)
+    ],
     State1 = reset_path_estimates(State),
     State1#state{
         remote_addr = NewPath#path_state.remote_addr,

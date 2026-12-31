@@ -107,10 +107,11 @@
 %%% }).
 %%% '''
 %%%
-%%% `start_server/3' sets three QUIC options that `accept/2' cannot, since
+%%% `start_server/3' sets four QUIC options that `accept/2' cannot, since
 %%% the listener already runs. Set them on the listener yourself:
 %%% `stream_reset_final_size => true', `notify_streams_available => true'
-%%% when you pass it to `accept/2', and `max_datagram_frame_size' (for
+%%% when you pass it to `accept/2', `notify_peer_address => true' to
+%%% receive `peer_address_changed', and `max_datagram_frame_size' (for
 %%% example 65535) when you pass `h3_datagram_enabled => true'.
 %%%
 %%% == Server Push (RFC 9114 Section 4.6) ==
@@ -313,6 +314,9 @@
     %% {streams_available, bidi} once one can open again (see the module
     %% doc). Default false.
     notify_streams_available => boolean(),
+    %% Send {peer_address_changed, OldAddr, NewAddr} each time the peer's
+    %% address changes. The address may not be validated yet. Default false.
+    notify_peer_address => boolean(),
     %% Deliver a field the peer sent as a never-indexed literal as
     %% {Name, Value, never_indexed}. Default false.
     qpack_never_indexed => boolean(),
@@ -355,6 +359,7 @@
     stream_type_handler => stream_type_handler(),
     h3_datagram_enabled => boolean(),
     max_buffered_body => non_neg_integer(),
+    max_owner_queue => pos_integer() | infinity,
     defer_requests_until_settings => boolean(),
     stream_reset_final_size => boolean(),
     notify_streams_available => boolean(),
@@ -399,6 +404,9 @@
     %% After an open refused with stream_limit, send {streams_available, Dir}
     %% once one would succeed (see the module doc). Default false.
     notify_streams_available => boolean(),
+    %% Send {peer_address_changed, OldAddr, NewAddr} each time the peer's
+    %% address changes. The address may not be validated yet. Default false.
+    notify_peer_address => boolean(),
     %% Deliver a field the peer sent as a never-indexed literal as
     %% {Name, Value, never_indexed}, to the owner and the handler.
     %% Default false.
@@ -477,9 +485,10 @@ start_h3_connection(QuicConn, HostBin, Port, Opts) ->
         ],
         Opts
     ),
-    case quic_h3_connection:start_link(QuicConn, HostBin, Port, H3Opts) of
+    ConnOpts = H3Opts#{max_owner_queue => owner_queue(Opts)},
+    case quic_h3_connection:start_link(QuicConn, HostBin, Port, ConnOpts) of
         {ok, H3Conn} ->
-            ok = quic_connection:hold_peer_streams(QuicConn),
+            ok = quic_connection:hold_peer_streams(QuicConn, self()),
             case quic_h3_connection:take_over(QuicConn, H3Conn) of
                 ok ->
                     %% Prime the H3 process so it can choose between the 0-RTT
@@ -863,9 +872,10 @@ resolve_per_conn_opts(Defaults, Fun, ConnPid) when is_function(Fun, 1) ->
 %%
 %% `Opts' takes the options `start_server/3' applies to each connection:
 %% `handler', `settings', `stream_type_handler', `h3_datagram_enabled',
-%% `max_buffered_body', `defer_requests_until_settings',
-%% `stream_reset_final_size', `notify_streams_available',
-%% `qpack_never_indexed', `request_end_stream' and `owner'.
+%% `max_buffered_body', `max_owner_queue',
+%% `defer_requests_until_settings', `stream_reset_final_size',
+%% `notify_streams_available', `qpack_never_indexed',
+%% `request_end_stream' and `owner'.
 %% `owner' defaults to the caller, which inside `alpn_handler' is the
 %% QUIC connection process, so pass the process that should receive the
 %% owner events.
@@ -889,8 +899,9 @@ resolve_per_conn_opts(Defaults, Fun, ConnPid) when is_function(Fun, 1) ->
 %%
 %% Bad options return `{error, {bad_opts, _}}', which fails the
 %% handshake. The QUIC options `start_server/3' would set,
-%% `stream_reset_final_size', `notify_streams_available' and
-%% `max_datagram_frame_size', go on the listener.
+%% `stream_reset_final_size', `notify_streams_available',
+%% `notify_peer_address' and `max_datagram_frame_size', go on the
+%% listener.
 %% @end
 -spec accept(QuicConn, Opts) -> {ok, pid()} | {error, term()} when
     QuicConn :: pid(),
@@ -1109,7 +1120,7 @@ to_binary({A, B, C, D, E, F, G, H}) when
     list_to_binary(inet:ntoa({A, B, C, D, E, F, G, H})).
 
 build_client_quic_opts(Host, Opts) ->
-    BaseOpts = maybe_notify_streams_available(Opts, #{
+    BaseOpts = owner_notices(Opts, #{
         alpn => [<<"h3">>],
         server_name => Host,
         %% Read by quic_h3_connection, the owner, never by the application.
@@ -1128,7 +1139,7 @@ test_client_quic_opts(Opts) ->
 -endif.
 
 build_server_quic_opts(Opts) ->
-    BaseOpts = maybe_notify_streams_available(Opts, #{
+    BaseOpts = owner_notices(Opts, #{
         alpn => [<<"h3">>],
         %% Read by quic_h3_connection, the owner, never by the application.
         stream_reset_final_size => true
@@ -1193,7 +1204,7 @@ start_h3_connection(QuicConnPid, H3Opts, Owner) ->
 start_h3_process(QuicConnPid, H3Opts, Owner) ->
     case gen_statem:start_link(quic_h3_connection, {server, QuicConnPid, H3Opts, Owner}, []) of
         {ok, _} = Started ->
-            ok = quic_connection:hold_peer_streams(QuicConnPid),
+            ok = quic_connection:hold_peer_streams(QuicConnPid, Owner),
             Started;
         Error ->
             Error
@@ -1205,32 +1216,37 @@ build_h3_opts(#{handler := Handler} = Opts) ->
     Base = maps:with(
         [settings, stream_type_handler, h3_datagram_enabled, max_buffered_body], Opts
     ),
-    Base#{
+    Flags =
+        #{
+            Name => valid_flag(Name, maps:get(Name, Opts, false))
+         || Name <- [
+                stream_reset_final_size,
+                notify_streams_available,
+                qpack_never_indexed,
+                defer_requests_until_settings,
+                request_end_stream
+            ]
+        },
+    maps:merge(Base, Flags#{
         handler =>
             case Handler of
                 undefined -> none;
                 _ -> Handler
             end,
         h3_datagram_enabled => maps:get(h3_datagram_enabled, Opts, false),
-        stream_reset_final_size => valid_flag(
-            stream_reset_final_size, maps:get(stream_reset_final_size, Opts, false)
-        ),
-        notify_streams_available => valid_flag(
-            notify_streams_available, maps:get(notify_streams_available, Opts, false)
-        ),
-        qpack_never_indexed => valid_flag(
-            qpack_never_indexed, maps:get(qpack_never_indexed, Opts, false)
-        ),
-        defer_requests_until_settings => valid_defer_requests(
-            maps:get(defer_requests_until_settings, Opts, false)
-        ),
-        request_end_stream => valid_flag(
-            request_end_stream, maps:get(request_end_stream, Opts, false)
-        ),
+        max_owner_queue => owner_queue(Opts),
         max_buffered_body => valid_max_buffered_body(
             maps:get(max_buffered_body, Opts, ?H3_MAX_BUFFERED_BODY)
         )
-    }.
+    }).
+
+%% The QUIC option, which also counts for the owner of the HTTP/3 process.
+owner_queue(Opts) ->
+    Default = maps:get(max_owner_queue, Opts, ?DEFAULT_MAX_OWNER_QUEUE),
+    case maps:get(max_owner_queue, maps:get(quic_opts, Opts, #{}), Default) of
+        Max when Max =:= infinity; is_integer(Max), Max > 0 -> Max;
+        Other -> error({bad_opts, {max_owner_queue, Other}})
+    end.
 
 %% A comparison never fails across types in Erlang, so an unvalidated limit
 %% would quietly hold everything instead of bounding anything.
@@ -1239,23 +1255,24 @@ valid_max_buffered_body(Bytes) when is_integer(Bytes), Bytes >= 0 ->
 valid_max_buffered_body(Other) ->
     error({bad_opts, {max_buffered_body, Other}}).
 
-%% quic_h3's notify_streams_available turns on the QUIC option of the same
-%% name, whose messages quic_h3_connection passes on to its owner.
-maybe_notify_streams_available(Opts, QuicOpts) ->
-    case valid_flag(notify_streams_available, maps:get(notify_streams_available, Opts, false)) of
-        true -> QuicOpts#{notify_streams_available => true};
-        false -> QuicOpts
-    end.
+%% These options of quic_h3 turn on the QUIC option of the same name,
+%% whose messages quic_h3_connection passes on to its owner.
+owner_notices(Opts, QuicOpts) ->
+    lists:foldl(
+        fun(Name, Acc) ->
+            case valid_flag(Name, maps:get(Name, Opts, false)) of
+                true -> Acc#{Name => true};
+                false -> Acc
+            end
+        end,
+        QuicOpts,
+        [notify_streams_available, notify_peer_address]
+    ).
 
 valid_flag(_Name, Flag) when is_boolean(Flag) ->
     Flag;
 valid_flag(Name, Other) ->
     error({bad_opts, {Name, Other}}).
-
-valid_defer_requests(Flag) when is_boolean(Flag) ->
-    Flag;
-valid_defer_requests(Other) ->
-    error({bad_opts, {defer_requests_until_settings, Other}}).
 
 default_handler(Conn, StreamId, _Method, _Path, _Headers) ->
     send_response(Conn, StreamId, 404, [{<<"content-type">>, <<"text/plain">>}]),

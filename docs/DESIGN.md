@@ -439,11 +439,27 @@ When the peer's address changes:
 
 ### Migration Process
 
-1. Detect new remote address
-2. Initiate path validation
-3. Continue using old path until validation completes
-4. Switch to new path upon successful validation
-5. Reset congestion controller for new path
+When a client's packets come from another address, the server:
+
+1. Follows the highest-numbered non-probing packet at once, without waiting
+   for validation: after a NAT rebinding the old address is dead (RFC 9000
+   Section 9.3)
+2. Challenges the new address and the old one, and sends the new one at most
+   three times what it received from there until it answers (Section 9.3.1)
+3. Goes back to the last validated address if the new one does not validate
+   (Section 9.3.2)
+4. Resets congestion control, RTT and PMTU once the path is validated, unless
+   only the port changed (Section 9.4)
+
+A client moving to the preferred address is the exception: the server answers
+from the original one until the new path is validated (Section 9.6.2). A move
+during the handshake does not follow all of this yet: see "Known gaps" under
+Connection Migration in [features.md](features.md).
+
+With `notify_peer_address`, `server_recv_pass/4` in `quic_connection` holds
+what a pass from another address delivers until step 1 is decided, so the
+owner hears of the address before the data. The tests are
+`quic_peer_address_notice_tests` and `quic_h3_peer_address_tests`.
 
 ## Key Update
 

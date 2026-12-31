@@ -8,7 +8,7 @@ Pure Erlang QUIC implementation (RFC 9000/9001).
 - TLS 1.3 handshake (RFC 9846)
 - Stream multiplexing (bidirectional and unidirectional)
 - Key update support (RFC 9001 Section 6)
-- Connection migration with active path migration API (RFC 9000 Section 9)
+- Connection migration with active path migration API (RFC 9000 Section 9), and an event when the peer's address changes
 - 0-RTT early data support with session resumption (RFC 9001 Section 4.6)
 - DATAGRAM frame support for unreliable data (RFC 9221)
 - QUIC v2 support (RFC 9369)
@@ -189,6 +189,7 @@ The owner process receives messages in the format `{quic, ConnRef, Event}`:
 | `{stream_opened, StreamId}` | New stream opened by peer |
 | `{stream_data, StreamId, Data, Fin}` | Data received on stream |
 | `{stream_reset, StreamId, ErrorCode}` | Stream reset by peer |
+| `{peer_address_changed, OldAddr, NewAddr}` | With `notify_peer_address => true`: the peer is at a new address, which may not be validated yet |
 | `{closed, Reason}` | Connection closed |
 | `{transport_error, Code, Reason}` | Transport error |
 | `{session_ticket, Ticket}` | Session ticket for 0-RTT resumption |

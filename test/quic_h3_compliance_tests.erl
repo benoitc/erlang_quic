@@ -546,8 +546,8 @@ no_content_ended_streams_are_remembered_and_bounded_test() ->
         {error, unknown_stream},
         quic_h3_connection:do_send_trailers(1000, [{<<"x">>, <<"1">>}], State1)
     ),
-    %% no_content_ended, nine #state fields before the last
-    {Ended, Order} = element(tuple_size(State1) - 9, State1),
+    %% no_content_ended, eleven #state fields before the last
+    {Ended, Order} = element(tuple_size(State1) - 11, State1),
     ?assertEqual({128, 128}, {sets:size(Ended), queue:len(Order)}).
 
 %% A cancelled stream is unknown again, though its response ended it.
@@ -4101,7 +4101,9 @@ make_test_state(Overrides) ->
         control_await => 0,
         encoder_await => 0,
         owner_reads => false,
-        request_end_stream => false
+        request_end_stream => false,
+        max_owner_queue => infinity,
+        untold_address => undefined
     },
     Merged = maps:merge(Default, Overrides),
     %% Build the state tuple in the same order as the record definition
@@ -4144,7 +4146,8 @@ make_test_state(Overrides) ->
         maps:get(unread_streams, Merged), maps:get(ending_claims, Merged),
         maps:get(sweep_claims_at, Merged), maps:get(control_await, Merged),
         maps:get(encoder_await, Merged), maps:get(owner_reads, Merged),
-        maps:get(request_end_stream, Merged)}.
+        maps:get(request_end_stream, Merged), maps:get(max_owner_queue, Merged),
+        maps:get(untold_address, Merged)}.
 
 %%====================================================================
 %% WT_STREAM placement (draft-ietf-webtrans-http3-17 §4.3)

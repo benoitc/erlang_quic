@@ -35,6 +35,8 @@
     server_with_peer_cid/1,
     pending_peer_path/1,
     old_path/1,
+    waited_for/1,
+    waited_for/2,
     age_old_path_probe/2,
     zero_rtt_client/1,
     next_app_pn/1,
@@ -378,6 +380,23 @@ pending_peer_path(#state{mig = #mig{pending_peer_validation = Path}}) -> Path.
 
 -spec old_path(#state{}) -> #path_state{} | undefined.
 old_path(#state{mig = #mig{old_path_validation = Path}}) -> Path.
+
+%% The process a connection waits for before it grants streams: of a live
+%% one, or of a server with Listener once quic_h3 has named App.
+-spec waited_for(pid()) -> boolean() | pid().
+waited_for(Conn) ->
+    {_, #state{hold_peer_streams = Hold}} = sys:get_state(Conn),
+    Hold.
+
+-spec waited_for(pid(), pid()) -> boolean() | pid().
+waited_for(App, Listener) ->
+    S = state_for_role(server),
+    {keep_state, #state{hold_peer_streams = Hold}} = quic_connection:handle_common_event(
+        cast, {hold_peer_streams, App}, idle, S#state{
+            cfg = (S#state.cfg)#conn_cfg{listener = Listener}
+        }
+    ),
+    Hold.
 
 %% Moves the last challenge to an old path Ms into the past.
 -spec age_old_path_probe(non_neg_integer(), #state{}) -> #state{}.

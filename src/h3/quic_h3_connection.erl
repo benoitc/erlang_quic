@@ -411,7 +411,12 @@
     owner_reads = false :: boolean(),
     %% Server option request_end_stream: the request event says whether the
     %% request ended with its HEADERS.
-    request_end_stream = false :: boolean()
+    request_end_stream = false :: boolean(),
+    %% Past this many messages waiting, the owner gets no datagram, and no
+    %% notice of the peer's address until it has caught up.
+    max_owner_queue = ?DEFAULT_MAX_OWNER_QUEUE :: pos_integer() | infinity,
+    %% What the owner knows the peer's address to be, and what it is
+    untold_address :: {Address :: term(), Address :: term()} | undefined
 }).
 
 %%====================================================================
@@ -723,6 +728,7 @@ init({client, QuicConn, _Host, _Port, Opts, Owner}) ->
         stream_type_handler = StreamTypeHandler,
         reset_final_size = maps:get(stream_reset_final_size, Opts, false),
         notify_streams = maps:get(notify_streams_available, Opts, false),
+        max_owner_queue = maps:get(max_owner_queue, Opts, ?DEFAULT_MAX_OWNER_QUEUE),
         h3_datagram_enabled = H3DatagramEnabled,
         max_buffered_body = MaxBufferedBody
     },
@@ -777,6 +783,7 @@ init({server, QuicConn, Opts, Owner}) ->
         stream_type_handler = StreamTypeHandler,
         reset_final_size = maps:get(stream_reset_final_size, Opts, false),
         notify_streams = maps:get(notify_streams_available, Opts, false),
+        max_owner_queue = maps:get(max_owner_queue, Opts, ?DEFAULT_MAX_OWNER_QUEUE),
         h3_datagram_enabled = H3DatagramEnabled,
         max_buffered_body = MaxBufferedBody,
         defer_requests = DeferRequests,
@@ -906,6 +913,10 @@ bootstrapping(info, {quic, QC, {connected, _}}, #state{quic_conn = QC}) ->
     {keep_state_and_data, [postpone]};
 bootstrapping(info, {quic, QC, Event}, #state{quic_conn = QC}) when ?IS_STREAM_EVENT(Event) ->
     {keep_state_and_data, [postpone]};
+bootstrapping(info, {quic, QC, {peer_address_changed, Old, New}}, #state{quic_conn = QC} = State) ->
+    tell_peer_address(Old, New, State);
+bootstrapping({timeout, peer_address}, retry, State) ->
+    retry_peer_address(State);
 bootstrapping(info, {quic, QC, {error, Reason}}, #state{quic_conn = QC} = State) ->
     handle_quic_failed(Reason, State);
 bootstrapping(info, {quic, QC, {closed, Reason}}, #state{quic_conn = QC} = State) ->
@@ -1049,6 +1060,10 @@ early_data(
     #state{quic_conn = QC} = _State
 ) ->
     {keep_state_and_data, [{reply, From, quic:early_data_accepted(QC)}]};
+early_data(info, {quic, QC, {peer_address_changed, Old, New}}, #state{quic_conn = QC} = State) ->
+    tell_peer_address(Old, New, State);
+early_data({timeout, peer_address}, retry, State) ->
+    retry_peer_address(State);
 early_data(info, {quic, QC, {error, Reason}}, #state{quic_conn = QC} = State) ->
     handle_quic_failed(Reason, State);
 early_data(info, {quic, QC, {closed, Reason}}, #state{quic_conn = QC} = State) ->
@@ -1125,6 +1140,10 @@ awaiting_quic(
     #state{quic_conn = QC} = _State
 ) ->
     {keep_state_and_data, [{reply, From, quic:early_data_accepted(QC)}]};
+awaiting_quic(info, {quic, QC, {peer_address_changed, Old, New}}, #state{quic_conn = QC} = State) ->
+    tell_peer_address(Old, New, State);
+awaiting_quic({timeout, peer_address}, retry, State) ->
+    retry_peer_address(State);
 awaiting_quic(info, {quic, QC, {error, Reason}}, #state{quic_conn = QC} = State) ->
     handle_quic_failed(Reason, State);
 awaiting_quic(info, {quic, QC, {closed, Reason}}, #state{quic_conn = QC} = State) ->
@@ -1232,6 +1251,10 @@ h3_connecting(
     #state{quic_conn = QC} = _State
 ) ->
     {keep_state_and_data, [{reply, From, quic:early_data_accepted(QC)}]};
+h3_connecting(info, {quic, QC, {peer_address_changed, Old, New}}, #state{quic_conn = QC} = State) ->
+    tell_peer_address(Old, New, State);
+h3_connecting({timeout, peer_address}, retry, State) ->
+    retry_peer_address(State);
 h3_connecting(info, {quic, QC, {error, Reason}}, #state{quic_conn = QC} = State) ->
     handle_quic_failed(Reason, State);
 h3_connecting(info, {quic, QC, {closed, Reason}}, #state{quic_conn = QC} = State) ->
@@ -1536,6 +1559,10 @@ live_event(info, {quic, QC, fins_acked}, #state{quic_conn = QC, streams = Stream
     map_size(Streams) =:= 0
 ->
     close_with(normal, State);
+live_event(info, {quic, QC, {peer_address_changed, Old, New}}, #state{quic_conn = QC} = State) ->
+    tell_peer_address(Old, New, State);
+live_event({timeout, peer_address}, retry, State) ->
+    retry_peer_address(State);
 live_event(info, {quic, QC, {closed, Reason}}, #state{quic_conn = QC} = State) ->
     %% The owner hears a peer's error code, not the `normal' the QUIC
     %% process exits with after draining. A clean close stays `normal'.
@@ -6471,8 +6498,9 @@ peer_supports_datagrams(_) -> false.
 deliver_h3_datagram(Data, #state{owner = Owner} = State) ->
     case decode_h3_datagram(Data) of
         {ok, StreamId, Payload} ->
-            %% Dropped once the stream's receive side is closed.
-            case still_reading(StreamId, State) of
+            %% Dropped once the stream's receive side is closed, and while
+            %% the owner is behind, as QUIC does for its own owner.
+            case still_reading(StreamId, State) andalso not owner_behind(State) of
                 true ->
                     Owner ! {quic_h3, self(), {datagram, StreamId, Payload}},
                     {ok, State};
@@ -6809,9 +6837,40 @@ notify_stream(StreamId, Event, #state{stream_handlers = Handlers, owner = Owner}
 %% Forward a session ticket from the QUIC layer to the H3 owner.
 %% RFC 9846 Section 4.7.1: tickets may be issued at any time post-handshake;
 %% consumers need this to populate per-origin session caches.
-forward_session_ticket(T, #state{owner = Owner}) ->
-    Owner ! {quic_h3, self(), {session_ticket, T}},
+%% A server may send any number: an owner that is behind does without.
+forward_session_ticket(T, #state{owner = Owner} = State) ->
+    _ = [Owner ! {quic_h3, self(), {session_ticket, T}} || not owner_behind(State)],
     ok.
+
+%% Option notify_peer_address. Stream events that wait for the connection
+%% come after it, so a request never precedes the address it came from. A
+%% peer can move with every packet, so an owner behind on its mailbox is
+%% told once it has caught up, of the latest address only.
+tell_peer_address(_Old, Known, #state{untold_address = {Known, _}} = State) ->
+    {keep_state, State#state{untold_address = undefined}};
+tell_peer_address(Old, New, #state{owner = Owner, untold_address = Untold} = State) ->
+    {Known, Retry} =
+        case Untold of
+            undefined -> {Old, [{{timeout, peer_address}, ?CREDIT_RETRY_MS, retry}]};
+            %% The timer runs already.
+            {K, _} -> {K, []}
+        end,
+    case owner_behind(State) of
+        true ->
+            {keep_state, State#state{untold_address = {Known, New}}, Retry};
+        false ->
+            Owner ! {quic_h3, self(), {peer_address_changed, Known, New}},
+            {keep_state, State#state{untold_address = undefined}}
+    end.
+
+retry_peer_address(#state{untold_address = {Known, New}} = State) ->
+    tell_peer_address(Known, New, State#state{untold_address = undefined});
+retry_peer_address(_State) ->
+    keep_state_and_data.
+
+%% The QUIC connection only sees how far behind this process is.
+owner_behind(#state{owner = Owner, max_owner_queue = Max}) ->
+    quic_connection:mailbox_over(Owner, Max).
 
 %% Forward an early_data_rejected notification from the QUIC layer to
 %% the H3 owner and drop the affected streams. RFC 9001 Section 4.6.2.

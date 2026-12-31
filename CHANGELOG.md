@@ -2,6 +2,57 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.6.1] - 2026-12-31
+
+### Added
+- With `notify_peer_address => true`, a connection tells its owner each time
+  the peer's address changes: `{peer_address_changed, OldAddr, NewAddr}`,
+  for a NAT rebinding, a migration, or the return to the old address when
+  the new one does not validate (RFC 9000 Section 9.3). It comes before the
+  data that arrived with the move, so a server that needs the client's
+  address for each request can keep it instead of calling
+  `quic:peername/1` every time. An owner with more than `max_owner_queue`
+  messages waiting is told once it has caught up, of the latest address
+  only. The new address may not be validated yet. `quic_h3:connect/3` and
+  `quic_h3:start_server/3` take the option too. It is off by default.
+
+### Changed
+- `max_owner_queue` now also counts for the owner of an HTTP/3 connection.
+  While that process has more messages waiting, HTTP/3 datagrams for it are
+  dropped, as QUIC already did for its own owner, and so are session tickets,
+  for both. A QUIC owner that is behind gets no `path_changed` either. The
+  peer of an HTTP/3 connection also gets no new streams until the owner has
+  caught up: requests opened and cancelled filled its mailbox. Connections
+  that share one owner wait together. Set the limit in `quic_opts`;
+  `quic_h3:accept/2` takes it too, for datagrams and tickets. `infinity`
+  turns it off.
+
+### Fixed
+- A connection kept encrypting with the same AES-GCM keys past their limit
+  when the peer never confirmed a key update. It now closes with
+  AEAD_LIMIT_REACHED before it gets there, and starts key updates a little
+  earlier. Packets sent to validate a path now count too (RFC 9001 Section
+  6.6).
+- An Erlang distribution listener with `verify_none` still let a peer that
+  does not know the cookie add atoms, one for each new node name it
+  announced: OTP makes the atom before it checks the cookie. A node now
+  accepts 100,000 such names in its life. After that a node it has never
+  seen, or one that asks for a dynamic name, cannot connect; known nodes
+  still can, and names of nodes that show the cookie do not count. With
+  `verify_peer` there is no such limit.
+- A node that accepts Erlang distribution over QUIC stopped when a peer asked
+  it for a dynamic node name with a host too long for an atom, before the
+  cookie was checked. The request is now refused. Upgrade if peers you do
+  not trust can reach the distribution port and you use `verify_none`.
+- Crash reports and `sys:get_status/1` could show the stateless reset token
+  of a connection ID that was being sent to the peer.
+
+### Known issues
+- The release audit found cases where a server does not follow RFC 9000
+  when a client changes address, most of them during the handshake or on
+  the way to a preferred address. They are not new, and are listed under
+  Connection Migration in `docs/features.md`. A later release will fix them.
+
 ## [3.6.0] - 2026-12-30
 
 ### Added

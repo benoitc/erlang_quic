@@ -410,6 +410,22 @@ nested_secrets_redacted_test() ->
         [Lb, Reset, Token, Psk, Ext, Key#'ECPrivateKey'.privateKey], quic_redact:term(Term)
     ).
 
+%% A stateless reset token we issued, in a frame on its way out or waiting
+%% for its acknowledgement, and in the packet being built.
+issued_reset_token_redacted_test() ->
+    Token = crypto:strong_rand_bytes(16),
+    Frame = {new_connection_id, 1, 0, <<"spare-ci">>, Token},
+    S0 = quic_connection_test_support:server_with_peer_cid(<<"peer-cid">>),
+    lists:foreach(
+        fun(Coalesce) ->
+            S = quic_connection:send_frame(Frame, S0#state{coalesce = Coalesce}),
+            ?assertNotEqual(nomatch, binary:match(term_to_binary(S), Token)),
+            #{data := Shown} = quic_connection:format_status(#{data => S}),
+            ?assertEqual(nomatch, binary:match(term_to_binary(Shown), Token))
+        end,
+        [true, false]
+    ).
+
 %%====================================================================
 %% Helpers
 %%====================================================================

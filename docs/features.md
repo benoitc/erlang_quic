@@ -50,7 +50,7 @@
 - [x] PATH_CHALLENGE / PATH_RESPONSE validation
 - [x] Active connection migration (`quic:migrate/1`, `quic:migrate/2`)
 - [x] Preferred address handling (RFC 9000 Section 9.6)
-- [x] Server-side address change detection (NAT rebinding and active migration)
+- [x] Server-side address change detection (NAT rebinding and active migration), told to the owner with `notify_peer_address => true`
 - [x] Congestion control reset on path change (RFC 9002 Section 9.4)
 - [x] Per-path connection IDs, bound before the path's first packet, with the
   replaced one retired (RFC 9000 Section 9.5). A migration with no unused CID
@@ -60,10 +60,36 @@
   (RFC 9000 Section 5.1.2)
 - [x] `disable_active_migration` transport parameter support
 - [x] Path validation timeout with retry (3 * PTO, up to 3 attempts)
+- [x] At most three times the bytes received sent to a new address that is not
+  validated yet (Section 9.3.1), with the exceptions below
+- [x] Packets sent on the old path do not count for the new path's congestion
+  control and RTT (Section 9.4)
 
-Not yet enforced: the Section 9.3 limit on bytes sent to an unvalidated path,
-and the Section 9.4 rule that old-path packets must not be charged to the new
-path's congestion controller.
+Known gaps, on a server:
+
+- When a client changes address during the handshake and the new address does
+  not validate, the server goes back to the first one even if that was not
+  validated, and without the limit of Section 8. The limit is also lifted when
+  the client moves on to the preferred address before its current one is
+  validated.
+- When the client retires a connection ID, a path that is being validated or
+  probed can keep using it, and so does all data once that path is validated or
+  the server goes back to it (Section 5.1.2).
+- Without a spare connection ID, one can be used at a second address. Data that
+  waited for an address to be validated can also leave from the preferred
+  address under the ID of the path the client left (Section 9.5).
+- A move to another IP address during the handshake keeps the congestion
+  window and RTT of the first one (Section 9.4).
+- The address a client left is not always challenged (Section 9.3.3), and a
+  PATH_RESPONSE sent before the handshake ends is not padded to 1200 bytes
+  (Section 8.2.2). At most 64 PATH_CHALLENGE frames of a packet are answered.
+- Address validation tokens are signed, not encrypted, so they show the
+  client's address, and two made for one address in the same millisecond are
+  the same (Section 8.1.3). None is sent after a migration, which Section 9.3
+  recommends.
+- After a client moved to the preferred address, a newer packet at the old
+  server address is still read, and validated as a move back (Section 9.6.2
+  says it SHOULD be dropped).
 
 ### Connection ID Management
 - [x] Multiple connection IDs
@@ -374,11 +400,12 @@ ok = quic:set_stream_reliable_size(Conn, StreamId, byte_size(Header)).
 - `max_stream_data_bidi_remote` - Stream-level limit for streams the peer opens
 - `max_stream_data_uni` - Stream-level limit for unidirectional streams
 - `max_receive_window` - Largest window the receive limits grow to (default: 8 MiB, minimum: 16 KiB)
-- `max_owner_queue` - Receive and stream credit wait, and DATAGRAMs are dropped, while the owner's mailbox holds more messages than this (default: 1000, or `infinity`)
+- `max_owner_queue` - Receive and stream credit wait, and DATAGRAMs are dropped, while the owner's mailbox holds more messages than this (default: 1000, or `infinity`). Session tickets are dropped too. For HTTP/3 it also counts for the owner of the HTTP/3 connection, and new streams wait for it
 - `max_datagram_frame_size` - Max datagram size to accept (0 = disabled, default: 0)
 - `datagram_recv_queue_len` - Bounded receive queue for inbound datagrams (default: `infinity`; drops oldest on overflow, tracked via `datagram_stats/1`)
 - `reset_stream_at` - Enable RESET_STREAM_AT extension (default: false)
 - `notify_streams_available` - After `quic:open_stream/1` or `quic:open_unidirectional_stream/1` is refused with `stream_limit`, the owner receives `{quic, Conn, {streams_available, bidi | uni}}` once the peer's MAX_STREAMS lets an open succeed again, one message per refusal (default: false). `quic_h3:connect/3` and `quic_h3:start_server/3` take it too and pass on `{quic_h3, Conn, {streams_available, bidi}}`
+- `notify_peer_address` - The owner receives `{quic, Conn, {peer_address_changed, OldAddr, NewAddr}}` each time the address packets are sent to changes: a NAT rebinding, a migration, or the return to the old address when the new one does not validate (RFC 9000 Section 9.3; default: false). It comes before the stream data and datagrams that arrived with the move; an owner past `max_owner_queue` is told once it has caught up, of the latest address only. `NewAddr` may not be validated yet. `quic_h3:connect/3` and `quic_h3:start_server/3` take it too and pass on `{quic_h3, Conn, {peer_address_changed, OldAddr, NewAddr}}`
 - `stream_reset_final_size` - The owner's notice of a peer's reset is `{stream_reset, StreamId, ErrorCode, FinalSize}` instead of `{stream_reset, StreamId, ErrorCode}`, `FinalSize` being the RESET_STREAM or RESET_STREAM_AT final size (default: false). `quic_h3` sets it on the connections it owns
 - `active_connection_id_limit` - How many of the peer's connection IDs to hold,
   counting the handshake CID (default: 2). Advertised to the peer and enforced

@@ -79,6 +79,30 @@ live_stream_is_delivered_test() ->
     after 1000 -> error(delivery_missing)
     end.
 
+%% The QUIC connection sees how far behind the HTTP/3 process is, not its
+%% owner: past max_owner_queue waiting messages datagrams are dropped.
+slow_owner_gets_no_datagram_test_() ->
+    {spawn, fun() ->
+        ?assertEqual(51, delivered(1000, 50)),
+        ?assertEqual(1000, delivered(1000, infinity))
+    end}.
+
+delivered(N, Max) ->
+    State = make_state(#{
+        streams => #{0 => #h3_stream{id = 0, state = open}}, max_owner_queue => Max
+    }),
+    [
+        {ok, _} = quic_h3_connection:deliver_h3_datagram(<<0, "payload">>, State)
+     || _ <- lists:seq(1, N)
+    ],
+    taken().
+
+taken() ->
+    receive
+        {quic_h3, _, {datagram, 0, <<"payload">>}} -> 1 + taken()
+    after 0 -> 0
+    end.
+
 %% A malformed datagram closes: the returned action moves to closing
 %% with the H3 error recorded. The inline #state{} is addressed
 %% positionally, as the compliance suite does: close_reason is the
@@ -189,7 +213,9 @@ make_state(Overrides) ->
         control_await => 0,
         encoder_await => 0,
         owner_reads => false,
-        request_end_stream => false
+        request_end_stream => false,
+        max_owner_queue => infinity,
+        untold_address => undefined
     },
     Merged = maps:merge(Default, Overrides),
     %% Build the state tuple in the same order as the record definition
@@ -234,4 +260,5 @@ make_state(Overrides) ->
         maps:get(unread_streams, Merged), maps:get(ending_claims, Merged),
         maps:get(sweep_claims_at, Merged), maps:get(control_await, Merged),
         maps:get(encoder_await, Merged), maps:get(owner_reads, Merged),
-        maps:get(request_end_stream, Merged)}.
+        maps:get(request_end_stream, Merged), maps:get(max_owner_queue, Merged),
+        maps:get(untold_address, Merged)}.

@@ -6,7 +6,7 @@ Where the code lives and what to read first. The source is 71 modules and about 
 
 In this order, they give you the whole path of a connection without opening the big module:
 
-1. `src/quic.erl` (1,277 lines) is the public API and the owner-message protocol. Its module header lists every message an owner receives.
+1. `src/quic.erl` (1,280 lines) is the public API and the owner-message protocol. Its module header lists every message an owner receives.
 2. `src/quic_listener.erl` (2,156) accepts connections. Its header is the clearest writing in the tree on connection ownership and the handover race.
 3. `src/quic_packet.erl` (418) and `src/quic_frame.erl` (549) are the wire format, with the header diagrams in the packet module.
 4. `src/quic_varint.erl` (112) is the encoding everything else is built from.
@@ -40,11 +40,11 @@ Most called, so most expensive to change:
 | `quic_redact` | 271 | 12 | 0 |
 | `quic_cert` | 596 | 9 | 0 |
 | `quic_varint` | 112 | 8 | 0 |
-| `quic_connection` | 18,778 | 7 | 30 |
-| `quic` | 1,277 | 7 | 7 |
+| `quic_connection` | 18,951 | 7 | 30 |
+| `quic` | 1,280 | 7 | 7 |
 | `quic_crypto` | 671 | 7 | 1 |
 | `quic_listener` | 2,194 | 6 | 14 |
-| `quic_h3` | 1,262 | 4 | 3 |
+| `quic_h3` | 1,279 | 4 | 3 |
 
 `quic_connection` calling 30 other modules and being called by 7 is the shape to keep in mind: it is the hub, and almost any protocol change lands in it.
 
@@ -83,7 +83,7 @@ The two hot paths have their own walkthroughs: [SEND_PATH.md](SEND_PATH.md) and
 
 ## Reading quic_h3_connection
 
-`src/h3/quic_h3_connection.erl` (6,870 lines) is the second largest module and
+`src/h3/quic_h3_connection.erl` (6,929 lines) is the second largest module and
 holds all of HTTP/3 for one connection, client and server. It also carries
 section banners:
 

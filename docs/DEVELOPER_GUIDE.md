@@ -8,7 +8,7 @@ Add to your `rebar.config`:
 
 ```erlang
 {deps, [
-    {quic, {git, "https://github.com/benoitc/erlang_quic.git", {tag, "3.6.0"}}}
+    {quic, {git, "https://github.com/benoitc/erlang_quic.git", {tag, "3.6.1"}}}
 ]}.
 ```
 
@@ -78,19 +78,12 @@ connect_with_ticket(Host, Port, Owner, Ticket) ->
 ```erlang
 %% Trigger migration when network changes (e.g., WiFi to cellular)
 handle_network_change(Conn) ->
-    case quic:migrate(Conn) of
-        ok ->
-            %% Migration initiated, path validation in progress
-            receive
-                {quic, Conn, path_validated} -> ok;
-                {quic, Conn, {path_validation_failed, Reason}} -> {error, Reason}
-            after 10000 ->
-                {error, migration_timeout}
-            end;
-        {error, Reason} ->
-            {error, Reason}
-    end.
+    quic:migrate(Conn).
 ```
+
+`ok` means the connection now sends from a new local port and is validating
+the path. No message follows: keep using the connection, and handle
+`{quic, Conn, {closed, Reason}}` as usual if the new network does not work.
 
 ## Server Implementation
 

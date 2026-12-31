@@ -297,6 +297,47 @@ quic:start_server(my_server, 4433, #{
 }).
 ```
 
+### Following the client's address
+
+A client can change address during a connection, when its NAT gives it
+another port or when it moves to another network. If you log the address,
+or limit requests by it, read it once and let the connection tell you when
+it changes, instead of calling `quic:peername/1` for each request.
+
+1. Start the listener with `notify_peer_address => true`.
+2. Read the address when you take the connection.
+3. Replace it on each `peer_address_changed`.
+
+```erlang
+connection_loop(Conn, Peer) ->
+    receive
+        {quic, Conn, {peer_address_changed, _Old, New}} ->
+            connection_loop(Conn, New);
+        {quic, Conn, {stream_data, StreamId, Data, Fin}} ->
+            handle_data(Conn, Peer, StreamId, Data, Fin),
+            connection_loop(Conn, Peer);
+        {quic, Conn, {closed, _Reason}} ->
+            ok
+    end.
+```
+
+- The message comes before the stream data and datagrams that arrived with
+  the move.
+- The address is where the connection sends, as `quic:peername/1` says. Data
+  can come from another address without a message: a late packet from the old
+  one, or a move the server cannot follow yet because it has no unused
+  connection ID for the new path.
+- The new address may not be validated yet: someone who can copy the
+  client's packets can make it appear for a moment (RFC 9000 Section 9.3.2).
+  When it does not validate you get a second message, back to the old
+  address. Do not use the address alone to grant access.
+- An owner with more than `max_owner_queue` messages waiting is told once it
+  has caught up, of the latest address only. Until then it can read data from
+  the new address first.
+- `path_changed` is another message, sent without the option once a move to
+  another IP address is validated. It is skipped while the owner is over
+  `max_owner_queue`.
+
 ### Choosing the owner by ALPN
 
 Use `alpn_handler` when one listener serves several protocols on one

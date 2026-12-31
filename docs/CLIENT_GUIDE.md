@@ -524,6 +524,7 @@ Messages sent to the owner process:
 | `{quic, Conn, {stream_reset, StreamId, Code}}` | Stream reset by peer |
 | `{quic, Conn, {stop_sending, StreamId, Code}}` | Stop sending requested; sent once per stream, a repeated STOP_SENDING is not reported |
 | `{quic, Conn, {streams_available, Dir}}` | With `notify_streams_available => true`: an open refused with `stream_limit` in `Dir` (`bidi` or `uni`) would now succeed. One message per refusal |
+| `{quic, Conn, {peer_address_changed, OldAddr, NewAddr}}` | With `notify_peer_address => true`: packets now go to `NewAddr`, as `quic:peername/1` says. On a client, the move to the server's preferred address |
 | `{quic, Conn, {datagram, Data}}` | Datagram received |
 | `{quic, Conn, {session_ticket, Ticket}}` | Session ticket for 0-RTT |
 | `{quic, Conn, {stream_deadline, StreamId}}` | Stream deadline expired |

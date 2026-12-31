@@ -44,7 +44,9 @@ client_moves_to_the_preferred_address(_Config) ->
         {ok, Conn} = quic:connect(
             <<"127.0.0.1">>,
             Port,
-            maps:merge(quic_test_echo_server:client_opts(), #{verify => false, alpn => [<<"echo">>]}),
+            maps:merge(quic_test_echo_server:client_opts(), #{
+                verify => false, alpn => [<<"echo">>], notify_peer_address => true
+            }),
             self()
         ),
         receive
@@ -52,6 +54,11 @@ client_moves_to_the_preferred_address(_Config) ->
         after ?CONNECT_MS -> ct:fail("connect timeout")
         end,
         ?assertEqual({ok, Preferred}, wait_for_peer(Conn, Preferred, ?MIGRATE_MS)),
+        receive
+            {quic, Conn, {peer_address_changed, From, To}} ->
+                ?assertEqual({{{127, 0, 0, 1}, Port}, Preferred}, {From, To})
+        after 0 -> ct:fail("the owner was not told")
+        end,
         echo_roundtrip(Conn),
         %% The client takes packets from the old address as well, so only
         %% the server shows it followed: it sends from the preferred socket.
