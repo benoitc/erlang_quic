@@ -40,7 +40,7 @@ Most called, so most expensive to change:
 | `quic_redact` | 271 | 12 | 0 |
 | `quic_cert` | 596 | 9 | 0 |
 | `quic_varint` | 112 | 8 | 0 |
-| `quic_connection` | 18,951 | 7 | 30 |
+| `quic_connection` | 19,224 | 7 | 30 |
 | `quic` | 1,280 | 7 | 7 |
 | `quic_crypto` | 671 | 7 | 1 |
 | `quic_listener` | 2,194 | 6 | 14 |

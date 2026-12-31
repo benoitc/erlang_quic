@@ -2402,9 +2402,17 @@ connected(
             path_validation_timer = undefined, path_validation_token = undefined
         }
     },
-    {keep_state, State2} = handle_path_validation_timeout(State1),
-    State3 = tell_peer_address(State#state.remote_addr, State2),
-    {keep_state, flush_event(State3, event)};
+    case handle_path_validation_timeout(State1) of
+        {keep_state, State2} ->
+            State3 = tell_peer_address(State#state.remote_addr, State2),
+            %% Going back can retire one ID too many, which closes.
+            check_state_transition(connected, flush_event(State3, event));
+        no_validated_address ->
+            %% RFC 9000 Section 9.3.2: with no validated address to go
+            %% back to, the connection closes silently.
+            emit_qlog_state_change(connected, draining, State1),
+            {next_state, draining, initiate_close(path_validation_failed, State1)}
+    end;
 connected(info, {path_validation_timeout, _StaleToken}, State) ->
     %% Stale token from canceled validation - ignore
     {keep_state, State};
@@ -5911,13 +5919,20 @@ server_recv_pass(Packets, RemoteAddr, Via, #state{remote_addr = Before} = State0
     ),
     release_owner_events(tell_peer_address(Before, Decided)).
 
-do_server_recv_pass(Packets, RemoteAddr, Via, State) ->
+do_server_recv_pass(Packets, RemoteAddr, Via, #state{mig = Mig0} = State) ->
+    Elsewhere = {RemoteAddr, Via} =/= {State#state.remote_addr, current_via(State)},
     State1 = State#state{
+        %% Read by a probe that is answered before the pass is decided.
+        mig =
+            case Elsewhere of
+                true -> Mig0#mig{pass_dcid = pass_dcid(Packets, State)};
+                false -> Mig0
+            end,
         current_packet_source = RemoteAddr,
         current_packet_via = Via,
         has_non_probing_frame = false,
         recv_pass = true,
-        hold_pass_frames = {RemoteAddr, Via} =/= {State#state.remote_addr, current_via(State)}
+        hold_pass_frames = Elsewhere
     },
     TotalSize = lists:sum([byte_size(P) || P <- Packets]),
     NewState = handle_packets_batch(Packets, account_path_recv(RemoteAddr, Via, TotalSize, State1)),
@@ -5949,7 +5964,7 @@ do_server_recv_pass(Packets, RemoteAddr, Via, State) ->
                         note_peer_dcid(RemoteAddr, PassDCID, Changed)
                 end;
             false ->
-                NewState
+                NewState#state{mig = (NewState#state.mig)#mig{pass_dcid = undefined}}
         end,
     send_pass_frames(Decided).
 
@@ -14529,8 +14544,8 @@ initiate_close(
     },
     CloseFrame = local_close_frame(Reason),
     case State1#state.app_keys of
-        _ when Reason =:= idle_timeout ->
-            %% RFC 9000 Section 10.1: an idle connection closes silently.
+        _ when Reason =:= idle_timeout; Reason =:= path_validation_failed ->
+            %% RFC 9000 Sections 10.1 and 9.3.2: these close silently.
             State1#state{close_reason = Reason};
         undefined ->
             emit_close_at_level(select_close_level(handshake, State1), CloseFrame, State1#state{
@@ -16611,6 +16626,8 @@ retire_path_cid(CID, #state{cid_pool_state = Pool} = State) ->
     case quic_cid:retire_peer(Pool, CID) of
         {ok, Pool1, SeqNum} ->
             send_retire_connection_ids([SeqNum], State#state{cid_pool_state = Pool1});
+        {error, retire_limit_exceeded} ->
+            retire_limit_close(State);
         not_found ->
             State
     end.
@@ -16788,46 +16805,58 @@ answer_probe_on_new_path(Addr, Via, Datas, #state{mig = Mig} = State, DCID, Seq)
                 {#path_state{remote_addr = Addr, bytes_received = Mig#mig.pass_rx}, Rest}
         end,
     Path1 = Path0#path_state{dcid = DCID, dcid_seq = Seq, via = Via},
-    ChallengeData = crypto:strong_rand_bytes(8),
-    Responses = [{path_response, Data} || Data <- Datas],
-    Both = Responses ++ [{path_challenge, ChallengeData}],
-    {Path, Frames} =
-        case path_room(Addr, Via, with_alt_path(Path1, Others, State)) of
-            Room when Room >= 1200 ->
-                {
-                    Path1#path_state{
-                        status = validating, challenge_data = ChallengeData, challenge_count = 1
-                    },
-                    Both
-                };
-            Room when Room >= ?SHORT_PROBE_ANSWER_SIZE ->
-                Short = Path1#path_state.short_challenges,
-                {
-                    Path1#path_state{short_challenges = add_short_challenge(ChallengeData, Short)},
-                    Both
-                };
-            _ ->
-                {Path1, Responses}
-        end,
+    Room = path_room(Addr, Via, with_alt_path(Path1, Others, State)),
+    {Path, Challenge} = challenge_within(Room, Path1),
+    Frames = [{path_response, Data} || Data <- Datas] ++ Challenge,
     State1 = keep_probed_path(Path, Others, State),
     send_path_frames(Addr, Via, path_dcid(Path, State1), Frames, State1).
+
+%% The challenge a probed path is sent with Room left of its limit: a full
+%% one, a short one that only validates the address, or none.
+challenge_within(Room, Path) when Room >= 1200 ->
+    Data = crypto:strong_rand_bytes(8),
+    {Path#path_state{status = validating, challenge_data = Data, challenge_count = 1}, [
+        {path_challenge, Data}
+    ]};
+challenge_within(Room, #path_state{short_challenges = Short} = Path) when
+    Room >= ?SHORT_PROBE_ANSWER_SIZE
+->
+    Data = crypto:strong_rand_bytes(8),
+    {Path#path_state{short_challenges = add_short_challenge(Data, Short)}, [{path_challenge, Data}]};
+challenge_within(_Room, Path) ->
+    {Path, []}.
 
 with_alt_path(Path, Others, #state{mig = Mig} = State) ->
     State#state{mig = Mig#mig{alt_paths = [Path | Others]}}.
 
 %% The latest probed paths are kept; the least recently probed is dropped.
+%% The entry of the address in use holds its limit
+%% (keep_current_validation/2) and stays.
 keep_probed_path(Path, Others, State) ->
-    {Kept, Dropped} = lists:split(min(length(Others), ?MAX_PROBED_PATHS - 1), Others),
+    {InUse, Probed} = lists:partition(
+        fun(#path_state{remote_addr = Addr, via = Via}) -> on_path(Addr, Via, State) end, Others
+    ),
+    {Kept, Dropped} = lists:split(min(length(Probed), ?MAX_PROBED_PATHS - 1), Probed),
     lists:foldl(
         fun(P, S) -> retire_abandoned_path_cid(cancel_probe_timer(P), S) end,
-        with_alt_path(Path, Kept, State),
+        with_alt_path(Path, Kept ++ InUse, State),
         Dropped
     ).
 
 probe_cid_for(Addr, Via, State) ->
     case Via =:= current_via(State) of
         true ->
-            path_cid_for(Addr, false, State);
+            case path_cid_for(Addr, false, State) of
+                {_, _, undefined} = Current ->
+                    %% No unused CID. The one in use only goes to an address
+                    %% the peer did not choose (RFC 9000 Section 9.5).
+                    case State#state.dcid =/= <<>> andalso changed_its_cid(State) of
+                        true -> {State, none, undefined};
+                        false -> Current
+                    end;
+                Bound ->
+                    Bound
+            end;
         false when State#state.dcid =:= <<>> ->
             %% A zero-length CID goes on every path (RFC 9000 Section 5.1.1).
             {State, <<>>, undefined};
@@ -17107,8 +17136,11 @@ follow_handshake_peer(RemoteAddr, Size, Before, #state{remote_addr = Current} = 
     RemoteAddr =/= Current
 ->
     case largest_received(After) =/= largest_received(Before) of
-        true -> challenge_handshake_peer(RemoteAddr, Size, After);
-        false -> After
+        true ->
+            Validated = (Before#state.hs)#hs.address_validated,
+            challenge_handshake_peer(RemoteAddr, Size, Validated, After);
+        false ->
+            After
     end;
 follow_handshake_peer(_RemoteAddr, _Size, _Before, After) ->
     After.
@@ -17116,7 +17148,10 @@ follow_handshake_peer(_RemoteAddr, _Size, _Before, After) ->
 %% RFC 9000 Section 9: a peer that moves before the handshake is
 %% confirmed is validated, which takes a 1-RTT PATH_CHALLENGE. The
 %% client has no other CID yet, so the path keeps the current one.
-challenge_handshake_peer(NewAddr, Size, #state{app_keys = {_, _}, mig = Mig} = State) ->
+%% Validated says whether the address the peer left was validated.
+challenge_handshake_peer(
+    NewAddr, Size, Validated, #state{app_keys = {_, _}, mig = Mig} = State
+) ->
     ChallengeData = crypto:strong_rand_bytes(8),
     Path = #path_state{
         remote_addr = NewAddr,
@@ -17126,7 +17161,11 @@ challenge_handshake_peer(NewAddr, Size, #state{app_keys = {_, _}, mig = Mig} = S
         bytes_sent = 0,
         bytes_received = Size,
         dcid = State#state.dcid,
-        is_nat_rebinding = true,
+        %% Another IP is another path (RFC 9000 Section 9.4), also when the
+        %% peer changes its port there before it was validated.
+        is_nat_rebinding =
+            element(1, NewAddr) =:= element(1, State#state.remote_addr) andalso
+                same_network_path(Mig#mig.pending_peer_validation),
         deadline = erlang:monotonic_time(millisecond) + path_validation_deadline(State)
     },
     State1 = State#state{
@@ -17134,30 +17173,100 @@ challenge_handshake_peer(NewAddr, Size, #state{app_keys = {_, _}, mig = Mig} = S
         mig = Mig#mig{
             pending_peer_validation = Path,
             migration_state = validating_peer,
-            validated_addr = validated_addr(Mig, State#state.remote_addr)
+            validated_addr =
+                case Validated of
+                    true -> validated_addr(Mig, State#state.remote_addr);
+                    false -> validated_addr(Mig, none)
+                end
         }
     },
-    State2 = send_path_challenge(NewAddr, ChallengeData, State1#state.dcid, State1),
-    start_path_validation_timer(State2);
-challenge_handshake_peer(NewAddr, _Size, #state{hs = #hs{address_validated = false}} = State) ->
+    State2 = left_in_handshake(Validated, Size, State, State1),
+    start_path_validation_timer(
+        send_path_challenge(NewAddr, ChallengeData, State2#state.dcid, State2)
+    );
+challenge_handshake_peer(
+    NewAddr, _Size, _Validated, #state{hs = #hs{address_validated = false}} = State
+) ->
     State#state{remote_addr = NewAddr};
-challenge_handshake_peer(_NewAddr, _Size, State) ->
+challenge_handshake_peer(_NewAddr, _Size, _Validated, State) ->
     State.
+
+%% Whether the path being validated differs by its port alone from the one
+%% the estimates are of.
+same_network_path(#path_state{is_nat_rebinding = PortOnly}) -> PortOnly;
+same_network_path(undefined) -> true.
+
+%% The path a peer leaves during the handshake is challenged as well (RFC
+%% 9000 Section 9.3.3), once the peer can answer (rechallenge_pending_path/1).
+left_in_handshake(Validated, Size, Before, #state{mig = Mig} = State) ->
+    #state{remote_addr = Addr, dcid = DCID, hs = Hs, mig = MigBefore} = Before,
+    case MigBefore of
+        #mig{pending_peer_validation = #path_state{} = Left} ->
+            keep_left_path(Left, State);
+        _ when Validated ->
+            State#state{mig = Mig#mig{old_path_validation = old_path_state(Addr, Before)}};
+        _ ->
+            Left = #path_state{
+                remote_addr = Addr,
+                via = current_via(Before),
+                status = validating,
+                bytes_received = max(0, Hs#hs.amp_rx - Size),
+                bytes_sent = Hs#hs.amp_tx,
+                dcid = DCID
+            },
+            keep_left_path(Left, State)
+    end.
+
+%% An address the peer left before it was validated goes on as a probed
+%% path, with its limit, its CID and the challenge it may still answer.
+keep_left_path(#path_state{remote_addr = Addr, via = Via} = Left, State) ->
+    Others = [P || P <- alt_paths(State), not is_path(Addr, Via, P)],
+    keep_probed_path(Left, Others, State).
+
+%% Challenge a path left in the handshake, as far as its limit allows: a
+%% short challenge is followed by a full one once it is answered.
+challenge_left_path(State) ->
+    Unasked = fun
+        (#path_state{status = validating, challenge_data = undefined, short_challenges = []}) ->
+            true;
+        (_) ->
+            false
+    end,
+    case lists:partition(Unasked, alt_paths(State)) of
+        {[#path_state{remote_addr = Addr, via = Via} = Left0 | Rest], Others} ->
+            case challenge_within(path_room(Addr, Via, State), Left0) of
+                {_, []} ->
+                    State;
+                {Left, Frames} ->
+                    State1 = with_alt_path(Left, Rest ++ Others, State),
+                    send_path_frames(Addr, Via, path_dcid(Left, State1), Frames, State1)
+            end;
+        {[], _} ->
+            State
+    end.
 
 %% A challenge sent during the handshake may have reached a client that
 %% could not decrypt it yet. Now that it can, the same challenge goes
-%% again, so whichever copy is answered completes the validation.
+%% again, so whichever copy is answered completes the validation. The time
+%% to answer starts here: a lossy handshake can have used up the first.
 rechallenge_pending_path(
     #state{
-        mig = #mig{
-            pending_peer_validation =
-                #path_state{
-                    status = validating, remote_addr = Addr, challenge_data = Data
-                } = Path
-        }
+        mig =
+            #mig{
+                pending_peer_validation =
+                    #path_state{
+                        status = validating, remote_addr = Addr, challenge_data = Data
+                    } = Path0
+            } = Mig
     } = State
 ) ->
-    send_path_challenge(Addr, Data, path_dcid(Path, State), State);
+    Path = Path0#path_state{
+        challenge_count = 1,
+        deadline = erlang:monotonic_time(millisecond) + path_validation_deadline(State)
+    },
+    State1 = State#state{mig = Mig#mig{pending_peer_validation = Path}},
+    State2 = send_path_challenge(Addr, Data, path_dcid(Path, State1), State1),
+    start_path_validation_timer(challenge_left_path(probe_old_path(State2)));
 rechallenge_pending_path(State) ->
     State.
 
@@ -17214,6 +17323,35 @@ maybe_handle_address_change(
 ) ->
     State;
 maybe_handle_address_change(
+    NewAddr,
+    DataSize,
+    #state{mig = #mig{migration_state = validating_peer, validated_addr = none}} = State
+) ->
+    %% No validated address to go back to, so the newer packet is always
+    %% followed: staying would leave the connection on an address someone
+    %% else may have made up. Without an unused CID the path keeps the
+    %% current one, as it did when the peer first moved, unless the peer
+    %% changed its own (RFC 9000 Section 9.5).
+    Left = (State#state.mig)#mig.pending_peer_validation,
+    Forgotten = forget_peer_validation(State),
+    case maybe_handle_address_change(NewAddr, DataSize, Forgotten) of
+        #state{mig = #mig{migration_state = idle, validated_addr = none}} ->
+            case changed_its_cid(State) of
+                true ->
+                    State;
+                false ->
+                    keep_left_path(
+                        Left, initiate_peer_path_validation(NewAddr, false, DataSize, Forgotten)
+                    )
+            end;
+        #state{mig = #mig{pending_peer_validation = #path_state{} = Next} = Mig} = Moved ->
+            PortOnly = Next#path_state.is_nat_rebinding andalso same_network_path(Left),
+            Pending = Next#path_state{is_nat_rebinding = PortOnly},
+            keep_left_path(Left, Moved#state{mig = Mig#mig{pending_peer_validation = Pending}});
+        Moved ->
+            keep_left_path(Left, Moved)
+    end;
+maybe_handle_address_change(
     NewAddr, DataSize, #state{mig = #mig{migration_state = validating_peer}} = State
 ) ->
     %% RFC 9000 Section 9.3.2: a newer packet from another address ends
@@ -17247,13 +17385,33 @@ maybe_handle_address_change(NewAddr, DataSize, State) ->
 %% may keep its own address, so a change of the local socket alone is a
 %% new path too. A peer with a zero-length CID needs none: that CID goes
 %% on every path (Section 5.1.1).
-maybe_handle_path_change(Via, NewAddr, DataSize, State) ->
+maybe_handle_path_change(Via, NewAddr, DataSize, State0) ->
+    State = keep_current_validation(Via, State0),
     Probed = lists:any(fun(P) -> is_path(NewAddr, Via, P) end, alt_paths(State)),
     KeptCID = Via =:= current_via(State) andalso kept_its_cid(State),
     case Probed orelse has_unused_cid(State) orelse KeptCID orelse State#state.dcid =:= <<>> of
         true -> initiate_peer_path_validation(NewAddr, Via, false, DataSize, State);
-        false -> State
+        false -> State0
     end.
+
+%% The peer moves to the preferred address while the address we send to is
+%% being validated. That one stays in use until the new path validates (RFC
+%% 9000 Section 9.6.2), so it keeps its challenge, and its limit, among the
+%% other paths. Its CID is in use, so it is not that entry's to retire.
+keep_current_validation(
+    Via,
+    #state{
+        remote_addr = Addr,
+        mig = #mig{
+            migration_state = validating_peer,
+            pending_peer_validation = #path_state{remote_addr = Addr, via = Current} = Pending
+        }
+    } = State
+) when Via =/= Current ->
+    Others = [P || P <- alt_paths(State), not is_path(Addr, Current, P)],
+    keep_probed_path(Pending#path_state{dcid_seq = undefined}, Others, State);
+keep_current_validation(_Via, State) ->
+    State.
 
 %% The preferred-address socket the current path sends through,
 %% `undefined' for the listening socket.
@@ -17312,16 +17470,18 @@ account_path_recv(
         mig = Mig#mig{pending_peer_validation = Path#path_state{bytes_received = Rx + Size}}
     });
 account_path_recv(Addr, Via, Size, #state{cfg = #conn_cfg{role = server}, mig = Mig} = State) ->
-    case on_path(Addr, Via, State) of
-        true ->
-            State;
-        false ->
-            case lists:partition(fun(P) -> is_path(Addr, Via, P) end, Mig#mig.alt_paths) of
-                {[#path_state{bytes_received = Rx} = Path | Rest], Others} ->
-                    Paths = [Path#path_state{bytes_received = Rx + Size} | Rest ++ Others],
-                    State#state{mig = Mig#mig{alt_paths = Paths}};
-                {[], _} ->
-                    State#state{mig = Mig#mig{pass_rx = Size}}
+    case lists:partition(fun(P) -> is_path(Addr, Via, P) end, Mig#mig.alt_paths) of
+        {[#path_state{bytes_received = Rx} = Path | Rest], Others} ->
+            Paths = [Path#path_state{bytes_received = Rx + Size} | Rest ++ Others],
+            State1 = State#state{mig = Mig#mig{alt_paths = Paths}},
+            case on_path(Addr, Via, State) of
+                true -> release_held(State1);
+                false -> State1
+            end;
+        {[], _} ->
+            case on_path(Addr, Via, State) of
+                true -> State;
+                false -> State#state{mig = Mig#mig{pass_rx = Size}}
             end
     end;
 account_path_recv(_Addr, _Via, _Size, State) ->
@@ -17391,8 +17551,10 @@ note_amp_send(Packet, _Size, _Room, true, #state{mig = #mig{held = Held} = Mig} 
         %% Already tracked as sent, so loss detection resends what it carried.
         false -> State
     end;
-note_amp_send(_Packet, Size, _Room, false, #state{remote_addr = Addr} = State) ->
-    charge_pending_path(Addr, current_via(State), Size, State).
+note_amp_send(_Packet, Size, _Room, false, #state{remote_addr = {IP, Port} = Addr} = State) ->
+    charge_pending_path(
+        Addr, current_via(State), Size, update_path_bytes_sent(IP, Port, Size, State)
+    ).
 
 %% Send held datagrams, oldest first, as far as the limit allows; all of
 %% them once the address is validated or given up.
@@ -17481,7 +17643,12 @@ start_peer_path_validation(NewAddr, Via, IsNATRebinding, DataSize, NewDCID, NewS
     %% RFC 9000 Section 9.3.2: Also probe the old path to defend against spoofing
     %% An attacker on-path could copy a packet with spoofed source address
     OldAddr = State#state.remote_addr,
-    OldPathState = old_path_state(OldAddr, State),
+    OldPathState =
+        case State#state.mig of
+            %% That one goes on as a probed path (forget_peer_validation/1).
+            #mig{validated_addr = none} -> undefined;
+            _ -> old_path_state(OldAddr, State)
+        end,
 
     %% RFC 9000 §9.3: follow the highest-numbered non-probing packet
     %% immediately (the caller gates on non-probing) and validate in the
@@ -17489,11 +17656,8 @@ start_peer_path_validation(NewAddr, Via, IsNATRebinding, DataSize, NewDCID, NewS
     %% stalls the connection for a full validation round trip per
     %% rebinding; under frequent NAT rebinds the old binding is already
     %% dead and everything sent there is lost, so the transfer dies on
-    %% idle timeout. The §9.3 unvalidated-address send cap is not
-    %% enforced on the 1-RTT path here; noted as a deliberate trade
-    %% (spoofing needs the connection ID, the old path is probed per
-    %% §9.3.2, and a failed validation resets so the true peer's next
-    %% packet re-triggers).
+    %% idle timeout. Until the address validates, path_room/3 limits what
+    %% it is sent.
     case Via =:= current_via(State) of
         true ->
             %% Data follows under the new path's CID at once: the old one
@@ -17543,8 +17707,14 @@ path_cid_for(Addr, true, #state{dcid = DCID} = State) ->
     end;
 path_cid_for(Addr, false, State) ->
     case bind_path_cid(Addr, State) of
-        {ok, State1, DCID, Seq} -> {State1, DCID, Seq};
-        none -> {State, State#state.dcid, undefined}
+        {ok, State1, DCID, Seq} ->
+            {State1, DCID, Seq};
+        none ->
+            %% Only a client that changed its port and its CID at once and
+            %% left no spare gets here. RFC 9000 Section 9.5 would have it
+            %% wait for one; its NAT binding is gone, so it would stall. The
+            %% two ports share an IP, which already links them.
+            {State, State#state.dcid, undefined}
     end.
 
 %% RFC 9000 Section 8.2.1: an old address whose challenge is unanswered
@@ -17665,7 +17835,7 @@ path_retry_interval(State) ->
 
 %% @doc Handle path validation timeout.
 %% RFC 9000 Section 8.2.4: Validation fails after timeout, stay on current path.
--spec handle_path_validation_timeout(#state{}) -> {keep_state, #state{}}.
+-spec handle_path_validation_timeout(#state{}) -> {keep_state, #state{}} | no_validated_address.
 handle_path_validation_timeout(#state{mig = #mig{pending_peer_validation = PathState}} = State) ->
     %% Mark path as failed, stay on current path
     case keep_validating(PathState) of
@@ -17689,6 +17859,8 @@ handle_path_validation_timeout(#state{mig = #mig{pending_peer_validation = PathS
             ),
             State3 = start_path_validation_timer(probe_old_path(State2)),
             {keep_state, State3};
+        false when (State#state.mig)#mig.validated_addr =:= none ->
+            no_validated_address;
         false ->
             {keep_state, abandon_peer_validation(State)}
     end.
@@ -17710,7 +17882,9 @@ abandon_peer_validation(#state{mig = Mig} = State) ->
             undefined -> State#state.remote_addr;
             Validated -> Validated
         end,
-    DCID = validated_dcid(Mig, State#state.dcid),
+    DCID = quic_cid:dcid_to_go_back_to(
+        State#state.cid_pool_state, validated_dcid(Mig, State#state.dcid), State#state.dcid
+    ),
     %% Datagrams held under the abandoned path's CID are not sent to the
     %% old address; loss recovery repeats what they carried.
     Held =
@@ -17732,7 +17906,26 @@ abandon_peer_validation(#state{mig = Mig} = State) ->
             path_validation_token = undefined
         }
     },
-    release_held(retire_abandoned_path_cid(Mig#mig.pending_peer_validation, State1)).
+    %% The CID used until now can have been on other paths too, before one
+    %% with a CID of its own was validated.
+    State2 = retire_abandoned_path_cid(Mig#mig.pending_peer_validation, State1),
+    release_held(retire_left_dcids([State#state.dcid], [DCID], State2)).
+
+%% The validation of a path the peer left before any of its addresses was
+%% validated. What was held for that path is not sent: loss recovery
+%% repeats what it carried. Sends nothing, as the caller may go back to the
+%% state it had; keep_left_path/2 follows once the peer has moved.
+forget_peer_validation(#state{mig = Mig} = State) ->
+    State#state{
+        dcid = validated_dcid(Mig, State#state.dcid),
+        mig = Mig#mig{
+            held = [],
+            pending_peer_validation = undefined,
+            old_path_validation = undefined,
+            validated_dcid = undefined,
+            migration_state = idle
+        }
+    }.
 
 %% @doc Handle PATH_RESPONSE frame.
 %% Validates the response against pending challenges.
@@ -17777,7 +17970,7 @@ handle_alt_path_response(ResponseData, State) ->
         )
     of
         {[Path | _], Others} ->
-            check_alt_path_mtu(Path, Others, State);
+            release_held(check_alt_path_mtu(Path, Others, State));
         {[], _} ->
             %% Check alt_paths (client validating paths)
             case find_path_by_challenge(ResponseData, (State#state.mig)#mig.alt_paths) of
@@ -17798,7 +17991,12 @@ handle_alt_path_response(ResponseData, State) ->
                             %% The path quic:migrate/1 moved to.
                             maybe_send_pmtu_probe(reset_path_estimates(State1));
                         false ->
-                            maybe_migrate_to_preferred_address(ValidatedPath, State1)
+                            maybe_migrate_to_preferred_address(
+                                ValidatedPath,
+                                left_path_validated(
+                                    ValidatedPath, current_path_validated(ValidatedPath, State1)
+                                )
+                            )
                     end;
                 not_found ->
                     %% Check current path (if we sent challenge on current path)
@@ -17815,6 +18013,55 @@ handle_alt_path_response(ResponseData, State) ->
                     end
             end
     end.
+
+%% The address a server sends to validated while the preferred address was
+%% being validated (keep_current_validation/2): it is the one to go back to.
+current_path_validated(
+    #path_state{remote_addr = Addr, via = Via},
+    #state{cfg = #conn_cfg{role = server}, mig = Mig} = State
+) ->
+    case on_path(Addr, Via, State) andalso Mig#mig.validated_addr =/= undefined of
+        true ->
+            OldDCID = validated_dcid(Mig, State#state.dcid),
+            State1 = State#state{
+                mig = Mig#mig{validated_addr = undefined, validated_dcid = undefined}
+            },
+            release_held(retire_replaced_dcid(OldDCID, State#state.dcid, State1));
+        false ->
+            State
+    end;
+current_path_validated(_Path, State) ->
+    State.
+
+%% Another path than the one in use has answered while no address was
+%% validated: there is one to go back to now, under the CID of that path
+%% (RFC 9000 Section 9.3.2). The CID it replaces is not needed any more.
+%% At another IP than the one in use, congestion control and RTT start anew
+%% (Section 9.4).
+left_path_validated(
+    #path_state{remote_addr = Addr, via = Via} = Path,
+    #state{dcid = Used, mig = #mig{validated_addr = none, alt_paths = Paths} = Mig} = State
+) ->
+    case Via =:= current_via(State) of
+        true ->
+            DCID = path_dcid(Path, State),
+            State1 = State#state{
+                mig = Mig#mig{
+                    validated_addr = Addr,
+                    validated_dcid = DCID,
+                    alt_paths = [P || P <- Paths, not is_path(Addr, Via, P)]
+                }
+            },
+            State2 = retire_left_dcids([validated_dcid(Mig, Used)], [DCID, Used], State1),
+            case {Addr, State#state.remote_addr} of
+                {{IP, _}, {IP, _}} -> State2;
+                _ -> reset_path_estimates(State2)
+            end;
+        false ->
+            State
+    end;
+left_path_validated(_Path, State) ->
+    State.
 
 %% @doc Check if PATH_RESPONSE matches new or old path validation challenge.
 %% RFC 9000 Section 9.3.2: Both old and new paths are probed during migration.
@@ -17906,7 +18153,8 @@ handle_peer_path_validated(PendingPath, #state{mig = #mig{path_validation_timer 
     %% RFC 9000 Section 9.5: the path already probed under its own CID, so
     %% that one is promoted here rather than a new one being chosen; the CID
     %% the old path used is then retired.
-    OldDCID = validated_dcid(State#state.mig, State#state.dcid),
+    UsedDCID = State#state.dcid,
+    OldDCID = validated_dcid(State#state.mig, UsedDCID),
     NewDCID = path_dcid(PendingPath, State),
     ValidatedPath = PendingPath#path_state{
         status = validated,
@@ -17915,10 +18163,20 @@ handle_peer_path_validated(PendingPath, #state{mig = #mig{path_validation_timer 
     },
     State1 = (use_via(PendingPath#path_state.via, State))#state{dcid = NewDCID},
     %% Complete migration to the new peer address
-    State2 = retire_replaced_dcid(OldDCID, NewDCID, complete_migration(ValidatedPath, State1)),
+    State2 = retire_left_dcids(
+        [OldDCID, UsedDCID], [NewDCID], complete_migration(ValidatedPath, State1)
+    ),
+    %% Datagrams held under another CID are not sent to the new path: loss
+    %% recovery repeats what they carried.
+    Held =
+        case UsedDCID of
+            NewDCID -> (State2#state.mig)#mig.held;
+            _ -> []
+        end,
     %% Clear pending validation state including old path validation
     State3 = release_held(State2#state{
         mig = (State2#state.mig)#mig{
+            held = Held,
             pending_peer_validation = undefined,
             old_path_validation = undefined,
             old_path_probe = undefined,
@@ -17929,8 +18187,20 @@ handle_peer_path_validated(PendingPath, #state{mig = #mig{path_validation_timer 
             path_validation_token = undefined
         }
     }),
-    %% An active migration reset PMTU to the base size; search again.
-    maybe_send_pmtu_probe(State3).
+    %% RFC 9000 Section 9.3: a token for the address just validated. An
+    %% active migration reset PMTU to the base size; search again.
+    maybe_send_pmtu_probe(maybe_send_new_token(State3)).
+
+%% Retire the CIDs of the paths the peer left, unless in use, with what is
+%% kept of those paths.
+retire_left_dcids(DCIDs, InUse, #state{mig = Mig} = State) ->
+    case lists:usort(DCIDs) -- InUse of
+        [] ->
+            State;
+        Left ->
+            Paths = [P || P <- Mig#mig.alt_paths, not lists:member(P#path_state.dcid, Left)],
+            lists:foldl(fun retire_path_cid/2, State#state{mig = Mig#mig{alt_paths = Paths}}, Left)
+    end.
 
 %% @doc Auto-migrate to preferred address if the validated path matches.
 %% RFC 9000 Section 9.6: Client SHOULD migrate to validated preferred address.
@@ -18138,12 +18408,7 @@ add_peer_connection_id(SeqNum, RetirePrior, CID, ResetToken, #state{cid_pool_sta
                 State
             );
         {error, retire_limit_exceeded} ->
-            %% RFC 9000 Section 5.1.2
-            close_with_transport_error(
-                ?QUIC_CONNECTION_ID_LIMIT_ERROR,
-                <<"too many unacknowledged RETIRE_CONNECTION_ID">>,
-                State
-            );
+            retire_limit_close(State);
         {ok, NewPool, ToRetire} ->
             %% RFC 9000 §5.1.2: if the CID we are sending with is among
             %% the retired ones, switch to an active CID BEFORE retiring.
@@ -18155,6 +18420,14 @@ add_peer_connection_id(SeqNum, RetirePrior, CID, ResetToken, #state{cid_pool_sta
             %% The entries go once the peer acknowledges their retirement.
             send_retire_connection_ids(ToRetire, State0)
     end.
+
+%% RFC 9000 Section 5.1.2
+retire_limit_close(State) ->
+    close_with_transport_error(
+        ?QUIC_CONNECTION_ID_LIMIT_ERROR,
+        <<"too many unacknowledged RETIRE_CONNECTION_ID">>,
+        State
+    ).
 
 replace_retired_dcid(#state{cid_pool_state = Pool, dcid = DCID} = State) ->
     case quic_cid:replacement_for_retired_dcid(Pool, DCID) of
