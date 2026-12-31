@@ -65,7 +65,7 @@ code: 9283 (RFC 9000 Section 9.3, validation may be skipped only for an
 address validated recently) and 9404 (RFC 9846 Section 4.2.2, still only
 reported).
 
-**Version: 3.7.0.** There is a new option, and `max_owner_queue` now also
+**Version: 3.6.1** (the maintainer's choice). There is a new option, and `max_owner_queue` now also
 counts for the owner of an HTTP/3 connection.
 
 ## Update of 2026-12-30, for the release after 3.5.0

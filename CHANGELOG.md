@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [3.7.0] - 2026-12-31
+## [3.6.1] - 2026-12-31
 
 ### Added
 - With `notify_peer_address => true`, a connection tells its owner each time
