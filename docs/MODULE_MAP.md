@@ -12,7 +12,7 @@ In this order, they give you the whole path of a connection without opening the 
 4. `src/quic_varint.erl` (112) is the encoding everything else is built from.
 5. `src/quic_crypto.erl` (671) is the key schedule, and `src/quic_aead.erl` packet protection.
 6. `src/quic_cc.erl` (459) is the congestion control behaviour, with `quic_loss` and `quic_ack` beside it.
-7. `src/quic_connection.erl` (19,607) is the state machine everything above meets in. Read it by section banner, not top to bottom.
+7. `src/quic_connection.erl` (19,839) is the state machine everything above meets in. Read it by section banner, not top to bottom.
 
 ## Layers
 
@@ -40,7 +40,7 @@ Most called, so most expensive to change:
 | `quic_redact` | 271 | 12 | 0 |
 | `quic_cert` | 596 | 9 | 0 |
 | `quic_varint` | 112 | 8 | 0 |
-| `quic_connection` | 19,224 | 7 | 30 |
+| `quic_connection` | 19,839 | 7 | 30 |
 | `quic` | 1,280 | 7 | 7 |
 | `quic_crypto` | 671 | 7 | 1 |
 | `quic_listener` | 2,194 | 6 | 14 |

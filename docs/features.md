@@ -66,28 +66,40 @@
   control and RTT (Section 9.4)
 - [x] A new address validation token once a new address is validated (Section 9.3)
 
-Not followed, on purpose:
+How the rules on connection IDs apply (Section 9.5):
 
-- When only the client's port changed, or the client has no spare connection
-  ID to offer, the address it left is challenged under the ID in use (Section
-  9.3.3), so both addresses see the same ID (Section 9.5). The same happens when
-  the client left the server a single ID, and the server goes back to the
-  earlier address or on to the preferred one.
-- A client that changes address before its hello has fully arrived is not
-  asked at the first one (Section 9.3.3): there are no keys yet for a
-  challenge, and nothing is sent to that address any more.
-- An acknowledgement of 0-RTT data does not count for the limit on an address
-  that is not validated yet (Section 8.1). It is a few dozen bytes for data
-  the client sent.
-- At most 64 PATH_CHALLENGE frames of one packet are answered (Section 8.2.2).
-  A peer has no reason to send more than one (Section 8.2.1).
-- After a client moved to the preferred address, a newer packet at the old
-  server address is still read, and validated as a move back (Section 9.6.2
-  says it SHOULD be dropped).
-- A client that changes its port and its connection ID at the same time, and
-  has given no spare one, is still answered under the current ID. Section 9.5
-  forbids it. Waiting for a new ID would stall a client whose NAT forgot it,
-  and the two ports share an IP address, which already links them.
+- A client that a NAT moves keeps sending to the same connection ID of the
+  server. It is then followed under the ID in use, whether it gave spare ones
+  or not. The address it left is challenged under that ID as well (Section
+  9.3.3).
+- A client that also changed its own connection ID is followed only under one
+  the server has not used at another address. If it gave none, the server stays
+  at the old address until it does (Section 9.3).
+- The same holds when the server goes back to an earlier address or on to its
+  preferred one, and when a client moves to that one: with no ID for it, nothing
+  is sent there until the peer gives one.
+- An ID is never used from two addresses of the server.
+
+A packet can hold any number of PATH_CHALLENGE frames, though a peer has no
+reason to send more than one (Section 8.2.1). The first 64 are answered, in one
+packet, and while the congestion window is full only the two latest answers
+wait. The excess is dropped, which Section 21.9 allows (erratum 8875).
+
+Where a server differs from RFC 9000:
+
+- **A NAT moves the client just as it takes up the server's connection ID.** In
+  the handshake a client goes from the ID it made up to the one the server chose
+  (Section 7.2). If its address changes with that same packet, the server follows
+  it under the client ID in use. Section 9.5 allows that only for packets that
+  carry the same ID as before. The client cannot give another ID before the
+  handshake is complete, so the handshake would time out otherwise. Any other
+  change of ID in the handshake is not followed.
+- **The preferred address is on the port of a listener bound to all
+  addresses.** Such a socket does not tell which address a packet was sent to.
+  The server then does not see the client move to the preferred address: it does
+  not validate that path or answer from there, and does not drop newer packets
+  at the old address (Section 9.6.2). Give the preferred address a port of its
+  own, or bind the listener to its address.
 
 ### Connection ID Management
 - [x] Multiple connection IDs

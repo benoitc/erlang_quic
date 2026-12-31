@@ -10,6 +10,9 @@ All notable changes to this project will be documented in this file.
   the first address without a limit. The server now closes the connection
   silently, since it has no validated address to go back to (RFC 9000
   Section 9.3.2). The owner gets `{closed, path_validation_failed}`.
+- A client that changed address before its hello had fully arrived was not
+  asked whether it was still at the first one. It is now, once the handshake
+  is complete (RFC 9000 Section 9.3.3).
 - The address a client leaves is now asked whether it still works in three
   more cases: after a move during the handshake, a move to the preferred
   address, and a move there after probing it (RFC 9000 Section 9.3.3).
@@ -17,6 +20,19 @@ All notable changes to this project will be documented in this file.
 - A probe from an address the client chose was answered under the connection
   ID in use when the client had given no spare one. It now goes unanswered
   until there is one (RFC 9000 Section 9.5).
+- A client that changed its port and its own connection ID at the same time,
+  without giving a spare one, was answered at the new port under the ID used
+  at the old one. The server now follows it once it gives another ID (RFC 9000
+  Section 9.5). A client that a NAT moves keeps its ID, and is followed at
+  once as before.
+- When a client had retired its connection IDs and left a single one, the
+  server used it for two addresses: it went back to an earlier address with
+  it, or on to its preferred address, and so did a client that moved there.
+  Nothing is now sent to such an address until the peer gives an ID for it (RFC
+  9000 Section 9.5).
+- A client that a NAT moved again before its last address was validated cost
+  the server another connection ID, or was not followed when it had migrated
+  just before. It now goes on under the ID it has (RFC 9000 Section 9.5).
 - A client that moved to another IP address during the handshake, or again
   before its first move was validated, kept the congestion window and
   round-trip time of the earlier address (RFC 9000 Section 9.4). The owner
@@ -34,6 +50,9 @@ All notable changes to this project will be documented in this file.
   moved to an address it had probed was given it a second time, and the rest
   of a long certificate chain went to the address the client had just left.
   It now counts only what each address sent (RFC 9000 Section 8).
+- An acknowledgement of 0-RTT data did not count for that limit. Everything
+  sent to the address now does, and what is over the limit waits (RFC 9000
+  Section 8.1).
 - During the handshake, a server used part of what it may send to a client's
   new address for a path challenge the client could not read yet. When there
   is no room for both, the handshake now goes first and the challenge follows,
@@ -64,6 +83,11 @@ All notable changes to this project will be documented in this file.
   while the server was validating that address and had no spare connection ID
   (RFC 9000 Sections 8.2.2 and 9.6.2). What a server sent on one of its
   sockets also counted for the same client address on the other.
+- After a client had moved to the server's preferred address, a newer packet
+  at the address it left was read, and could move the connection back. It is
+  now dropped, while delayed packets are still read (RFC 9000 Section 9.6.2).
+- A server kept every path challenge of a packet before it answered the first
+  64. It now drops the excess as it reads (RFC 9000 Section 21.9).
 - The answer to a path challenge was not padded during the handshake, and
   went to the current address instead of the one that asked (RFC 9000 Section
   8.2.2).

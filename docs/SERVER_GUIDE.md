@@ -515,12 +515,12 @@ Server state machine:
     │ PATH_RESPONSE received          │ timeout (3*PTO)     │
     │ (matching challenge)            │ retry up to 3x      │
     ▼                                 ▼                      │
-  complete_migration()            stay on current path ──────┘
+  complete_migration()            back to the last address ──┘
     │
     │ - Reset congestion control
     │ - Reset loss detection
     │ - Reset PMTU to 1200
-    │ - Switch to fresh CID
+    │ - Retire the old path's CID
     ▼
   idle (new path active)
 ```
@@ -529,7 +529,8 @@ Server state machine:
    - Updates `remote_addr` to the new address
    - Resets congestion control (new path may have different RTT/bandwidth)
    - Resets PMTU discovery (new path may have different MTU)
-   - Switches to a fresh Connection ID (prevents path linkability)
+   - Retires the connection ID of the old path. The new path has its own since
+     its first packet, unless a NAT moved the client
 
 ### Preferred Address
 
@@ -541,13 +542,18 @@ Servers can advertise a preferred address for clients to migrate to:
     cert => Cert,
     key => Key,
     %% Client will validate and migrate to this address
-    preferred_ipv4 => {{203, 0, 113, 10}, 4433},
-    preferred_ipv6 => {{16#2001, 16#db8, 0, 0, 0, 0, 0, 1}, 4433}
+    preferred_ipv4 => {{203, 0, 113, 10}, 4434},
+    preferred_ipv6 => {{16#2001, 16#db8, 0, 0, 0, 0, 0, 1}, 4434}
 }).
 
 %% Client automatically validates and migrates to preferred address
 %% after receiving server's transport parameters
 ```
+
+Use another port than the listener's, as above, or bind the listener to one
+address. A listener on all addresses that shares its port with the preferred
+address cannot tell the two apart, so the server does not notice that the client
+moved.
 
 ### Disabling Migration
 
@@ -571,7 +577,7 @@ The server tracks migration state in the connection record:
 
 | Field | Description |
 |-------|-------------|
-| `migration_state` | `idle` or `validating_peer` |
+| `migration_state` | `idle`, `validating_peer`, or `no_dcid`: back at the last validated address, and waiting for the client to give a connection ID to send there with |
 | `pending_peer_validation` | Path being validated |
 | `path_validation_timer` | Timer reference (3 * PTO timeout) |
 | `peer_disable_migration` | Peer's transport param setting |

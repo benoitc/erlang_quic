@@ -18435,11 +18435,8 @@ forget_peer_validation(#state{mig = Mig} = State) ->
 handle_path_response(ResponseData, State) ->
     %% Validation matches on the 64-bit challenge data carried in an
     %% AEAD-protected packet, so off-path forgery is infeasible. RFC 9000
-    %% §8.2.3 also expects the response on the path the challenge was sent;
-    %% we do not additionally bind it to the source address (an on-path
-    %% observer could otherwise answer from a different path). Noted as a
-    %% known limitation; a source-address check would interact with NAT
-    %% rebinding and is deferred.
+    %% Section 8.2.3: a response received on any path validates the path the
+    %% challenge was sent on.
     %% First check if this is a response to peer address validation (server validating client)
     case check_peer_validation_response(ResponseData, State) of
         {new_path_validated, PendingPath, State1} ->

@@ -451,15 +451,32 @@ When a client's packets come from another address, the server:
 4. Resets congestion control, RTT and PMTU once the path is validated, unless
    only the port changed (Section 9.4)
 
-A client moving to the preferred address is the exception: the server answers
-from the original one until the new path is validated (Section 9.6.2). A
+Each of these needs a connection ID the client can be sent there (Section 9.5).
+`path_cid_for/4` chooses it. An unused one always serves. The one in use serves
+only when the packets come in on the same socket and carry the same ID of ours as
+before (`continued_cid/2`), which is what a NAT leaves unchanged. Without either
+the server does not follow. When it goes back to an address it has no ID for,
+`migration_state` is `no_dcid`: nothing is sent until the client gives one.
+
+A client moving to the preferred address is the exception to step 1: the server
+answers from the original one until the new path is validated (Section 9.6.2). A
 challenge from the client there is answered as part of that path, under its
-connection ID and within its limit. After a move during the handshake, the
-challenge goes out at once only if that leaves room for the handshake, and
-again when the handshake is complete, since the client cannot be sure to read
-it before. If none of the client's addresses validates, the connection closes
-with `path_validation_failed`. What is
-not followed on purpose is listed under Connection Migration in
+connection ID and within its limit. Once the server has moved, a newer packet at
+the original address is dropped after it is decrypted (`drop_unwanted/2`), and a
+delayed one is read.
+
+After a move during the handshake, the challenge goes out at once only if that
+leaves room for the handshake, and again when the handshake is complete, since
+the client cannot be sure to read it before. An address the client left before
+there were 1-RTT keys is kept, with its limit, and challenged at that point too.
+If none of the client's addresses validates, the connection closes with
+`path_validation_failed`.
+
+The limit of step 2 also covers the 1-RTT packets a server sends before the
+handshake is complete, such as acknowledgements of 0-RTT data. What does not fit
+is held (`must_hold/3`), up to 64 datagrams, and loss recovery repeats the rest.
+
+Where the server differs from RFC 9000 is listed under Connection Migration in
 [features.md](features.md).
 
 With `notify_peer_address`, `server_recv_pass/4` in `quic_connection` holds
