@@ -542,6 +542,8 @@
     %% when the path is abandoned (RFC 9000 Section 9.5)
     dcid :: binary() | undefined,
     dcid_seq :: non_neg_integer() | undefined,
+    %% Server side: the CID of ours the peer sent to on this path
+    peer_dcid :: binary() | undefined,
 
     %% NAT rebinding vs active migration (RFC 9000 Section 9.3)
     %% NAT rebinding: only port changed, same IP

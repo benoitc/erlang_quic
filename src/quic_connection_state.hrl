@@ -466,6 +466,8 @@
     validated_addr :: {inet:ip_address(), inet:port_number()} | none | undefined,
     %% and the CID sent to it
     validated_dcid :: binary() | undefined,
+    %% and the one of ours it used there
+    validated_peer_dcid :: binary() | undefined,
     %% 1-RTT datagrams held back by the amplification limit, newest first,
     %% at most ?MAX_HELD_DATAGRAMS
     held = [] :: [binary()],

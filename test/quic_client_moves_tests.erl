@@ -11,6 +11,7 @@
 -include_lib("quic/src/quic_connection_state.hrl").
 
 -define(FIRST, {{127, 0, 0, 1}, 40000}).
+-define(OTHER_PORT, {{127, 0, 0, 1}, 40009}).
 -define(OTHER_IP, {{127, 0, 0, 9}, 40001}).
 -define(THIRD_IP, {{127, 0, 0, 8}, 40002}).
 
@@ -36,22 +37,182 @@ retired_ids_leave_every_path_test() ->
     [?assertNot(lists:member(C, retired(S3))) || C <- [S3#state.dcid, Back, Alt#path_state.dcid]].
 
 %% The client probed with no spare ID, replaced its only one, then moves to
-%% where it probed: no data goes there under the old one. Another port is
-%% followed under the new ID, another IP once the client gives a spare.
+%% where it probed: no data goes there under the old one. A client that kept
+%% the ID of ours it sends to is followed under the new one; another once it
+%% gives a spare.
 a_retired_id_does_not_come_back_with_a_probed_path_test() ->
     lists:foreach(
-        fun({Addr, Followed}) ->
+        fun({Move, Addr, Followed}) ->
             #state{mig = Mig} = S0 = server(2, 0),
             Probed = #path_state{remote_addr = Addr, status = validating, dcid = <<"peer-cid">>},
             S1 = new_id(1, 1, S0#state{mig = Mig#mig{alt_paths = [Probed]}}),
             ?assertEqual([<<"peer-cid">>], retired(S1)),
-            S2 = move(Addr, S1),
+            S2 = Move(Addr, S1),
             ?assertEqual({Followed, <<"spare-c1">>}, {S2#state.remote_addr, S2#state.dcid}),
-            S3 = move(Addr, new_id(2, 1, S2)),
+            S3 = Move(Addr, new_id(2, 1, S2)),
             ?assertEqual(Addr, S3#state.remote_addr),
             ?assertNot(lists:member(S3#state.dcid, retired(S3)))
         end,
-        [{{{127, 0, 0, 1}, 40009}, {{127, 0, 0, 1}, 40009}}, {?OTHER_IP, ?FIRST}]
+        [
+            {fun move/2, ?OTHER_PORT, ?OTHER_PORT},
+            {fun move/2, ?OTHER_IP, ?OTHER_IP},
+            {fun migrate/2, ?OTHER_PORT, ?FIRST},
+            {fun migrate/2, ?OTHER_IP, ?FIRST}
+        ]
+    ).
+
+%% A NAT changes the address and nothing else: the client is followed under the
+%% ID it has, whether it gave spare ones or not (Section 9.5).
+a_rebinding_is_followed_without_a_spare_id_test() ->
+    lists:foreach(
+        fun(Addr) ->
+            S = move(Addr, server(2, 0)),
+            ?assertEqual({Addr, <<"peer-cid">>}, {S#state.remote_addr, S#state.dcid}),
+            Again = move(?THIRD_IP, S),
+            ?assertEqual({?THIRD_IP, <<"peer-cid">>}, {Again#state.remote_addr, Again#state.dcid})
+        end,
+        [?OTHER_PORT, ?OTHER_IP]
+    ).
+
+%% A client that changes its address and its own ID, and gave no spare, is not
+%% sent the ID it had at the first address (Section 9.5). It is followed with
+%% the first packet that brings one.
+a_client_that_changed_its_id_is_followed_once_it_gives_one_test() ->
+    with_socket(fun(Addr, Sock) ->
+        #state{hs = Hs} = S = server(2, 0),
+        S0 = S#state{hs = Hs#hs{tls_state = handshake_complete}},
+        S1 = arrives(1, [ping], Addr, S0),
+        ?assertEqual(1, (S1#state.pn_app)#pn_space.largest_recv),
+        ?assertEqual({?FIRST, <<"peer-cid">>}, {S1#state.remote_addr, S1#state.dcid}),
+        ?assertEqual(undefined, quic_connection_test_support:pending_peer_path(S1)),
+        ?assertEqual([], received(Sock)),
+        S2 = arrives(2, [{new_connection_id, 1, 0, <<"spare-c1">>, <<1:128>>}, ping], Addr, S1),
+        ?assertEqual({Addr, <<"spare-c1">>}, {S2#state.remote_addr, S2#state.dcid}),
+        Sent = received(Sock),
+        ?assertNotEqual([], Sent),
+        ?assertEqual([], [D || <<_, "peer-cid", _/binary>> = D <- Sent])
+    end).
+
+%% With no validated address yet either, and after a move the server gave up.
+a_client_that_changed_its_id_again_waits_too_test() ->
+    #state{mig = Mig} = S1 = migrate(?OTHER_IP, server(2, 1)),
+    ?assertEqual(<<"spare-c1">>, S1#state.dcid),
+    S2 = S1#state{mig = Mig#mig{peer_dcid = <<"own-cid1">>}},
+    Unvalidated = S2#state{mig = (S2#state.mig)#mig{validated_addr = none}},
+    Stays = migrate(?THIRD_IP, <<"own-cid2">>, Unvalidated),
+    ?assertEqual({?OTHER_IP, <<"spare-c1">>}, {Stays#state.remote_addr, Stays#state.dcid}),
+    %% Back at the first address, the ID there goes with the one of ours that
+    %% was used there, not with the later one.
+    Back = quic_connection:abandon_peer_validation(S2),
+    ?assertEqual({?FIRST, <<"peer-cid">>}, {Back#state.remote_addr, Back#state.dcid}),
+    ?assertEqual(?FIRST, (migrate(?THIRD_IP, <<"own-cid1">>, Back))#state.remote_addr),
+    ?assertEqual(?THIRD_IP, (migrate(?THIRD_IP, <<"own-cid0">>, Back))#state.remote_addr).
+
+%% A NAT moves a client that has just migrated: it goes on under the ID it was
+%% given for that, and the first address stays the one to go back to.
+a_rebinding_after_a_migration_keeps_the_new_id_test() ->
+    #state{mig = Mig} = S1 = migrate(?OTHER_IP, server(2, 1)),
+    S2 = S1#state{mig = Mig#mig{peer_dcid = <<"own-cid1">>}},
+    #path_state{challenge_data = There} = quic_connection_test_support:pending_peer_path(S2),
+    S3 = migrate(?THIRD_IP, S2),
+    ?assertEqual({?THIRD_IP, <<"spare-c1">>}, {S3#state.remote_addr, S3#state.dcid}),
+    ?assertEqual([], retired(S3)),
+    #path_state{challenge_data = Here} = quic_connection_test_support:pending_peer_path(S3),
+    Back = quic_connection:abandon_peer_validation(S3),
+    ?assertEqual({?FIRST, <<"peer-cid">>}, {Back#state.remote_addr, Back#state.dcid}),
+    %% If the one it was moved from answers, that is the last validated one.
+    Later = quic_connection:abandon_peer_validation(
+        quic_connection:handle_path_response(There, S3)
+    ),
+    ?assertEqual({?OTHER_IP, <<"spare-c1">>}, {Later#state.remote_addr, Later#state.dcid}),
+    Done = quic_connection:handle_path_response(Here, S3),
+    ?assertEqual({?THIRD_IP, <<"spare-c1">>}, {Done#state.remote_addr, Done#state.dcid}),
+    ?assertEqual([<<"peer-cid">>], retired(Done)).
+
+%% The same on the way to the preferred address: its path has an ID of its own,
+%% which goes on there and on no other socket.
+a_rebinding_on_the_preferred_address_keeps_its_id_test() ->
+    {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
+    To = fun(Addr, OwnCID, #state{mig = Mig} = S) ->
+        quic_connection:maybe_handle_address_change(
+            {path, Via, Addr}, 1200, S#state{mig = Mig#mig{pass_dcid = OwnCID}}
+        )
+    end,
+    Path = fun quic_connection_test_support:pending_peer_path/1,
+    S1 = To(?FIRST, <<"own-cid1">>, server(2, 1)),
+    ?assertMatch(#path_state{via = Via, dcid = <<"spare-c1">>}, Path(S1)),
+    S2 = To(?OTHER_PORT, <<"own-cid1">>, S1),
+    ?assertMatch(#path_state{remote_addr = ?OTHER_PORT, dcid = <<"spare-c1">>}, Path(S2)),
+    ?assertEqual({<<"peer-cid">>, []}, {S2#state.dcid, retired(S2)}),
+    %% One that changed its own ID as well needs another.
+    ?assertMatch(#path_state{remote_addr = ?FIRST}, Path(To(?OTHER_PORT, <<"own-cid2">>, S1))),
+    %% Nor does the ID used on the other socket serve here.
+    None = To(?FIRST, <<"own-cid0">>, server(2, 0)),
+    ?assertEqual({undefined, <<"peer-cid">>}, {Path(None), None#state.dcid}),
+    gen_udp:close(Via).
+
+%% An ID that went on from one address to the next is retired with the last of
+%% them, so that the client can give another. With none left its next move could
+%% not be followed.
+an_id_kept_across_a_rebinding_is_retired_with_its_path_test() ->
+    {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
+    To = fun(Addr, #state{mig = Mig} = S) ->
+        quic_connection:maybe_handle_address_change(
+            {path, Via, Addr}, 1200, S#state{mig = Mig#mig{pass_dcid = <<"own-cid1">>}}
+        )
+    end,
+    S1 = quic_connection:abandon_peer_validation(To(?OTHER_PORT, To(?FIRST, server(2, 1)))),
+    gen_udp:close(Via),
+    ?assertEqual({<<"peer-cid">>, [<<"spare-c1">>]}, {S1#state.dcid, retired(S1)}),
+    ?assertEqual(?OTHER_IP, (migrate(?OTHER_IP, new_id(2, 0, S1)))#state.remote_addr),
+    %% The same without a preferred address, where the addresses it left keep
+    %% it until they are forgotten.
+    Second = migrate(?OTHER_IP, server(3, 1)),
+    #state{mig = Mig2} = Second,
+    Third = migrate(?THIRD_IP, Second#state{mig = Mig2#mig{peer_dcid = <<"own-cid1">>}}),
+    Back = quic_connection:abandon_peer_validation(Third),
+    ?assertEqual({?FIRST, [<<"spare-c1">>]}, {Back#state.remote_addr, retired(Back)}),
+    %% One in use elsewhere stays.
+    Kept = quic_connection:abandon_peer_validation(move(?OTHER_PORT, server(2, 1))),
+    ?assertEqual({<<"peer-cid">>, []}, {Kept#state.dcid, retired(Kept)}).
+
+%% In the handshake the client can give no spare ID. It goes from the ID it
+%% made up to the one it was told to use (Section 7.2), and may be moved by a
+%% NAT at the same time; any other change of ID is one of its own.
+a_client_is_followed_in_the_handshake_under_the_id_it_was_told_to_use_test() ->
+    Follow = fun(Used, Now) ->
+        #state{mig = Mig} = S = unvalidated(server(2, 0)),
+        Followed = follow(
+            ?OTHER_IP, 1200, S#state{mig = Mig#mig{peer_dcid = Used, pass_dcid = Now}}
+        ),
+        Followed#state.remote_addr
+    end,
+    ?assertEqual(?OTHER_IP, Follow(<<"made-up!">>, <<"made-up!">>)),
+    ?assertEqual(?OTHER_IP, Follow(<<"made-up!">>, <<"own-cid0">>)),
+    ?assertEqual(?OTHER_IP, Follow(<<"own-cid0">>, <<"own-cid0">>)),
+    ?assertEqual(?FIRST, Follow(<<"own-cid0">>, <<"own-cid1">>)),
+    ?assertEqual(?FIRST, Follow(<<"own-cid0">>, <<"made-up!">>)).
+
+%% The ID is read from the datagram, as is the one the client uses while it
+%% stays where it is.
+the_id_of_a_handshake_datagram_is_known_test() ->
+    S = unvalidated(server(2, 0)),
+    Long = <<16#c0, 1:32, 8, "made-up!", 0>>,
+    ?assertMatch(
+        #state{mig = #mig{pass_dcid = <<"made-up!">>}}, quic_connection:with_pass_dcid(Long, S)
+    ),
+    #state{hs = Hs, mig = Mig} = S,
+    Newer = S#state{
+        hs = Hs#hs{pn_initial = #pn_space{largest_recv = 4}},
+        mig = Mig#mig{pass_dcid = <<"made-up!">>}
+    },
+    ?assertMatch(
+        #state{mig = #mig{peer_dcid = <<"made-up!">>, pass_dcid = undefined}},
+        quic_connection:note_hs_dcid(?FIRST, S, Newer)
+    ),
+    ?assertMatch(
+        #state{mig = #mig{peer_dcid = <<"own-cid0">>, pass_dcid = undefined}},
+        quic_connection:note_hs_dcid(?OTHER_IP, S, Newer)
     ).
 
 %% The same for a client that moves again during the handshake, before any
@@ -716,6 +877,24 @@ a_kept_probe_counts_its_own_size_test() ->
         ?assertEqual({?FIRST, 1300}, {S1#state.current_packet_source, (S1#state.mig)#mig.pass_rx})
     end).
 
+%% Nor is it answered under the ID in use when it was sent to another of ours
+%% than the client uses (Section 9.5), whatever that datagram was sent to.
+a_kept_probe_counts_its_own_id_test() ->
+    with_socket(fun(Addr, Sock) ->
+        Kept = fun(OwnCID) ->
+            #state{hs = Hs} = S = server(2, 0),
+            Probe = packet(6, [{path_challenge, <<1:64>>}], OwnCID, S),
+            #state{mig = Mig} = quic_connection:replay_early_packets(S#state{
+                hs = Hs#hs{tls_state = handshake_complete, early_packets = [{app, Probe, Addr}]},
+                current_packet_source = ?FIRST
+            }),
+            ?assertEqual(<<"own-cid0">>, Mig#mig.pass_dcid),
+            length(received(Sock))
+        end,
+        ?assertEqual(1, Kept(<<"own-cid0">>)),
+        ?assertEqual(0, Kept(<<"own-cid1">>))
+    end).
+
 %% More packets from the preferred address do not start its validation again
 %% (Section 9.3): the client could never answer the last challenge in time.
 a_validation_under_way_is_not_restarted_test() ->
@@ -801,7 +980,24 @@ unvalidated(#state{hs = Hs} = State) ->
 
 move(Addr, State) -> move(Addr, 5000, State).
 
+%% The client moves there under another ID of ours, which a NAT does not do.
+migrate(Addr, State) -> migrate(Addr, <<"own-cid1">>, State).
+
+migrate(Addr, OwnCID, #state{mig = Mig} = State) ->
+    move(Addr, State#state{mig = Mig#mig{pass_dcid = OwnCID}}).
+
 move(Addr, Size, State) -> quic_connection:maybe_handle_address_change(Addr, Size, State).
+
+%% A 1-RTT packet from Addr, sent to a second ID of ours.
+arrives(PN, Frames, Addr, State) ->
+    quic_connection:server_recv_pass(
+        [packet(PN, Frames, <<"own-cid1">>, State)], Addr, undefined, State
+    ).
+
+packet(PN, Frames, OwnCID, #state{app_keys = {Keys, _}}) ->
+    #crypto_keys{key = Key, iv = IV, hp = HP, cipher = Cipher} = Keys,
+    Payload = iolist_to_binary([[quic_frame:encode(F) || F <- Frames], <<0:(8 * 1200)>>]),
+    quic_aead:protect_short_packet(Cipher, Key, IV, HP, PN, 16#40, OwnCID, Payload).
 
 %% A newer Initial of Size bytes comes from Addr during the handshake.
 follow(Addr, Size, #state{hs = #hs{pn_initial = PN} = Hs} = Before) ->

@@ -387,7 +387,12 @@ confirmed(#state{hs = HS, loss_state = Loss} = S) ->
 -spec server_with_peer_cid(binary()) -> #state{}.
 server_with_peer_cid(DCID) ->
     S0 = with_keys_and_socket(state_for_role(server)),
-    S0#state{dcid = DCID, cid_pool_state = peer_pool(DCID)}.
+    S0#state{
+        dcid = DCID,
+        cid_pool_state = peer_pool(DCID),
+        %% The client sends to one ID of ours, and what is read now goes to it.
+        mig = #mig{peer_dcid = <<"own-cid0">>, pass_dcid = <<"own-cid0">>}
+    }.
 
 %% The IDs of a connection whose peer uses DCID, as its first Initial leaves
 %% them (adopt_peer_scid/2).

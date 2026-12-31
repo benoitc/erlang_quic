@@ -7,6 +7,8 @@
 
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("quic/include/quic.hrl").
+-include_lib("quic/include/quic_qlog.hrl").
+-include_lib("quic/src/quic_connection_state.hrl").
 
 -define(NEW_ADDR, {{127, 0, 0, 2}, 9}).
 
@@ -28,6 +30,7 @@ zero_length_cid_move_is_a_migration_test() ->
     ).
 
 peer_without_spare_cid_is_not_followed_test() ->
-    S0 = quic_connection_test_support:server_with_peer_cid(<<"peer-cid">>),
+    #state{mig = Mig} = S = quic_connection_test_support:server_with_peer_cid(<<"peer-cid">>),
+    S0 = S#state{mig = Mig#mig{pass_dcid = <<"own-cid1">>}},
     S1 = quic_connection:maybe_handle_address_change(?NEW_ADDR, 1200, S0),
     ?assertEqual(undefined, quic_connection_test_support:pending_peer_path(S1)).
