@@ -311,13 +311,8 @@ an_address_probed_as_the_client_moves_there_has_one_path_test() ->
         ?assertEqual([], quic_connection_test_support:alt_paths(S1)),
         #path_state{bytes_received = Rx, bytes_sent = Tx, challenge_data = Data} =
             quic_connection_test_support:pending_peer_path(S1),
-        ?assertEqual({1300, 1200}, {Rx, Tx}),
-        %% The client cannot read a challenge until its handshake is complete.
-        ?assertEqual([], received(Sock)),
-        Hs = S1#state.hs,
-        _ = quic_connection:challenge_after_handshake(
-            S1#state{hs = Hs#hs{tls_state = handshake_complete}}
-        ),
+        ?assertEqual(1300, Rx),
+        ?assert(Tx >= 2400),
         ?assertMatch([_ | _], received(Sock)),
         S2 = quic_connection:handle_path_response(Data, S1),
         ?assertEqual(infinity, quic_connection:amp_room(S2))
@@ -486,6 +481,42 @@ a_lost_packet_waits_for_the_address_test() ->
         ?assertEqual(1, queue:len(maps:get(handshake, (S2#state.hs)#hs.pending_hs)))
     end).
 
+%% During the handshake the new address is challenged at once when that leaves
+%% room for the flight that may have to go again, and once more when the
+%% client can surely read it. An answer to either validates the path.
+a_move_in_the_handshake_is_challenged_when_there_is_room_test() ->
+    with_socket(fun(Addr, Sock) ->
+        S0 = unvalidated(server(2, 0)),
+        Sent = fun(Bytes) ->
+            S0#state{cc_state = quic_cc:on_packet_sent(S0#state.cc_state, Bytes)}
+        end,
+        %% 3600 bytes may go there: a challenge takes 1200 of them.
+        Moved = follow(Addr, 1200, Sent(2400)),
+        ?assertMatch([D] when byte_size(D) >= 1200, received(Sock)),
+        _ = follow(Addr, 1200, Sent(2401)),
+        ?assertEqual([], received(Sock)),
+        _ = follow(Addr, 46, Sent(0)),
+        ?assertEqual([], received(Sock)),
+        Hs = Moved#state.hs,
+        Done = quic_connection:challenge_after_handshake(
+            Moved#state{hs = Hs#hs{address_validated = true, tls_state = handshake_complete}}
+        ),
+        ?assertMatch([D] when byte_size(D) >= 1200, received(Sock)),
+        Data = fun(S) ->
+            (quic_connection_test_support:pending_peer_path(S))#path_state.challenge_data
+        end,
+        ?assertNotEqual(Data(Moved), Data(Done)),
+        [
+            ?assertEqual(
+                undefined,
+                quic_connection_test_support:pending_peer_path(
+                    quic_connection:handle_path_response(Answer, Done)
+                )
+            )
+         || Answer <- [Data(Moved), Data(Done)]
+        ]
+    end).
+
 %% The client moved twice before its handshake was complete. Both addresses
 %% it left are challenged once it can answer (Section 9.3.3).
 every_address_left_in_the_handshake_is_challenged_test() ->
@@ -493,7 +524,7 @@ every_address_left_in_the_handshake_is_challenged_test() ->
         with_socket(fun(Second, Sock2) ->
             S0 = unvalidated((server(2, 0))#state{remote_addr = First}),
             S1 = S0#state{hs = (S0#state.hs)#hs{amp_rx = 2400}},
-            S2 = follow(?OTHER_IP, 1300, follow(Second, 1300, S1)),
+            S2 = follow(?OTHER_IP, 100, follow(Second, 100, S1)),
             ?assertEqual({[], []}, {received(Sock1), received(Sock2)}),
             Hs = S2#state.hs,
             _ = quic_connection:challenge_after_handshake(

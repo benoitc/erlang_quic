@@ -17260,10 +17260,11 @@ open_datagram_cost(_State) ->
     0.
 
 %% RFC 9000 Section 9: a peer that moves before the handshake is
-%% confirmed is validated, which takes a 1-RTT PATH_CHALLENGE. It is sent
-%% once the handshake is complete (challenge_after_handshake/1): the client
-%% cannot read it before, and it would take the room the handshake needs. The
-%% client has no other CID yet, so the path keeps the current one.
+%% confirmed is validated, which takes a 1-RTT PATH_CHALLENGE. The client
+%% may not be able to read it before the handshake is complete, so it is sent
+%% at once only if that leaves the handshake the room it needs, and again when
+%% the handshake is complete (challenge_after_handshake/1). The client has no
+%% other CID yet, so the path keeps the current one.
 %% Validated says whether the address the peer left was validated.
 challenge_handshake_peer(NewAddr, Size, Validated, #state{app_keys = {_, _}} = State0) ->
     {Carried, State} = take_probed_path(NewAddr, Size, State0),
@@ -17293,7 +17294,7 @@ challenge_handshake_peer(NewAddr, Size, Validated, #state{app_keys = {_, _}} = S
     State2 = left_in_handshake(Validated, Size, State, State1),
     case State2#state.hs of
         #hs{tls_state = ?TLS_HANDSHAKE_COMPLETE} -> challenge_pending_path(State2);
-        _ -> State2
+        _ -> challenge_if_room(State2)
     end;
 challenge_handshake_peer(
     NewAddr, _Size, _Validated, #state{hs = #hs{address_validated = false}} = State
@@ -17367,7 +17368,8 @@ left_in_handshake(Validated, Size, Before, #state{mig = Mig} = State) ->
     #state{remote_addr = Addr, dcid = DCID, hs = Hs, mig = MigBefore} = Before,
     case MigBefore of
         #mig{pending_peer_validation = #path_state{} = Left} ->
-            keep_left_path(Left, State);
+            %% Asked again once the client can read it (challenge_left_paths/1).
+            keep_left_path(Left#path_state{challenge_data = undefined}, State);
         _ when Validated ->
             State#state{mig = Mig#mig{old_path_validation = old_path_state(Addr, Before)}};
         _ ->
@@ -17431,17 +17433,33 @@ challenge_after_handshake(
 challenge_after_handshake(State) ->
     State.
 
-challenge_pending_path(#state{mig = Mig} = State) ->
+challenge_pending_path(State) ->
+    start_path_validation_timer(challenge_left_paths(probe_old_path(send_new_challenge(State)))).
+
+%% A flight that was sent to the old address may have to go again. The open
+%% datagram is part of it, and counts for the new address already.
+challenge_if_room(#state{remote_addr = Addr, hs = Hs, cc_state = CCState} = State) ->
+    Flight =
+        lists:sum(maps:values(Hs#hs.pending_hs_bytes)) +
+            max(0, quic_cc:bytes_in_flight(CCState) - open_datagram_cost(State)),
+    case path_room(Addr, current_via(State), State) >= 1200 + Flight of
+        true -> send_new_challenge(State);
+        false -> State
+    end.
+
+%% An answer to the one before still counts (RFC 9000 Section 8.2.3).
+send_new_challenge(#state{mig = Mig} = State) ->
     #mig{pending_peer_validation = #path_state{remote_addr = Addr} = Path0} = Mig,
+    #path_state{challenge_data = Before, old_challenges = Old} = Path0,
     Data = crypto:strong_rand_bytes(8),
     Path = Path0#path_state{
         challenge_data = Data,
         challenge_count = 1,
+        old_challenges = [D || D <- [Before], D =/= undefined] ++ Old,
         deadline = erlang:monotonic_time(millisecond) + path_validation_deadline(State)
     },
     State1 = State#state{mig = Mig#mig{pending_peer_validation = Path}},
-    State2 = send_path_challenge(Addr, Data, path_dcid(Path, State1), State1),
-    start_path_validation_timer(challenge_left_paths(probe_old_path(State2))).
+    send_path_challenge(Addr, Data, path_dcid(Path, State1), State1).
 
 largest_received(#state{hs = #hs{pn_initial = I, pn_handshake = H}, pn_app = A}) ->
     {I#pn_space.largest_recv, H#pn_space.largest_recv, A#pn_space.largest_recv}.
