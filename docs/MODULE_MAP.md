@@ -7,12 +7,12 @@ Where the code lives and what to read first. The source is 71 modules and about 
 In this order, they give you the whole path of a connection without opening the big module:
 
 1. `src/quic.erl` (1,280 lines) is the public API and the owner-message protocol. Its module header lists every message an owner receives.
-2. `src/quic_listener.erl` (2,212) accepts connections. Its header is the clearest writing in the tree on connection ownership and the handover race.
+2. `src/quic_listener.erl` (2,227) accepts connections. Its header is the clearest writing in the tree on connection ownership and the handover race.
 3. `src/quic_packet.erl` (418) and `src/quic_frame.erl` (549) are the wire format, with the header diagrams in the packet module.
 4. `src/quic_varint.erl` (112) is the encoding everything else is built from.
 5. `src/quic_crypto.erl` (671) is the key schedule, and `src/quic_aead.erl` packet protection.
 6. `src/quic_cc.erl` (459) is the congestion control behaviour, with `quic_loss` and `quic_ack` beside it.
-7. `src/quic_connection.erl` (19,336) is the state machine everything above meets in. Read it by section banner, not top to bottom.
+7. `src/quic_connection.erl` (19,553) is the state machine everything above meets in. Read it by section banner, not top to bottom.
 
 ## Layers
 

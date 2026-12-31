@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [3.6.2] - 2026-12-31
 
 ### Fixed
 - A client that changed address during the handshake, before its first
