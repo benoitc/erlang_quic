@@ -113,6 +113,17 @@ source_test_() ->
         ?_assertEqual(0, Index("2001:db8::1"))
     ].
 
+%% Linux reports a broadcast from an IPv4 host to an IPv6 socket under both
+%% families. Only the IPv4 message has an address to answer from.
+broadcast_to_an_ipv6_socket_test() ->
+    Mapped = #{
+        level => ipv6, type => pktinfo, data => <<0:80, 16#ffff:16, 10, 99, 0, 255, 3:32/native>>
+    },
+    IPv4 = #{level => ip, type => pktinfo, data => <<3:32/native, 10, 99, 0, 1, 10, 99, 0, 255>>},
+    Expected = [#{level => ip, type => pktinfo, data => <<0:32, 10, 99, 0, 1, 0:32>>}],
+    ?assertEqual(Expected, quic_socket:extract_source([Mapped, IPv4])),
+    ?assertEqual(Expected, quic_socket:extract_source([IPv4, Mapped])).
+
 ip6(String) ->
     {ok, IP} = inet:parse_ipv6_address(String),
     <<<<W:16>> || W <- tuple_to_list(IP)>>.

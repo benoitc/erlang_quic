@@ -944,7 +944,9 @@ bind_and_finalize_socket(Socket, Port, Family, BindAddr, BatchConfig) ->
 maybe_enable_pktinfo(Socket, inet, Any) when Any =:= any; Any =:= {0, 0, 0, 0} ->
     pktinfo_enabled(socket:setopt(Socket, {ip, pktinfo}, true));
 maybe_enable_pktinfo(Socket, inet6, Any) when Any =:= any; Any =:= {0, 0, 0, 0, 0, 0, 0, 0} ->
-    pktinfo_enabled(socket:setopt(Socket, {ipv6, recvpktinfo}, true));
+    pktinfo_enabled(socket:setopt(Socket, {ipv6, recvpktinfo}, true)),
+    %% For IPv4 clients of this socket, see extract_source/1.
+    pktinfo_enabled(socket:setopt(Socket, {ip, pktinfo}, true));
 maybe_enable_pktinfo(_Socket, _Family, _BindAddr) ->
     ok.
 
@@ -1521,23 +1523,29 @@ recv_gro(Socket, Timeout) ->
 
 %% The control message to answer with. The interface index is left out, so
 %% that the answer is routed as before; only a link-local address needs it.
+%% A datagram from an IPv4 client of an IPv6 socket has both messages: the
+%% IPv4 one names a local address where the other can name a broadcast one,
+%% which nothing can be sent from.
 extract_source([]) ->
     [];
 extract_source([#{level := ip, type := pktinfo, data := <<_:32, Local:4/binary, _/binary>>} | _]) ->
     [#{level => ip, type => pktinfo, data => <<0:32, Local/binary, 0:32>>}];
 extract_source([
-    #{level := ipv6, type := pktinfo, data := <<Local:16/binary, Index:32, _/binary>>} | _
+    #{level := ipv6, type := pktinfo, data := <<Local:16/binary, Index:32, _/binary>>} | Rest
 ]) ->
-    case Local of
-        <<16#ff, _/binary>> ->
-            [];
-        <<16#fe, 2#10:2, _/bitstring>> ->
-            [#{level => ipv6, type => pktinfo, data => <<Local/binary, Index:32>>}];
-        _ ->
-            [#{level => ipv6, type => pktinfo, data => <<Local/binary, 0:32>>}]
+    case extract_source(Rest) of
+        [] -> ipv6_source(Local, Index);
+        IPv4 -> IPv4
     end;
 extract_source([_ | Rest]) ->
     extract_source(Rest).
+
+ipv6_source(<<16#ff, _/binary>>, _Index) ->
+    [];
+ipv6_source(<<16#fe, 2#10:2, _/bitstring>> = Local, Index) ->
+    [#{level => ipv6, type => pktinfo, data => <<Local/binary, Index:32>>}];
+ipv6_source(Local, _Index) ->
+    [#{level => ipv6, type => pktinfo, data => <<Local/binary, 0:32>>}].
 
 extract_gro_segment_size([]) ->
     undefined;
