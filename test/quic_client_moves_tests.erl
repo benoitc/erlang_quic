@@ -1,0 +1,198 @@
+%%% -*- erlang -*-
+%%%
+%%% What a server does with its paths and the client's connection IDs while
+%%% the client moves (RFC 9000 Sections 5.1.2, 8.2.2 and 9).
+
+-module(quic_client_moves_tests).
+
+-include_lib("eunit/include/eunit.hrl").
+-include_lib("quic/include/quic.hrl").
+-include_lib("quic/include/quic_qlog.hrl").
+-include_lib("quic/src/quic_connection_state.hrl").
+
+-define(FIRST, {{127, 0, 0, 1}, 40000}).
+-define(OTHER_IP, {{127, 0, 0, 9}, 40001}).
+-define(THIRD_IP, {{127, 0, 0, 8}, 40002}).
+
+%%====================================================================
+%% Connection IDs
+%%====================================================================
+
+%% The client retires the ID of the path being validated, of the one to go
+%% back to and of one it probed: each gets another (Section 5.1.2).
+retired_ids_leave_every_path_test() ->
+    S1 = move(?OTHER_IP, server(6, 3)),
+    Probed = #path_state{
+        remote_addr = ?THIRD_IP, status = validating, dcid = <<"spare-c2">>, dcid_seq = 2
+    },
+    Mig = S1#state.mig,
+    S2 = new_id(5, 4, S1#state{mig = Mig#mig{alt_paths = [Probed]}}),
+    S3 = new_id(7, 4, new_id(6, 4, S2)),
+    Pending = quic_connection_test_support:pending_peer_path(S3),
+    [Alt] = quic_connection_test_support:alt_paths(S3),
+    ?assertEqual(S3#state.dcid, Pending#path_state.dcid),
+    Back = (S3#state.mig)#mig.validated_dcid,
+    ?assertEqual(3, length(lists:usort([S3#state.dcid, Back, Alt#path_state.dcid]))),
+    [?assertNot(lists:member(C, retired(S3))) || C <- [S3#state.dcid, Back, Alt#path_state.dcid]].
+
+%% With nothing to replace it, the path is silent until the client gives
+%% another.
+no_packet_under_a_retired_id_test() ->
+    with_socket(fun(Addr, Sock) ->
+        S0 = server(2, 1),
+        S1 = quic_connection:send_path_challenge(Addr, <<1:64>>, <<"spare-c1">>, S0),
+        ?assertMatch([_], received(Sock)),
+        S2 = new_id(2, 2, S1),
+        _ = quic_connection:send_path_challenge(Addr, <<2:64>>, <<"spare-c1">>, S2),
+        _ = quic_connection:send_path_frames(
+            Addr, undefined, <<"spare-c1">>, [{path_response, <<3:64>>}], S2
+        ),
+        ?assertEqual([], received(Sock))
+    end).
+
+%% The ID of the path the server may go back to is not given to another.
+the_id_of_the_last_validated_path_is_kept_test() ->
+    S1 = move(?OTHER_IP, server(4, 1)),
+    ?assertEqual(<<"spare-c1">>, S1#state.dcid),
+    ?assertEqual(<<"peer-cid">>, (S1#state.mig)#mig.validated_dcid),
+    ?assertEqual(none, quic_cid:bind_peer_cid(S1#state.cid_pool_state, third, S1#state.dcid)).
+
+%% Giving up a probed path can retire one ID too many, and that ends the
+%% connection.
+a_close_from_the_probe_timer_ends_the_connection_test() ->
+    Data = <<9:64>>,
+    Path = #path_state{
+        remote_addr = ?OTHER_IP,
+        status = validating,
+        challenge_data = Data,
+        challenge_count = 3,
+        dcid = <<"spare-c1">>,
+        dcid_seq = 1
+    },
+    #state{mig = Mig, cid_pool_state = Pool} = S0 = server(1, 1),
+    Retired = [
+        #cid_entry{seq_num = N, cid = <<N:64>>, status = retired}
+     || N <- lists:seq(100, 107)
+    ],
+    S1 = S0#state{
+        mig = Mig#mig{alt_paths = [Path]},
+        cid_pool_state = Pool#cid_pool_state{peer = Retired ++ Pool#cid_pool_state.peer}
+    },
+    ?assertMatch(
+        {next_state, draining, #state{
+            close_reason = {transport, ?QUIC_CONNECTION_ID_LIMIT_ERROR, _}
+        }},
+        quic_connection:connected(info, {path_probe_timeout, ?OTHER_IP, Data}, S1)
+    ).
+
+%%====================================================================
+%% Challenges and answers
+%%====================================================================
+
+%% Section 8.2.2: at least 1200 bytes, where the challenge came from, also
+%% before the handshake is over.
+answers_in_the_handshake_are_padded_test() ->
+    with_socket(fun(Addr, Sock) ->
+        Answer = fun(Rx) ->
+            #state{hs = Hs} = S = server(1, 0),
+            quic_connection:answer_path_challenges([<<1:64>>], S#state{
+                remote_addr = Addr,
+                current_packet_source = Addr,
+                hs = Hs#hs{address_validated = false, amp_rx = Rx, amp_tx = 0}
+            })
+        end,
+        #state{hs = Hs1} = Answer(1200),
+        ?assertMatch([D] when byte_size(D) >= 1200, received(Sock)),
+        ?assert(Hs1#hs.amp_tx >= 1200),
+        %% As far as the limit of Section 8 allows.
+        _ = Answer(100),
+        ?assertMatch([D] when byte_size(D) =< 300, received(Sock))
+    end).
+
+%% Section 9.3.3: the path in use is challenged when the client moves to
+%% the preferred address, also when it probed that one first.
+the_path_in_use_is_challenged_test() ->
+    with_socket(fun(Addr, Sock) ->
+        {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
+        #state{mig = Mig} = S0 = (server(4, 2))#state{remote_addr = Addr},
+        S1 = quic_connection:maybe_handle_address_change({path, Via, Addr}, 1200, S0),
+        ?assertEqual(Addr, (quic_connection_test_support:old_path(S1))#path_state.remote_addr),
+        ?assertEqual(2, length(received(Sock))),
+        Probed = #path_state{
+            remote_addr = Addr, via = Via, status = validated, dcid = <<"spare-c1">>, dcid_seq = 1
+        },
+        S2 = quic_connection:maybe_handle_address_change(
+            {path, Via, Addr}, 1200, S0#state{mig = Mig#mig{alt_paths = [Probed]}}
+        ),
+        ?assertEqual(Via, S2#state.socket),
+        ?assertMatch([_ | _], [D || D <- received(Sock), byte_size(D) >= 1200]),
+        gen_udp:close(Via)
+    end).
+
+%%====================================================================
+%% Estimates (Section 9.4)
+%%====================================================================
+
+another_ip_validated_behind_a_pending_move_starts_anew_test() ->
+    lists:foreach(
+        fun({Addr, Fresh}) ->
+            S1 = move(Addr, grown(server(6, 3))),
+            #path_state{challenge_data = Data} = quic_connection_test_support:pending_peer_path(S1),
+            {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
+            S2 = quic_connection:maybe_handle_address_change({path, Via, Addr}, 1200, S1),
+            S3 = quic_connection:handle_path_response(Data, S2),
+            ?assertEqual(undefined, (S3#state.mig)#mig.validated_addr),
+            ?assertEqual(Fresh, cwnd(S3) =:= cwnd(server(1, 0))),
+            gen_udp:close(Via)
+        end,
+        [{?OTHER_IP, true}, {{{127, 0, 0, 1}, 40007}, false}]
+    ).
+
+%%====================================================================
+%% Helpers
+%%====================================================================
+
+%% A server with a validated client on ?FIRST that gave it Spares more IDs
+%% and may hold Limit of them.
+server(Limit, Spares) ->
+    S0 = quic_connection_test_support:server_with_peer_cid(<<"peer-cid">>),
+    Pool0 = (S0#state.cid_pool_state)#cid_pool_state{local_active_limit = max(2, Limit)},
+    S = S0#state{
+        remote_addr = ?FIRST,
+        owner = self(),
+        cid_pool_state = Pool0,
+        pmtu_state = quic_pmtu:new(),
+        hs = (S0#state.hs)#hs{address_validated = true}
+    },
+    lists:foldl(fun(N, Acc) -> new_id(N, 0, Acc) end, S, lists:seq(1, Spares)).
+
+new_id(N, RetirePrior, State) ->
+    CID = <<"spare-c", (integer_to_binary(N))/binary>>,
+    quic_connection:process_frame(
+        app, {new_connection_id, N, RetirePrior, CID, crypto:strong_rand_bytes(16)}, State
+    ).
+
+move(Addr, State) -> quic_connection:maybe_handle_address_change(Addr, 5000, State).
+
+retired(#state{cid_pool_state = Pool}) ->
+    [C || #cid_entry{status = retired, cid = C} <- quic_cid:peer_entries(Pool)].
+
+grown(#state{cc_state = CC} = State) ->
+    State#state{cc_state = quic_cc:on_packets_acked(quic_cc:on_packet_sent(CC, 12000), 12000)}.
+
+cwnd(#state{cc_state = CC}) -> quic_cc:cwnd(CC).
+
+with_socket(F) ->
+    {ok, Sock} = gen_udp:open(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}]),
+    {ok, Port} = inet:port(Sock),
+    try
+        F({{127, 0, 0, 1}, Port}, Sock)
+    after
+        gen_udp:close(Sock)
+    end.
+
+received(Sock) ->
+    case gen_udp:recv(Sock, 0, 50) of
+        {ok, {_, _, D}} -> [D | received(Sock)];
+        {error, timeout} -> []
+    end.

@@ -80,7 +80,9 @@ zero_length_cid_move_is_validated_test() ->
 %% A connected server whose client uses a zero-length CID from Peer.
 zero_length_server(Peer) ->
     S0 = quic_connection_test_support:server_with_peer_cid(<<>>),
-    S0#state{remote_addr = Peer, owner = self(), pmtu_state = quic_pmtu:new()}.
+    validated(S0#state{remote_addr = Peer, owner = self(), pmtu_state = quic_pmtu:new()}).
+
+validated(#state{hs = Hs} = S) -> S#state{hs = Hs#hs{address_validated = true}}.
 
 with_peer_socket(Fun) ->
     {ok, Pref} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
@@ -115,9 +117,9 @@ server(Spare) ->
             false ->
                 S0#state.cid_pool_state
         end,
-    S0#state{
+    validated(S0#state{
         remote_addr = ?OLD, cid_pool_state = Pool, owner = self(), pmtu_state = quic_pmtu:new()
-    }.
+    }).
 
 with_sockets(Fun) ->
     {ok, Pref} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
