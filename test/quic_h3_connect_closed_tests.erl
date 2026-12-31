@@ -93,7 +93,9 @@ connect_returns_the_close(#{port := Port}, Opts) ->
             %% The connection, linked to us as quic:connect/4 starts it,
             %% may end its drain period meanwhile. Nothing else is left.
             Conn = get(quic_conn),
-            ?assertEqual([], leftover_messages() -- [{'EXIT', Conn, normal}])
+            ?assertEqual([], leftover_messages() -- [{'EXIT', Conn, normal}]),
+            %% One that drains for longer must not exit into the next test.
+            true = unlink(Conn)
         after
             process_flag(trap_exit, Trap)
         end
