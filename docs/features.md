@@ -68,9 +68,13 @@
 
 Not followed, on purpose:
 
-- When a NAT gives a client another address and the client has no spare
-  connection ID to offer, the address it left is challenged under the one in
-  use (Section 9.3.3), so both addresses see the same ID (Section 9.5).
+- When only the client's port changed, or the client has no spare connection
+  ID to offer, the address it left is challenged under the ID in use (Section
+  9.3.3), so both addresses see the same ID (Section 9.5). The same happens when
+  the server goes back to that address and the client left it a single ID.
+- A client that changes address before its hello has fully arrived is not
+  asked at the first one (Section 9.3.3): there are no keys yet for a
+  challenge, and nothing is sent to that address any more.
 - At most 64 PATH_CHALLENGE frames of one packet are answered (Section 8.2.2).
   A peer has no reason to send more than one (Section 8.2.1).
 - After a client moved to the preferred address, a newer packet at the old
