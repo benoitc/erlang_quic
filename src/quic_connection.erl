@@ -5612,10 +5612,17 @@ handle_short_run(Packets, Keys, State) ->
             do_handle_packets_batch(Rest, handle_packet_loop(Packet, State))
     end.
 
-opened_run([], State) ->
-    State;
 opened_run(Results, State) ->
-    server_schedule_0rtt_discard(app, fold_opened(Results, State)).
+    case not_newer_at_left_address(Results, State) of
+        [] -> State;
+        Kept -> server_schedule_0rtt_discard(app, fold_opened(Kept, State))
+    end.
+
+not_newer_at_left_address(Results, State) ->
+    case at_left_address(State) of
+        true -> [R || {PN, _, _} = R <- Results, PN =< get_largest_recv(app, State)];
+        false -> Results
+    end.
 
 take_short_run([<<0:1, 1:1, _:6, _/binary>> = P | Rest], Acc) ->
     take_short_run(Rest, [P | Acc]);
@@ -6964,7 +6971,7 @@ decrypt_app_packet(Header, EncryptedPayload, CurrentKeys, State) ->
             no ->
                 fallback
         end,
-    case drop_duplicate(Fused, State#state.pn_app) of
+    case drop_unwanted(Fused, State) of
         duplicate ->
             duplicate;
         {ok, _PN0, FirstByte0, _Plaintext0} when ?SHORT_RESERVED_BITS(FirstByte0) ->
@@ -7051,7 +7058,7 @@ decrypt_app_packet_slow(Header, EncryptedPayload, CurrentKeys, State) ->
                 LargestRecv
             ),
             <<UnprotectedFirstByte, _/binary>> = UnprotectedHeader,
-            case drop_duplicate(Opened, State1#state.pn_app) of
+            case drop_unwanted(Opened, State1) of
                 duplicate ->
                     %% Nothing new authenticated: the candidate stays a
                     %% candidate and its cleanup does not run.
@@ -11809,6 +11816,23 @@ drop_duplicate(Opened, PNSpace) when element(1, Opened) =:= ok ->
     end;
 drop_duplicate(Other, _PNSpace) ->
     Other.
+
+%% The same for a 1-RTT packet, and for one that is newer than what the client
+%% sent to the preferred address since it moved there: RFC 9000 Section 9.6.2
+%% has it dropped at the address the client left, where delayed ones are still
+%% taken. Nothing of it is kept, so it is not acknowledged.
+drop_unwanted(Opened, State) when element(1, Opened) =:= ok ->
+    case at_left_address(State) andalso element(2, Opened) > get_largest_recv(app, State) of
+        true -> duplicate;
+        false -> drop_duplicate(Opened, State#state.pn_app)
+    end;
+drop_unwanted(Other, _State) ->
+    Other.
+
+%% Whether what is being read came to the address the client connected to,
+%% while the server sends from its preferred one.
+at_left_address(#state{mig = #mig{main_sock = {_, _}}, current_packet_via = undefined}) -> true;
+at_left_address(_State) -> false.
 
 received_before(PN, #pn_space{largest_recv = L}) when L =:= undefined; PN > L ->
     false;
@@ -17690,7 +17714,8 @@ current_via(#state{mig = #mig{main_sock = undefined}}) -> undefined;
 current_via(#state{socket = Socket}) -> Socket.
 
 %% Move sending to the socket of the path. The batch built for the old
-%% socket goes out first; a preferred-address socket is written directly.
+%% socket goes out first; a preferred-address socket is written directly. There
+%% is no way back to the listening socket (at_left_address/1).
 use_via(Via, State0) ->
     case current_via(State0) of
         Via ->
@@ -17698,14 +17723,8 @@ use_via(Via, State0) ->
         _ ->
             State = flush_socket_batch(State0),
             Mig = State#state.mig,
-            case {Via, Mig#mig.main_sock} of
-                {undefined, {Socket, SocketState}} ->
-                    State#state{
-                        socket = Socket,
-                        socket_state = SocketState,
-                        mig = Mig#mig{main_sock = undefined}
-                    };
-                {_, undefined} ->
+            case Mig#mig.main_sock of
+                undefined ->
                     State#state{
                         socket = Via,
                         socket_state = undefined,

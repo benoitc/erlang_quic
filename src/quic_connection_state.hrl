@@ -487,7 +487,7 @@
     %% Bytes of the receive pass from a peer address on no path yet
     pass_rx = 0 :: non_neg_integer(),
     %% While the current path is on a preferred-address socket, the
-    %% listening socket and its sender, sent through again on return
+    %% listening socket and its sender
     main_sock :: {term(), term()} | undefined,
     %% Option notify_peer_address: the address the owner knows, while the
     %% notice of a newer one waits for it to catch up on its mailbox

@@ -545,6 +545,85 @@ a_pending_path_without_an_id_answers_once_it_has_one_test() ->
         ?assertMatch([_], [D || <<_, 3:64, _/binary>> = D <- recv_all(Sock)])
     end).
 
+%% Once the client has moved to the preferred address, a newer packet at the
+%% address it left is dropped, as if it had not come (Section 9.6.2): it is
+%% neither read nor acknowledged, and moves nothing. A delayed one is read.
+only_delayed_packets_are_read_at_the_address_left_test() ->
+    moved_to_preferred(fun(Peer, Via, Sock, S1) ->
+        Elsewhere = {element(1, Peer), element(2, Peer) bxor 1},
+        lists:foreach(
+            fun(From) ->
+                S2 = quic_connection:server_recv_pass(
+                    [packet(6, {path_challenge, <<6:64>>}, 1200, S1), packet(7, ping, 1200, S1)],
+                    From,
+                    undefined,
+                    S1
+                ),
+                ?assertEqual([], recv_all(Sock)),
+                ?assertEqual({S1#state.pn_app, Peer, Via}, {
+                    S2#state.pn_app, S2#state.remote_addr, S2#state.socket
+                }),
+                ?assertEqual(undefined, pending(S2)),
+                ?assertEqual(S1#state.ack_elicited_count, S2#state.ack_elicited_count)
+            end,
+            [Peer, Elsewhere]
+        ),
+        S3 = quic_connection:server_recv_pass(
+            [packet(3, ping, 1200, S1)], Peer, undefined, S1
+        ),
+        ?assertEqual({5, [3]}, {largest(S3), received_since(S1, S3)}),
+        ?assertEqual({Peer, Via}, {S3#state.remote_addr, S3#state.socket})
+    end).
+
+%% In a batch each packet is taken for itself.
+a_batch_at_the_address_left_keeps_the_delayed_packets_test() ->
+    moved_to_preferred(fun(Peer, Via, _Sock, S1) ->
+        Batch = [packet(PN, ping, 100, S1) || PN <- [2, 3, 6, 4, 7]],
+        S2 = quic_connection:server_recv_pass(Batch, Peer, undefined, S1),
+        ?assertEqual({5, [2, 3, 4]}, {largest(S2), received_since(S1, S2)}),
+        %% As the NIF hands them over, already open.
+        Opened = [{PN, 16#40, [ping]} || PN <- [2, 3, 6, 4, 7]],
+        S3 = quic_connection:opened_run(Opened, S1#state{current_packet_via = undefined}),
+        ?assertEqual({5, [2, 3, 4]}, {largest(S3), received_since(S1, S3)}),
+        Newer = S1#state{current_packet_via = undefined},
+        ?assertEqual(Newer, quic_connection:opened_run([{6, 16#40, [ping]}], Newer)),
+        %% The same ones at the preferred address are all read.
+        S4 = quic_connection:server_recv_pass(Batch, Peer, Via, S1),
+        ?assertEqual({7, [2, 3, 4, 6, 7]}, {largest(S4), received_since(S1, S4)})
+    end).
+
+%% The packet dropped there was not received, so it can still come where it
+%% belongs. Nothing is dropped while the client is on its way.
+a_packet_dropped_at_the_address_left_is_not_a_duplicate_test() ->
+    on_preferred(fun(Peer, Via, _Sock, S1) ->
+        S2 = quic_connection:server_recv_pass([packet(2, ping, 100, S1)], Peer, undefined, S1),
+        ?assertEqual(2, largest(S2)),
+        ?assertNotEqual(Via, S2#state.socket)
+    end),
+    moved_to_preferred(fun(Peer, Via, _Sock, S1) ->
+        Packet = packet(6, ping, 100, S1),
+        S2 = quic_connection:server_recv_pass([Packet], Peer, undefined, S1),
+        S3 = quic_connection:server_recv_pass([Packet], Peer, Via, S2),
+        ?assertEqual({5, 6}, {largest(S2), largest(S3)})
+    end).
+
+%% As on_preferred/1, once the path there is validated and packet 5 has come.
+moved_to_preferred(Fun) ->
+    on_preferred(fun(Peer, Via, Sock, S1) ->
+        S2 = quic_connection:handle_path_response((pending(S1))#path_state.challenge_data, S1),
+        ?assertEqual(Via, S2#state.socket),
+        S3 = quic_connection:server_recv_pass([packet(5, ping, 100, S2)], Peer, Via, S2),
+        _ = recv_all(Sock),
+        Fun(Peer, Via, Sock, S3)
+    end).
+
+largest(#state{pn_app = #pn_space{largest_recv = Largest}}) -> Largest.
+
+received_since(Before, After) -> received_packets(After) -- received_packets(Before).
+
+received_packets(#state{pn_app = #pn_space{ack_ranges = Ranges}}) ->
+    lists:sort(lists:append([lists:seq(From, To) || {From, To} <- Ranges])).
+
 %% A client that gave one spare ID and moves to the preferred address: Fun
 %% gets its address, the server's socket there, and the state with that path
 %% being validated and its challenge received.
