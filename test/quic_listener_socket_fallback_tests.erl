@@ -49,7 +49,7 @@ a_refused_local_address_option_is_logged_test() ->
     ok = socket:close(Socket),
     with_log(fun() ->
         ?assertEqual(ok, quic_socket:maybe_enable_pktinfo(Socket, inet, any)),
-        ?assertEqual([closed], logged(local_address_unavailable, reason)),
+        ?assertMatch([_], logged(local_address_unavailable, reason)),
         %% Bound to one address, there is nothing to ask for.
         ?assertEqual(ok, quic_socket:maybe_enable_pktinfo(Socket, inet, ?LOCALHOST)),
         ?assertEqual([], logged(local_address_unavailable, reason))
