@@ -63,8 +63,9 @@
 
 -export_type([pool/0]).
 
-%% Ranges of retired sequence numbers remembered for a peer.
--define(MAX_GONE_RANGES, 64).
+%% Ranges of retired sequence numbers remembered for a peer: a few, and some
+%% for each CID it may hold, as those it retires out of order leave gaps.
+-define(MAX_GONE_RANGES(Limit), (64 + 8 * Limit)).
 
 -opaque pool() :: #cid_pool_state{}.
 
@@ -302,6 +303,7 @@ record_initial_reset_token(Pool, _Token) ->
 prune_retired_peer(Pool, []) ->
     Pool;
 prune_retired_peer(#cid_pool_state{peer = Peer, peer_gone = Gone} = Pool, AckedSeqs) ->
+    Most = ?MAX_GONE_RANGES(Pool#cid_pool_state.local_active_limit),
     {Pruned, Kept} = lists:partition(
         fun(#cid_entry{seq_num = S, status = St}) ->
             St =:= retired andalso lists:member(S, AckedSeqs)
@@ -311,15 +313,15 @@ prune_retired_peer(#cid_pool_state{peer = Peer, peer_gone = Gone} = Pool, AckedS
     Pool#cid_pool_state{
         peer = Kept,
         peer_gone = lists:foldl(
-            fun(#cid_entry{seq_num = S}, Acc) -> remember_gone(S, Acc) end, Gone, Pruned
+            fun(#cid_entry{seq_num = S}, Acc) -> remember_gone(S, Acc, Most) end, Gone, Pruned
         )
     }.
 
 %% A peer numbers its CIDs one by one, so they make few ranges. One that
 %% leaves gaps loses the oldest: what it skipped there counts as retired.
-remember_gone(SeqNum, Gone) ->
+remember_gone(SeqNum, Gone, Most) ->
     case quic_interval:add(SeqNum, Gone) of
-        [{From, _}, {_, To} | Rest] = Ranges when length(Ranges) > ?MAX_GONE_RANGES ->
+        [{From, _}, {_, To} | Rest] = Ranges when length(Ranges) > Most ->
             [{From, To} | Rest];
         Ranges ->
             Ranges

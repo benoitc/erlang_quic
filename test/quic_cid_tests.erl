@@ -196,7 +196,7 @@ retired_sequence_numbers_take_little_room_test() ->
     end,
     ?assertEqual([{1, 1000}], (Give(1))#cid_pool_state.peer_gone),
     Gaps = (Give(3))#cid_pool_state.peer_gone,
-    ?assertEqual(64, length(Gaps)),
+    ?assertEqual(64 + 8 * 2, length(Gaps)),
     ?assertEqual({3, 3000}, {element(1, hd(Gaps)), element(2, lists:last(Gaps))}).
 
 %% With no spare, the one in use is the only one to go back with.

@@ -480,7 +480,8 @@ key_phase(#state{key_state = #key_update_state{current_phase = P}}) -> P.
 %% with the handshake confirmed or not.
 -spec client_with_preferred_address(boolean()) -> #state{}.
 client_with_preferred_address(Confirmed) ->
-    S0 = with_keys_and_socket(state_for_role(client)),
+    %% The server's address, not the preferred one it gives below.
+    S0 = (with_keys_and_socket(state_for_role(client)))#state{remote_addr = {{127, 0, 0, 2}, 9}},
     Pool0 = quic_cid:new(<<"own-cid0">>, 2),
     Pool = quic_cid:set_initial_peer_cid(Pool0, S0#state.dcid, undefined),
     Loss =
@@ -769,9 +770,16 @@ complete_migration(Owner, OldPath, NewPath) ->
     },
     %% Call complete_migration - it will send message to Owner if active migration
     _ = quic_connection:complete_migration(NewPath, State),
-    %% Check if owner received the notification
+    %% Check if owner received the notification, of these addresses: other
+    %% tests can leave theirs in the same mailbox.
+    Old =
+        case OldPath of
+            undefined -> undefined;
+            #path_state{remote_addr = Addr} -> Addr
+        end,
+    New = NewPath#path_state.remote_addr,
     receive
-        {quic, _, {path_changed, _, _}} -> {ok, notified}
+        {quic, _, {path_changed, Old, New}} -> {ok, notified}
     after 0 ->
         {ok, not_notified}
     end.

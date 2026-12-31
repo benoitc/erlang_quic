@@ -62,8 +62,7 @@ All notable changes to this project will be documented in this file.
   Section 5.1.2).
 - A path challenge from a client at the preferred address was not answered
   while the server was validating that address and had no spare connection ID
-  (RFC 9000 Sections 8.2.2 and 9.6.2). Nor was one from an address whose
-  connection ID the client had retired. What a server sent on one of its
+  (RFC 9000 Sections 8.2.2 and 9.6.2). What a server sent on one of its
   sockets also counted for the same client address on the other.
 - The answer to a path challenge was not padded during the handshake, and
   went to the current address instead of the one that asked (RFC 9000 Section
