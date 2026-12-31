@@ -79,9 +79,7 @@ a_rebinding_is_followed_without_a_spare_id_test() ->
 %% the first packet that brings one.
 a_client_that_changed_its_id_is_followed_once_it_gives_one_test() ->
     with_socket(fun(Addr, Sock) ->
-        #state{hs = Hs} = S = server(2, 0),
-        S0 = S#state{hs = Hs#hs{tls_state = handshake_complete}},
-        S1 = arrives(1, [ping], Addr, S0),
+        S1 = arrives(1, [ping], Addr, connected(server(2, 0))),
         ?assertEqual(1, (S1#state.pn_app)#pn_space.largest_recv),
         ?assertEqual({?FIRST, <<"peer-cid">>}, {S1#state.remote_addr, S1#state.dcid}),
         ?assertEqual(undefined, quic_connection_test_support:pending_peer_path(S1)),
@@ -175,6 +173,45 @@ an_id_kept_across_a_rebinding_is_retired_with_its_path_test() ->
     %% One in use elsewhere stays.
     Kept = quic_connection:abandon_peer_validation(move(?OTHER_PORT, server(2, 1))),
     ?assertEqual({<<"peer-cid">>, []}, {Kept#state.dcid, retired(Kept)}).
+
+%% The packets of one batch can be sent to two IDs of ours. The one of the last
+%% counts, and one that does not authenticate says nothing.
+each_packet_of_a_batch_tells_its_own_id_test() ->
+    S0 = connected(server(2, 0)),
+    Batch = [packet(1, [ping], <<"own-cid0">>, S0), packet(2, [ping], <<"own-cid1">>, S0)],
+    S1 = quic_connection:server_recv_pass(Batch, ?FIRST, undefined, S0),
+    ?assertEqual(<<"own-cid1">>, (S1#state.mig)#mig.peer_dcid),
+    ?assertEqual(?OTHER_PORT, (arrives(3, [ping], ?OTHER_PORT, S1))#state.remote_addr),
+    Forged = <<16#40, "own-cid0", 0:(8 * 60)>>,
+    S2 = quic_connection:server_recv_pass(
+        [Forged, packet(1, [ping], <<"own-cid1">>, S0)], ?OTHER_PORT, undefined, S0
+    ),
+    ?assertEqual({?FIRST, 1}, {S2#state.remote_addr, (S2#state.pn_app)#pn_space.largest_recv}).
+
+%% A late 0-RTT packet can be sent to the ID the client made up for its first
+%% ones. The client goes on with the one of ours, and a NAT can move it.
+a_late_early_packet_does_not_change_the_id_test() ->
+    #state{app_keys = {Early, _}, hs = Hs} = S = connected(server(2, 0)),
+    S0 = S#state{hs = Hs#hs{early_keys = {Early, undefined}}},
+    #crypto_keys{key = Key, iv = IV, hp = HP, cipher = Cipher} = Early,
+    Payload = iolist_to_binary([quic_frame:encode(ping), <<0:800>>]),
+    Length = quic_varint:encode(1 + byte_size(Payload) + 16),
+    Read = fun(DCID) ->
+        Header = <<16#D0, ?QUIC_VERSION_1:32, 8, DCID/binary, 8, "peer-cid", Length/binary>>,
+        Packet = quic_aead:protect_long_packet(Cipher, Key, IV, HP, 1, Header, Payload),
+        S1 = quic_connection:server_recv_pass([Packet], ?FIRST, undefined, S0),
+        ?assertEqual(1, (S1#state.pn_app)#pn_space.largest_recv),
+        S1
+    end,
+    lists:foreach(
+        fun(DCID) ->
+            S1 = Read(DCID),
+            ?assertEqual(<<"own-cid0">>, (S1#state.mig)#mig.peer_dcid),
+            S2 = arrives(2, [ping], <<"own-cid0">>, ?OTHER_PORT, S1),
+            ?assertEqual(?OTHER_PORT, S2#state.remote_addr)
+        end,
+        [<<"made-up!">>, <<"own-cid0">>]
+    ).
 
 %% In the handshake the client can give no spare ID. It goes from the ID it
 %% made up to the one it was told to use (Section 7.2), and may be moved by a
@@ -1056,11 +1093,16 @@ migrate(Addr, OwnCID, #state{mig = Mig} = State) ->
 
 move(Addr, Size, State) -> quic_connection:maybe_handle_address_change(Addr, Size, State).
 
-%% A 1-RTT packet from Addr, sent to a second ID of ours.
-arrives(PN, Frames, Addr, State) ->
+%% A 1-RTT packet from Addr, sent to a second ID of ours or to OwnCID.
+arrives(PN, Frames, Addr, State) -> arrives(PN, Frames, <<"own-cid1">>, Addr, State).
+
+arrives(PN, Frames, OwnCID, Addr, State) ->
     quic_connection:server_recv_pass(
-        [packet(PN, Frames, <<"own-cid1">>, State)], Addr, undefined, State
+        [packet(PN, Frames, OwnCID, State)], Addr, undefined, State
     ).
+
+connected(#state{hs = Hs} = State) ->
+    State#state{hs = Hs#hs{tls_state = handshake_complete}}.
 
 packet(PN, Frames, OwnCID, #state{app_keys = {Keys, _}}) ->
     #crypto_keys{key = Key, iv = IV, hp = HP, cipher = Cipher} = Keys,

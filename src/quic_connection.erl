@@ -5527,7 +5527,12 @@ handle_packets_batch(Packets, State) ->
         State1
     ).
 
-handle_packets_batch(RemoteAddr, Packets, State0) ->
+handle_packets_batch(RemoteAddr, Packets, State) ->
+    lists:foldl(
+        fun(Run, S) -> handle_packets_run(RemoteAddr, Run, S) end, State, by_dcid(Packets, State)
+    ).
+
+handle_packets_run(RemoteAddr, Packets, State0) ->
     Size = lists:sum([byte_size(P) || P <- Packets]),
     State1 = account_path_recv(
         RemoteAddr, undefined, Size, amp_account_from(RemoteAddr, Size, State0)
@@ -5975,18 +5980,26 @@ deliver_stream_train(StreamId, RevChunks, State) ->
 server_recv_pass(Packets, RemoteAddr, Via, #state{remote_addr = Before} = State0) ->
     %% A notice that waited for the owner goes ahead of what comes next.
     State = tell_peer_address(Before, State0),
-    Decided = do_server_recv_pass(
-        Packets, RemoteAddr, Via, hold_owner_events(RemoteAddr, State)
+    Decided = lists:foldl(
+        fun
+            (Run, #state{close_reason = undefined} = S) ->
+                do_server_recv_pass(Run, RemoteAddr, Via, S);
+            (_Run, S) ->
+                S
+        end,
+        hold_owner_events(RemoteAddr, State),
+        by_dcid(Packets, State)
     ),
     release_owner_events(tell_peer_address(Before, Decided)).
 
-do_server_recv_pass(Packets, RemoteAddr, Via, #state{mig = Mig0} = State) ->
+do_server_recv_pass([First | _] = Packets, RemoteAddr, Via, #state{mig = Mig0} = State) ->
+    PassDCID = datagram_dcid(First, State),
     Elsewhere = {RemoteAddr, Via} =/= {State#state.remote_addr, current_via(State)},
     State1 = State#state{
         %% Read by a probe that is answered before the pass is decided.
         mig =
             case Elsewhere of
-                true -> Mig0#mig{pass_dcid = pass_dcid(Packets, State)};
+                true -> Mig0#mig{pass_dcid = PassDCID};
                 false -> Mig0
             end,
         current_packet_source = RemoteAddr,
@@ -6004,7 +6017,6 @@ do_server_recv_pass(Packets, RemoteAddr, Via, #state{mig = Mig0} = State) ->
         case NewState#state.has_non_probing_frame andalso Newest of
             true ->
                 Mig = NewState#state.mig,
-                PassDCID = pass_dcid(Packets, NewState),
                 SamePath =
                     RemoteAddr =:= NewState#state.remote_addr andalso
                         Via =:= current_via(NewState),
@@ -6022,7 +6034,9 @@ do_server_recv_pass(Packets, RemoteAddr, Via, #state{mig = Mig0} = State) ->
                             TotalSize,
                             NewState#state{mig = Mig#mig{pass_dcid = PassDCID}}
                         ),
-                        note_peer_dcid(RemoteAddr, Via, PassDCID, Changed)
+                        note_peer_dcid(
+                            RemoteAddr, Via, told_dcid(First, State), Changed
+                        )
                 end;
             false ->
                 NewState#state{mig = (NewState#state.mig)#mig{pass_dcid = undefined}}
@@ -6048,17 +6062,43 @@ pass_largest(#state{hs = #hs{pn_initial = I, pn_handshake = H}, pn_app = A}) ->
 space_largest(#pn_space{largest_recv = Largest}) -> Largest;
 space_largest(_) -> undefined.
 
-%% The destination CID of the pass's first 1-RTT packet, one of ours.
-pass_dcid(Packets, #state{cfg = #conn_cfg{scid = SCID}}) ->
-    first_short_dcid(Packets, byte_size(SCID)).
+%% The datagrams of a pass in runs that were sent to one CID of ours each. Which
+%% one the peer sends to tells a rebinding from a migration (RFC 9000 Section
+%% 9.5), so each run is decided for itself, and one that does not authenticate
+%% decides nothing.
+by_dcid([], _State) ->
+    [];
+by_dcid([_] = Packets, _State) ->
+    [Packets];
+by_dcid([First | Rest] = Packets, State) ->
+    DCID = datagram_dcid(First, State),
+    case lists:splitwith(fun(P) -> datagram_dcid(P, State) =:= DCID end, Rest) of
+        {_, []} -> [Packets];
+        {Same, Others} -> [[First | Same] | by_dcid(Others, State)]
+    end.
 
-first_short_dcid([Packet | Rest], Len) ->
-    case Packet of
-        <<0:1, 1:1, _:6, DCID:Len/binary, _/binary>> -> DCID;
-        _ -> first_short_dcid(Rest, Len)
+%% The CID of ours a datagram was sent to. The packets coalesced in it have the
+%% same one (RFC 9000 Section 12.2).
+datagram_dcid(<<1:1, _:7, _:32, Len, DCID:Len/binary, _/binary>>, _State) ->
+    DCID;
+datagram_dcid(<<0:1, Rest/bits>>, #state{cfg = #conn_cfg{scid = SCID}}) ->
+    Len = byte_size(SCID),
+    case Rest of
+        <<_:7, DCID:Len/binary, _/binary>> -> DCID;
+        _ -> undefined
     end;
-first_short_dcid([], _Len) ->
+datagram_dcid(_Datagram, _State) ->
     undefined.
+
+%% A 0-RTT packet that comes late can be sent to the ID the client made up for
+%% its first packets. It uses one of ours by now.
+told_dcid(<<1:1, _/bits>> = Datagram, #state{cfg = #conn_cfg{scid = SCID}} = State) ->
+    case datagram_dcid(Datagram, State) of
+        SCID -> SCID;
+        _ -> undefined
+    end;
+told_dcid(Datagram, State) ->
+    datagram_dcid(Datagram, State).
 
 %% The CID of ours the peer sends to, on the path in use and on one to another
 %% of our sockets that is being validated.
@@ -17259,14 +17299,8 @@ note_hs_dcid(RemoteAddr, Before, #state{remote_addr = RemoteAddr, mig = Mig} = A
 note_hs_dcid(_RemoteAddr, _Before, #state{mig = Mig} = After) ->
     After#state{mig = Mig#mig{pass_dcid = undefined}}.
 
-%% The CID of ours a datagram was sent to.
-with_pass_dcid(Packet, #state{mig = Mig} = State) ->
-    DCID =
-        case Packet of
-            <<1:1, _:7, _:32, Len, Long:Len/binary, _/binary>> -> Long;
-            _ -> pass_dcid([Packet], State)
-        end,
-    State#state{mig = Mig#mig{pass_dcid = DCID}}.
+with_pass_dcid(Datagram, #state{mig = Mig} = State) ->
+    State#state{mig = Mig#mig{pass_dcid = datagram_dcid(Datagram, State)}}.
 
 %% What the new address sent counts from here. The datagram that is open goes
 %% there, and counts there, unless it is too large for what came from there:
