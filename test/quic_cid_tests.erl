@@ -147,9 +147,11 @@ a_pruned_cid_is_not_usable_test() ->
             ),
             ?assertEqual(keep, quic_cid:replacement_for_retired_dcid(Pool, <<"second">>)),
             ?assertEqual(
-                <<"second">>, quic_cid:dcid_to_go_back_to(Pool, <<"first">>, <<"second">>)
+                {ok, <<"second">>}, quic_cid:dcid_to_go_back_to(Pool, <<"first">>, <<"other">>)
             ),
-            ?assertEqual(<<"second">>, quic_cid:dcid_to_go_back_to(Pool, <<"second">>, <<"first">>))
+            ?assertEqual(
+                {ok, <<"second">>}, quic_cid:dcid_to_go_back_to(Pool, <<"second">>, <<"first">>)
+            )
         end,
         [Pool1, quic_cid:prune_retired_peer(Pool1, [0])]
     ).
@@ -199,14 +201,17 @@ retired_sequence_numbers_take_little_room_test() ->
     ?assertEqual(64 + 8 * 2, length(Gaps)),
     ?assertEqual({3, 3000}, {element(1, hd(Gaps)), element(2, lists:last(Gaps))}).
 
-%% With no spare, the one in use is the only one to go back with.
-a_pruned_cid_with_no_spare_gives_way_to_the_one_in_use_test() ->
+%% With no spare there is none to go back with: the one in use is on another
+%% path, given to it or taken when the peer retired the one before (RFC 9000
+%% Section 9.5).
+the_cid_in_use_is_not_one_to_go_back_with_test() ->
     Pool0 = quic_cid:set_initial_peer_cid(quic_cid:new(<<"own">>, 2), <<"first">>, undefined),
     {ok, Pool1, [0]} = quic_cid:add_peer_cid(Pool0, 1, 1, <<"second">>, <<1:128>>),
+    ?assertEqual(none, quic_cid:dcid_to_go_back_to(Pool1, <<"first">>, <<"second">>)),
     {ok, Pool2, <<"second">>, 1} = quic_cid:bind_replacement(Pool1, path, <<"first">>),
     Pool = quic_cid:prune_retired_peer(Pool2, [0]),
     ?assertEqual(keep, quic_cid:replacement_for_retired_dcid(Pool, <<"first">>)),
-    ?assertEqual(<<"second">>, quic_cid:dcid_to_go_back_to(Pool, <<"first">>, <<"second">>)).
+    ?assertEqual(none, quic_cid:dcid_to_go_back_to(Pool, <<"first">>, <<"second">>)).
 
 %% A peer with a zero-length CID gives no other and retires none (Section
 %% 5.1.1).
@@ -216,7 +221,7 @@ a_zero_length_cid_is_always_usable_test() ->
         fun(Pool) ->
             ?assert(quic_cid:usable(Pool, <<>>)),
             ?assertEqual(keep, quic_cid:replacement_for_retired_dcid(Pool, <<>>)),
-            ?assertEqual(<<>>, quic_cid:dcid_to_go_back_to(Pool, <<>>, <<>>))
+            ?assertEqual({ok, <<>>}, quic_cid:dcid_to_go_back_to(Pool, <<>>, <<>>))
         end,
         [Empty, quic_cid:set_initial_peer_cid(Empty, <<>>, undefined)]
     ).

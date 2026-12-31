@@ -8,6 +8,8 @@
 
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("quic/include/quic.hrl").
+-include_lib("quic/include/quic_qlog.hrl").
+-include_lib("quic/src/quic_connection_state.hrl").
 
 -define(PA_ADDR, {{127, 0, 0, 1}, 9}).
 
@@ -76,10 +78,23 @@ response_on_probed_path_uses_its_cid_test() ->
     S1 = quic_connection:maybe_probe_preferred_address(S0),
     [#path_state{dcid = PathDCID}] = quic_connection_test_support:alt_paths(S1),
     ?assertEqual(<<"pref-cid">>, PathDCID),
-    ?assertEqual(PathDCID, quic_connection:addr_dcid(?PA_ADDR, undefined, S1)),
-    ?assertEqual(
-        quic_connection_test_support:state_get(S1, dcid),
-        quic_connection:addr_dcid({{127, 0, 0, 3}, 9}, undefined, S1)
+    {#path_state{dcid = PathDCID}, _} = quic_connection:other_server_path(?PA_ADDR, undefined, S1),
+    %% Another address of the server takes an ID of its own, and keeps it. With
+    %% none to give it is not answered (Section 9.5).
+    Third = {{127, 0, 0, 3}, 9},
+    ?assertEqual(none, quic_connection:other_server_path(Third, undefined, S1)),
+    ?assertEqual(S1, quic_connection:send_path_response_to_addr(Third, [<<1:64>>], S1)),
+    #state{cid_pool_state = Pool} = S1,
+    S2 = quic_connection:process_frame(
+        app,
+        {new_connection_id, 2, 0, <<"server-2">>, <<2:128>>},
+        S1#state{cid_pool_state = Pool#cid_pool_state{local_active_limit = 3}}
+    ),
+    {#path_state{dcid = <<"server-2">>}, S3} =
+        quic_connection:other_server_path(Third, undefined, S2),
+    ?assertMatch(
+        {#path_state{dcid = <<"server-2">>}, _},
+        quic_connection:other_server_path(Third, undefined, S3)
     ).
 
 %% After quic:migrate/1 the probed path is the one in use; giving it up

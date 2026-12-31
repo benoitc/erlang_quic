@@ -441,17 +441,18 @@ replacement_for_retired_dcid(#cid_pool_state{peer = Peer} = Pool, CurrentDCID) -
             end
     end.
 
-%% @doc The CID to go back to a path with: the one it had, another if the
-%% peer retired that meanwhile, or the one in use when there is no other.
--spec dcid_to_go_back_to(pool(), binary(), binary()) -> binary().
+%% @doc The CID to go back to a path with: the one it had, or one that is on
+%% no path if the peer retired that meanwhile. The one in use is on another
+%% path, so it does not serve here (RFC 9000 Section 9.5).
+-spec dcid_to_go_back_to(pool(), binary(), binary()) -> {ok, binary()} | none.
 dcid_to_go_back_to(#cid_pool_state{peer = Peer} = Pool, Had, InUse) ->
     case usable(Pool, Had) of
         true ->
-            Had;
+            {ok, Had};
         false ->
-            case first_available(Peer, Had) of
-                {ok, #cid_entry{cid = CID}} -> CID;
-                not_found -> InUse
+            case first_available(Peer, InUse) of
+                {ok, #cid_entry{cid = CID}} -> {ok, CID};
+                not_found -> none
             end
     end.
 

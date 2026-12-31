@@ -453,7 +453,9 @@
     %% Migration state machine (RFC 9000 Section 9)
     %% idle: no migration in progress
     %% validating_peer: server validating client's new address
-    migration_state = idle :: idle | validating_peer,
+    %% no_dcid: the server is back at the last validated address, and the
+    %% client left it no connection ID to send there with
+    migration_state = idle :: idle | validating_peer | no_dcid,
     %% Path being validated when client sends from new address
     pending_peer_validation :: #path_state{} | undefined,
     %% Old path validation for anti-spoofing defense (RFC 9000 Section 9.3.2)
