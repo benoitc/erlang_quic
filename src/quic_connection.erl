@@ -4162,6 +4162,17 @@ enqueue_hs(Space, Payload, Frames, State) ->
 
 %% Rebuild and resend what a gate refused, in order.
 -spec drain_pending_hs(#state{}) -> #state{}.
+drain_pending_hs(
+    #state{
+        cfg = #conn_cfg{role = server},
+        hs = #hs{tls_state = TlsState},
+        current_packet_source = {_, _} = Source,
+        remote_addr = Addr
+    } = State
+) when TlsState =/= ?TLS_HANDSHAKE_COMPLETE, Source =/= Addr ->
+    %% The packet being read may move the client: what is held goes out once
+    %% that is decided (peer_decided/1).
+    State;
 drain_pending_hs(#state{} = State) ->
     lists:foldl(fun drain_space/2, State, [initial, handshake]).
 
@@ -5280,11 +5291,14 @@ handle_packet(RemoteAddr, Data, State0) ->
     State2 = coalescing_pass(
         fun(S0) ->
             S1 = handle_packet_loop(Data, S0),
-            drain_pending_hs(follow_handshake_peer(RemoteAddr, Size, S0, S1))
+            drain_pending_hs(peer_decided(follow_handshake_peer(RemoteAddr, Size, S0, S1)))
         end,
         hold_owner_events(RemoteAddr, State1)
     ),
     release_owner_events(tell_peer_address(State0#state.remote_addr, State2)).
+
+peer_decided(State) ->
+    State#state{current_packet_source = undefined}.
 
 %% A PATH_CHALLENGE is answered where it came from (RFC 9000 Section 8.2.2).
 from_source(RemoteAddr, State) ->
@@ -5515,7 +5529,7 @@ handle_packets_batch(RemoteAddr, Packets, State0) ->
     State2 = coalescing_pass(
         fun(S0) ->
             S1 = do_handle_packets_batch(Packets, S0),
-            drain_pending_hs(follow_handshake_peer(RemoteAddr, Size, S0, S1))
+            drain_pending_hs(peer_decided(follow_handshake_peer(RemoteAddr, Size, S0, S1)))
         end,
         hold_owner_events(RemoteAddr, State1)
     ),
@@ -16637,7 +16651,10 @@ addr_dcid(
 retire_abandoned_path_cid(#path_state{dcid = DCID, dcid_seq = Seq}, State) when
     Seq =/= undefined
 ->
-    retire_path_cid(DCID, State);
+    case lists:member(DCID, path_cids(State)) of
+        true -> State;
+        false -> retire_path_cid(DCID, State)
+    end;
 retire_abandoned_path_cid(_PathState, State) ->
     State.
 
@@ -16661,6 +16678,13 @@ retire_path_cid(CID, #state{cid_pool_state = Pool} = State) ->
         not_found ->
             State
     end.
+
+%% The CIDs of the path in use, of the one being validated, of the one to go
+%% back to and of the probed ones. Paths share one when the peer gave no
+%% other.
+path_cids(#state{dcid = Current, mig = Mig}) ->
+    #mig{pending_peer_validation = Pending, validated_dcid = Back, alt_paths = Probed} = Mig,
+    [Current, Back | [DCID || #path_state{dcid = DCID} <- [Pending | Probed]]].
 
 %% @doc Send PATH_CHALLENGE frame to a specific address.
 %% This is used for path validation where the probe must go to the new path.
@@ -17209,7 +17233,9 @@ open_datagram_cost(_State) ->
     0.
 
 %% RFC 9000 Section 9: a peer that moves before the handshake is
-%% confirmed is validated, which takes a 1-RTT PATH_CHALLENGE. The
+%% confirmed is validated, which takes a 1-RTT PATH_CHALLENGE. It is sent
+%% once the handshake is complete (rechallenge_pending_path/1): the client
+%% cannot read it before, and it would take the room the handshake needs. The
 %% client has no other CID yet, so the path keeps the current one.
 %% Validated says whether the address the peer left was validated.
 challenge_handshake_peer(NewAddr, Size, Validated, #state{app_keys = {_, _}} = State0) ->
@@ -17242,7 +17268,12 @@ challenge_handshake_peer(NewAddr, Size, Validated, #state{app_keys = {_, _}} = S
     },
     State2 = left_in_handshake(Validated, Size, State, State1),
     start_path_validation_timer(
-        send_path_challenge(NewAddr, ChallengeData, State2#state.dcid, State2)
+        case State2#state.hs of
+            #hs{tls_state = ?TLS_HANDSHAKE_COMPLETE} ->
+                send_path_challenge(NewAddr, ChallengeData, State2#state.dcid, State2);
+            _ ->
+                State2
+        end
     );
 challenge_handshake_peer(
     NewAddr, _Size, _Validated, #state{hs = #hs{address_validated = false}} = State
@@ -17361,10 +17392,8 @@ challenge_left_path(State) ->
             State
     end.
 
-%% A challenge sent during the handshake may have reached a client that
-%% could not decrypt it yet. Now that it can, the same challenge goes
-%% again, so whichever copy is answered completes the validation. The time
-%% to answer starts here: a lossy handshake can have used up the first.
+%% The handshake is complete, so the client can read a challenge now. The
+%% time to answer starts here.
 rechallenge_pending_path(
     #state{
         mig =
@@ -17531,7 +17560,7 @@ maybe_handle_path_change(Via, NewAddr, DataSize, State0) ->
 %% The peer moves to the preferred address while the address we send to is
 %% being validated. That one stays in use until the new path validates (RFC
 %% 9000 Section 9.6.2), so it keeps its challenge, and its limit, among the
-%% other paths. Its CID is in use, so it is not that entry's to retire.
+%% other paths.
 keep_current_validation(
     Via,
     #state{
@@ -17543,7 +17572,7 @@ keep_current_validation(
     } = State
 ) when Via =/= Current ->
     Others = [P || P <- alt_paths(State), not is_path(Addr, Current, P)],
-    keep_probed_path(Pending#path_state{dcid_seq = undefined}, Others, State);
+    keep_probed_path(Pending, Others, State);
 keep_current_validation(_Via, State) ->
     State.
 
@@ -18108,12 +18137,7 @@ abandon_peer_validation(#state{mig = Mig} = State) ->
     },
     %% The CID used until now can have been on other paths too, before one
     %% with a CID of its own was validated.
-    State2 =
-        case Mig#mig.pending_peer_validation of
-            %% The peer gave no other: a CID in use is not one to retire.
-            #path_state{dcid = DCID} -> State1;
-            Abandoned -> retire_abandoned_path_cid(Abandoned, State1)
-        end,
+    State2 = retire_abandoned_path_cid(Mig#mig.pending_peer_validation, State1),
     State3 = retire_left_dcids([State#state.dcid], [DCID], State2),
     release_held(
         case Mig#mig.validated_addr of
@@ -18124,19 +18148,13 @@ abandon_peer_validation(#state{mig = Mig} = State) ->
 
 %% The address in use is validated: an entry the peer left by probing from it
 %% meanwhile would limit it again.
-drop_probe_of_current(#state{remote_addr = Addr, dcid = Current, mig = Mig} = State) ->
+drop_probe_of_current(#state{remote_addr = Addr, mig = Mig} = State) ->
     Via = current_via(State),
     {Probes, Others} = lists:partition(
         fun(P) -> is_path(Addr, Via, P) end, Mig#mig.alt_paths
     ),
     lists:foldl(
-        fun
-            (#path_state{dcid = DCID} = P, S) when DCID =:= Current ->
-                _ = cancel_probe_timer(P),
-                S;
-            (P, S) ->
-                retire_abandoned_path_cid(cancel_probe_timer(P), S)
-        end,
+        fun(P, S) -> retire_abandoned_path_cid(cancel_probe_timer(P), S) end,
         State#state{mig = Mig#mig{alt_paths = Others}},
         Probes
     ).

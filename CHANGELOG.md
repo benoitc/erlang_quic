@@ -29,10 +29,15 @@ All notable changes to this project will be documented in this file.
 - The limit on what a server sends to an address that is not validated yet
   was lifted when the client moved on to the server's preferred address
   before answering (RFC 9000 Sections 8 and 9.6.2).
-- That limit was also too high in two other cases: during the handshake,
-  datagrams from any address raised it for the address in use, and a client
-  that moved to an address it had probed was given it a second time. It now
-  counts only what each address sent (RFC 9000 Section 8).
+- That limit was also too high in other cases: during the handshake,
+  datagrams from any address raised it for the address in use, a client that
+  moved to an address it had probed was given it a second time, and the rest
+  of a long certificate chain went to the address the client had just left.
+  It now counts only what each address sent (RFC 9000 Section 8).
+- A client whose port changed during the handshake with a server that has a
+  long certificate chain could wait until the handshake timed out: the server
+  used what it may send to the new address for a path challenge the client
+  could not read yet. The challenge now waits for the end of the handshake.
 - A client on its way to the preferred address that changed its port before
   it answered there cost the server a connection ID each time, until none was
   left for another move.

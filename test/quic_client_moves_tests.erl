@@ -188,8 +188,13 @@ an_address_probed_as_the_client_moves_there_has_one_path_test() ->
         ?assertEqual([], quic_connection_test_support:alt_paths(S1)),
         #path_state{bytes_received = Rx, bytes_sent = Tx, challenge_data = Data} =
             quic_connection_test_support:pending_peer_path(S1),
-        ?assertEqual(1300, Rx),
-        ?assert(Tx >= 2400),
+        ?assertEqual({1300, 1200}, {Rx, Tx}),
+        %% The client cannot read a challenge until its handshake is complete.
+        ?assertEqual([], received(Sock)),
+        Hs = S1#state.hs,
+        _ = quic_connection:rechallenge_pending_path(
+            S1#state{hs = Hs#hs{tls_state = handshake_complete}}
+        ),
         ?assertMatch([_ | _], received(Sock)),
         S2 = quic_connection:handle_path_response(Data, S1),
         ?assertEqual(infinity, quic_connection:amp_room(S2))
@@ -302,6 +307,41 @@ a_probed_address_keeps_its_count_without_its_id_test() ->
         ?assertNot(lists:member(S3#state.dcid, retired(S3)))
     end).
 
+%% The probed path that makes room for another shared its ID with the path in
+%% use: that ID stays.
+a_dropped_probe_does_not_retire_the_id_in_use_test() ->
+    #state{mig = Mig, dcid = Current} = S0 = server(6, 3),
+    Probe = fun(N) -> #path_state{remote_addr = {{127, 0, 0, 1}, 41000 + N}} end,
+    Shared = (Probe(9))#path_state{dcid = Current, dcid_seq = 0},
+    Others = [Probe(N) || N <- lists:seq(1, 4)] ++ [Shared],
+    S1 = quic_connection:keep_probed_path(Probe(0), Others, S0#state{mig = Mig}),
+    ?assertNot(
+        lists:keymember(
+            Shared#path_state.remote_addr,
+            #path_state.remote_addr,
+            quic_connection_test_support:alt_paths(S1)
+        )
+    ),
+    ?assertEqual([], retired(S1)).
+
+%% During the handshake, a packet from another address does not send what is
+%% held to the old one before it is known whether the client moved.
+a_held_flight_waits_for_the_address_test() ->
+    S0 = unvalidated(server(2, 0)),
+    Held = queue:from_list([{<<0:80>>, [ping]}]),
+    Hs = S0#state.hs,
+    S1 = S0#state{
+        hs = Hs#hs{
+            address_validated = true,
+            pending_hs = #{initial => Held},
+            pending_hs_bytes = #{initial => 10}
+        },
+        current_packet_source = ?OTHER_IP
+    },
+    ?assertEqual(S1, quic_connection:drain_pending_hs(S1)),
+    S2 = quic_connection:drain_pending_hs(quic_connection:peer_decided(S1)),
+    ?assertNotEqual(Held, maps:get(initial, (S2#state.hs)#hs.pending_hs, none)).
+
 %% The client probed from its validated address while it was being validated
 %% at another: back there, no entry limits it.
 going_back_leaves_no_limit_on_the_validated_address_test() ->
@@ -392,7 +432,8 @@ server(Limit, Spares) ->
     Pool0 = (S0#state.cid_pool_state)#cid_pool_state{local_active_limit = max(2, Limit)},
     S = S0#state{
         remote_addr = ?FIRST,
-        owner = self(),
+        %% Not this process: other modules look for the same messages in it.
+        owner = spawn(fun() -> timer:sleep(5000) end),
         cid_pool_state = Pool0,
         pmtu_state = quic_pmtu:new(),
         hs = (S0#state.hs)#hs{address_validated = true}
