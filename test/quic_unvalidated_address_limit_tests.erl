@@ -266,6 +266,106 @@ held_datagrams_do_not_follow_to_the_preferred_address_test() ->
         gen_udp:close(Via)
     end).
 
+%% RFC 9000 Section 5.1.2 applies to packets waiting for more credit too.
+retire_before_release_test() ->
+    with_peer(fun(Peer, Sock) ->
+        S1 = recv(1, 100, Peer, with_open_stream(state())),
+        _ = recv_all(Sock),
+        S2 = quic_connection:send_frame({stream, 1, 0, binary:copy(<<"x">>, 1000), false}, S1),
+        ?assertMatch([_], (S2#state.mig)#mig.held),
+        Replace = {new_connection_id, 1, 1, <<"next-cid">>, crypto:strong_rand_bytes(16)},
+        S3 = quic_connection:server_recv_pass([packet(2, Replace, 100, S2)], Peer, undefined, S2),
+        ?assertEqual(<<"next-cid">>, S3#state.dcid),
+        %% The held packet is gone and nothing waits behind it, so the
+        %% retirement goes out at once, under the new ID.
+        [<<_, "next-cid", _/binary>> = Retirement] = recv_all(Sock),
+        ?assertEqual(
+            [{retire_connection_id, 0}], reply_frames(Retirement, S3) -- [padding, padding]
+        ),
+        S4 = recv(3, 500, Peer, S3),
+        ?assertEqual([], [
+            {CID, byte_size(D)}
+         || <<_, CID:8/binary, _/binary>> = D <- recv_all(Sock), CID =:= <<"peer-cid">>
+        ]),
+        %% What it carried is still tracked, and comes back under the new ID.
+        {S5, Resent} = recovered(4, Peer, Sock, S4),
+        ?assertMatch([_], stream_data(Resent, S5))
+    end).
+
+%% The same when the new address is validated in the meantime: the limit goes,
+%% and the old ID does not come back with what it had held.
+retire_before_validation_test() ->
+    with_peer(fun(Peer, Sock) ->
+        S1 = recv(1, 100, Peer, with_open_stream(state())),
+        S2 = quic_connection:send_frame({stream, 1, 0, binary:copy(<<"x">>, 1000), false}, S1),
+        Before = pending(S2),
+        Replace = {new_connection_id, 1, 1, <<"next-cid">>, crypto:strong_rand_bytes(16)},
+        S3 = quic_connection:server_recv_pass([packet(2, Replace, 100, S2)], Peer, undefined, S2),
+        %% The packet that is dropped was never sent to the address.
+        [Retirement] = [D || <<_, "next-cid", _/binary>> = D <- recv_all(Sock)],
+        ?assertEqual(
+            Before#path_state.bytes_sent + byte_size(Retirement),
+            (pending(S3))#path_state.bytes_sent
+        ),
+        S4 = answer(answer(S3)),
+        ?assertEqual(undefined, pending(S4)),
+        Validated = recv_all(Sock),
+        {S5, Resent} = recovered(4, Peer, Sock, S4),
+        ?assertEqual([], [D || <<_, "peer-cid", _/binary>> = D <- Validated ++ Resent]),
+        ?assertMatch([_], stream_data(Resent, S5))
+    end).
+
+%% Stream 1 is open, with 1000 bytes sent on it: lost data of a stream that is
+%% gone would not be sent again.
+with_open_stream(S) ->
+    #state{streams = Streams} = quic_connection_test_support:state_with_send_stream(1, 1000, false),
+    S#state{streams = Streams, max_data_remote = 1000000, data_sent = 1000}.
+
+%% The client acknowledges the probes that follow a loss, which declares what
+%% came before them lost (RFC 9002 Section 6.1.1).
+recovered(PN, Peer, Sock, S0) ->
+    Probe = fun(_, S) -> quic_connection:handle_pto_timeout(S#state{pto_space = app}) end,
+    S1 = lists:foldl(Probe, S0, [1, 2, 3]),
+    _ = recv_all(Sock),
+    Last = (S1#state.pn_app)#pn_space.next_pn - 1,
+    %% The last probe alone, with no range before it.
+    Ack = packet(PN, {ack, [{Last, 0}], 0, undefined}, 1200, S1),
+    S2 = quic_connection:flush_recv_pass(
+        quic_connection:server_recv_pass([Ack], Peer, undefined, S1)
+    ),
+    {S2, recv_all(Sock)}.
+
+%% The short challenge first, then the full one.
+answer(S) ->
+    quic_connection:handle_path_response((pending(S))#path_state.challenge_data, S).
+
+stream_data(Packets, S) ->
+    [
+        Data
+     || <<_, "next-cid", _/binary>> = P <- Packets,
+        {stream, 1, 0, Data, _} <- reply_frames(P, S),
+        Data =:= binary:copy(<<"x">>, 1000)
+    ].
+
+%% Packets already in the batch when the ID is retired leave before the
+%% retirement does.
+batched_packets_go_before_the_retirement_test() ->
+    with_peer(fun(Peer, Sock) ->
+        S0 = state(),
+        {ok, Batch} = quic_socket:new_sender(S0#state.socket, #{
+            backend => gen_udp, batching => #{enabled => true, max_packets => 64}
+        }),
+        S1 = S0#state{remote_addr = Peer, socket_state = Batch},
+        S2 = quic_connection:send_frame({stream, 1, 0, <<"before">>, false}, S1),
+        ?assertEqual([], recv_all(Sock)),
+        Replace = {new_connection_id, 1, 1, <<"next-cid">>, crypto:strong_rand_bytes(16)},
+        S3 = quic_connection:process_frame(app, Replace, S2),
+        S4 = quic_connection:send_frame({stream, 1, 6, <<"after">>, false}, S3),
+        _ = quic_connection:flush_socket_batch(S4),
+        IDs = [CID || <<_, CID:8/binary, _/binary>> <- recv_all(Sock)],
+        ?assertEqual([<<"peer-cid">>, <<"next-cid">>], lists:uniq(IDs))
+    end).
+
 %% Acknowledging a retirement cannot make an old ID usable again.
 retire_ack_before_fallback_test() ->
     Other = {{127, 0, 0, 2}, 40007},
@@ -281,6 +381,15 @@ retire_ack_before_fallback_test() ->
     S4 = quic_connection:abandon_peer_validation(S3),
     ?assertEqual(?OLD, S4#state.remote_addr),
     ?assertEqual(<<"next-cid">>, S4#state.dcid).
+
+reply_frames(Packet, #state{dcid = DCID, app_keys = {_, ServerKeys}}) ->
+    #crypto_keys{key = Key, iv = IV, hp = HP, cipher = Cipher} = ServerKeys,
+    Len = 1 + byte_size(DCID),
+    <<Header:Len/binary, Encrypted/binary>> = Packet,
+    {ok, _PN, _Header, Plain} =
+        quic_aead:unprotect_short_packet(Cipher, Key, IV, HP, Header, Encrypted, undefined),
+    {ok, Frames} = quic_frame:decode_all(Plain),
+    Frames.
 
 pending(State) -> quic_connection_test_support:pending_peer_path(State).
 

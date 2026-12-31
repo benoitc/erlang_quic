@@ -18722,7 +18722,10 @@ replace_retired_dcid(#state{cid_pool_state = Pool, dcid = DCID} = State) ->
     case quic_cid:replacement_for_retired_dcid(Pool, DCID) of
         {ok, NewCID} ->
             ?LOG_DEBUG(#{what => dcid_retired_switching, new_cid => NewCID}, ?QUIC_LOG_META),
-            State#state{dcid = NewCID};
+            %% Datagrams held by the limit on the address are sealed under the
+            %% old one, so they are not sent any more. They were not counted
+            %% for that limit, and loss recovery repeats what they carried.
+            State#state{dcid = NewCID, mig = (State#state.mig)#mig{held = []}};
         keep ->
             State
     end.
