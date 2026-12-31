@@ -63,6 +63,7 @@ All notable changes to this project will be documented in this file.
   9000 Section 9), so it could not connect on a secondary address. A
   `gen_udp` listener cannot do this and still has to be bound to its
   address. A warning is logged when the system does not tell the address.
+  Contributed by Johan Bevemyr (#723).
 - With `socket_backend => socket` on macOS and FreeBSD, the server started
   but no client could connect. It now uses `gen_udp` there and logs a
   warning.
