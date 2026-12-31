@@ -533,11 +533,7 @@ packet(PN, Frame, Size, #state{app_keys = {ClientKeys, _}, cfg = #conn_cfg{scid 
     Payload = <<Encoded/binary, 0:(8 * Pad)>>,
     quic_aead:protect_short_packet(Cipher, Key, IV, HP, PN, 16#40, SCID, Payload).
 
-recv_all(Sock) ->
-    receive
-        {udp, Sock, _, _, D} -> [D | recv_all(Sock)]
-    after 100 -> []
-    end.
+recv_all(Sock) -> quic_connection_test_support:datagrams(Sock).
 
 with_peer(Fun) ->
     {ok, Sock} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
@@ -568,9 +564,4 @@ handshaking() ->
     S#state{hs = Hs#hs{pn_initial = #pn_space{}, pn_handshake = #pn_space{}}}.
 
 %% Takes the path_changed notices, which would otherwise reach later tests.
-owner() ->
-    spawn(fun() ->
-        receive
-        after 10000 -> ok
-        end
-    end).
+owner() -> quic_connection_test_support:idle_owner().

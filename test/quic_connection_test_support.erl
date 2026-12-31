@@ -43,6 +43,8 @@
     after_own_key_update/1,
     key_phase/1,
     client_with_preferred_address/1,
+    datagrams/1,
+    idle_owner/0,
     alt_paths/1,
     state_with_send_stream/3,
     state_with_send_streams/1,
@@ -387,6 +389,48 @@ pending_peer_path(#state{mig = #mig{pending_peer_validation = Path}}) -> Path.
 
 -spec old_path(#state{}) -> #path_state{} | undefined.
 old_path(#state{mig = #mig{old_path_validation = Path}}) -> Path.
+
+%% An owner that takes what it is told and does nothing, for as long as the
+%% calling test runs.
+-spec idle_owner() -> pid().
+idle_owner() ->
+    Test = self(),
+    spawn(fun() ->
+        Ref = monitor(process, Test),
+        receive
+            {'DOWN', Ref, process, _, _} -> ok
+        end
+    end).
+
+%% The datagrams Sock was sent before this call. A marker sent behind them
+%% tells when all are in, however long the host holds loopback UDP.
+-spec datagrams(gen_udp:socket()) -> [binary()].
+datagrams(Sock) ->
+    Marker = crypto:strong_rand_bytes(16),
+    {ok, {IP, Port}} = inet:sockname(Sock),
+    {ok, Sender} = gen_udp:open(0, [binary, {ip, IP}]),
+    ok = gen_udp:send(Sender, IP, Port, Marker),
+    {ok, [{active, Active}]} = inet:getopts(Sock, [active]),
+    Received = datagrams(Sock, Marker, Active),
+    gen_udp:close(Sender),
+    Received.
+
+datagrams(Sock, Marker, Active) ->
+    Datagram =
+        case Active of
+            false ->
+                {ok, {_, _, D}} = gen_udp:recv(Sock, 0, 10000),
+                D;
+            true ->
+                receive
+                    {udp, Sock, _, _, D} -> D
+                after 10000 -> error(marker_lost)
+                end
+        end,
+    case Datagram of
+        Marker -> [];
+        _ -> [Datagram | datagrams(Sock, Marker, Active)]
+    end.
 
 %% The process a connection waits for before it grants streams: of a live
 %% one, or of a server with Listener once quic_h3 has named App.

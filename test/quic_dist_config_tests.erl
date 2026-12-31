@@ -21,7 +21,7 @@
 %%====================================================================
 
 trust_anchor_test_() ->
-    {setup, fun pki/0, fun cleanup_pki/1, fun(Pki) ->
+    with_pki(fun(Pki) ->
         [
             {"early-boot listener refuses verify_peer without a CA",
                 ?_assertEqual(
@@ -65,14 +65,14 @@ trust_anchor_test_() ->
                     )
                 )}
         ]
-    end}.
+    end).
 
 %%====================================================================
 %% Connection cap
 %%====================================================================
 
 max_connections_test_() ->
-    {setup, fun pki/0, fun cleanup_pki/1, fun(Pki) ->
+    with_pki(fun(Pki) ->
         Base = file_creds(Pki),
         [
             {"default cap", ?_assertEqual({ok, 1024}, listener_opt(Base, max_connections))},
@@ -81,7 +81,7 @@ max_connections_test_() ->
                     {ok, 8}, listener_opt(Base ++ [{max_connections, 8}], max_connections)
                 )}
         ]
-    end}.
+    end).
 
 %%====================================================================
 %% Listen address
@@ -89,18 +89,18 @@ max_connections_test_() ->
 
 %% As TCP distribution, the listener follows `inet_dist_use_interface'.
 listen_address_test_() ->
-    {setup, fun pki/0, fun cleanup_pki/1, fun(Pki) ->
+    with_pki(fun(Pki) ->
         Bind = ["-kernel", "inet_dist_use_interface", "{127,0,0,1}"],
         [
             {"default", ?_assertMatch({{0, 0, 0, 0}, _}, listen_address(file_creds(Pki), []))},
             {"set", ?_assertMatch({{127, 0, 0, 1}, _}, listen_address(file_creds(Pki), Bind))}
         ]
-    end}.
+    end).
 
 listen_address(DistOpts, Args) ->
     with_peer(supervised, DistOpts, Args, fun(Peer) ->
-        {ok, _} = peer:call(Peer, quic_dist, listen, [cfgtest], 30000),
-        {ok, Address} = peer:call(Peer, quic, get_server_sockname, [?SERVER]),
+        {ok, _} = call(Peer, quic_dist, listen, [cfgtest]),
+        {ok, Address} = call(Peer, quic, get_server_sockname, [?SERVER]),
         Address
     end).
 
@@ -111,7 +111,7 @@ listen_address(DistOpts, Args) ->
 %% Each malformed setting fails startup with {bad_config, {Key, _}}
 %% instead of falling back to a default.
 bad_app_env_test_() ->
-    {setup, fun pki/0, fun cleanup_pki/1, fun(Pki) ->
+    with_pki(fun(Pki) ->
         Base = file_creds(Pki),
         [
             {Title, ?_assertMatch({error, {bad_config, {Key, _}}}, listen(early, Opts))}
@@ -151,12 +151,12 @@ bad_app_env_test_() ->
                 {"dist not a list",
                     ?_assertMatch({error, {bad_config, {dist, bogus}}}, listen(early, bogus))}
             ]
-    end}.
+    end).
 
 %% A PSK setting that is refused is not repeated in the error: the
 %% reason reaches the node's startup diagnostics.
 bad_psk_error_leaves_the_secret_out_test_() ->
-    {setup, fun pki/0, fun cleanup_pki/1, fun(Pki) ->
+    with_pki(fun(Pki) ->
         Base = file_creds(Pki),
         Secret = <<"psk-secret-marker">>,
         [
@@ -171,10 +171,10 @@ bad_psk_error_leaves_the_secret_out_test_() ->
                 {"psks not a map", psks, [{<<"id">>, Secret}]}
             ]
         ]
-    end}.
+    end).
 
 bad_boot_flag_test_() ->
-    {setup, fun pki/0, fun cleanup_pki/1, fun(Pki) ->
+    with_pki(fun(Pki) ->
         Base = file_creds(Pki),
         [
             {Title,
@@ -201,11 +201,11 @@ bad_boot_flag_test_() ->
                 {"-quic_dist psk_callback", psk_callback, ["-quic_dist", "psk_callback", "m:f:g"]}
             ]
         ]
-    end}.
+    end).
 
 %% Well-formed values in each form still start.
 good_settings_test_() ->
-    {setup, fun pki/0, fun cleanup_pki/1, fun(Pki) ->
+    with_pki(fun(Pki) ->
         Base = file_creds(Pki),
         CA = {cacert_file, maps:get(ca_file, Pki)},
         [
@@ -271,11 +271,11 @@ good_settings_test_() ->
                     ])
                 )}
         ]
-    end}.
+    end).
 
 %% Connection setup refuses a malformed setting before dialling.
 setup_bad_config_test_() ->
-    {setup, fun pki/0, fun cleanup_pki/1, fun(Pki) ->
+    with_pki(fun(Pki) ->
         Base = file_creds(Pki),
         [
             {"malformed verify",
@@ -286,14 +286,14 @@ setup_bad_config_test_() ->
             {"well-formed settings get past the config",
                 ?_assertNotMatch({bad_config, _}, setup_exit(Base))}
         ]
-    end}.
+    end).
 
 %% Exit reason of quic_dist:do_setup/6 dialling a node nothing answers
 %% for.
 setup_exit(DistOpts) ->
     Nodes = {nodes, [{'nobody@127.0.0.1', {{127, 0, 0, 1}, 9}}]},
     with_peer(early, DistOpts ++ [Nodes], [], fun(Peer) ->
-        peer:call(Peer, ?MODULE, run_setup, [], 30000)
+        call(Peer, ?MODULE, run_setup, [])
     end).
 
 run_setup() ->
@@ -314,7 +314,7 @@ run_setup() ->
 %% the quic application, whose settings in the file only show once it
 %% is loaded.
 config_file_test_() ->
-    {setup, fun pki/0, fun cleanup_pki/1, fun(Pki) ->
+    with_pki(fun(Pki) ->
         Config = filename:join(maps:get(dir, Pki), "sys.config"),
         Env = [{quic, [{dist_port, 0}, {dist, file_creds(Pki)}]}],
         ok = file:write_file(Config, io_lib:format("~p.~n", [Env])),
@@ -322,7 +322,7 @@ config_file_test_() ->
             {"listener reads its credentials from -config",
                 ?_assertEqual({ok, listening}, listen_with_config(Config))}
         ]
-    end}.
+    end).
 
 %%====================================================================
 %% Helpers
@@ -336,7 +336,7 @@ listen(Mode, DistOpts) ->
 
 listen(Mode, DistOpts, Args) ->
     with_peer(Mode, DistOpts, Args, fun(Peer) ->
-        strip(peer:call(Peer, quic_dist, listen, [cfgtest], 30000))
+        strip(call(Peer, quic_dist, listen, [cfgtest]))
     end).
 
 %% The trust anchors the supervised listener was started with.
@@ -346,9 +346,9 @@ server_cacerts(DistOpts) ->
 %% An option the supervised listener was started with.
 listener_opt(DistOpts, Key) ->
     with_peer(supervised, DistOpts, [], fun(Peer) ->
-        case peer:call(Peer, quic_dist, listen, [cfgtest], 30000) of
+        case call(Peer, quic_dist, listen, [cfgtest]) of
             {ok, _} ->
-                {ok, #{opts := Opts}} = peer:call(Peer, quic, get_server_info, [?SERVER]),
+                {ok, #{opts := Opts}} = call(Peer, quic, get_server_info, [?SERVER]),
                 {ok, maps:get(Key, Opts, undefined)};
             Other ->
                 Other
@@ -360,20 +360,30 @@ listener_opt(DistOpts, Key) ->
 listen_with_config(Config) ->
     {ok, Peer, _} = peer:start(#{connection => standard_io, args => paths() ++ ["-config", Config]}),
     try
-        strip(peer:call(Peer, quic_dist, listen, [cfgtest], 30000))
+        strip(call(Peer, quic_dist, listen, [cfgtest]))
     after
         peer:stop(Peer)
     end.
+
+%% Each test boots a node, which takes longer than EUnit's five seconds on a
+%% busy machine.
+with_pki(Tests) ->
+    {setup, fun pki/0, fun cleanup_pki/1, fun(Pki) ->
+        [{Title, {timeout, 120, Test}} || {Title, Test} <- Tests(Pki)]
+    end}.
+
+call(Peer, Module, Function, Args) ->
+    peer:call(Peer, Module, Function, Args, 60000).
 
 with_peer(Mode, DistOpts, Args, Fun) ->
     {ok, Peer, _} = peer:start(#{connection => standard_io, args => paths() ++ Args}),
     try
         case Mode of
-            supervised -> {ok, _} = peer:call(Peer, application, ensure_all_started, [quic]);
+            supervised -> {ok, _} = call(Peer, application, ensure_all_started, [quic]);
             early -> ok
         end,
-        ok = peer:call(Peer, application, set_env, [quic, dist_port, 0]),
-        ok = peer:call(Peer, application, set_env, [quic, dist, DistOpts]),
+        ok = call(Peer, application, set_env, [quic, dist_port, 0]),
+        ok = call(Peer, application, set_env, [quic, dist, DistOpts]),
         Fun(Peer)
     after
         peer:stop(Peer)

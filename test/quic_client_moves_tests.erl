@@ -654,7 +654,7 @@ server(Limit, Spares) ->
     S = S0#state{
         remote_addr = ?FIRST,
         %% Not this process: other modules look for the same messages in it.
-        owner = spawn(fun() -> timer:sleep(5000) end),
+        owner = quic_connection_test_support:idle_owner(),
         cid_pool_state = Pool0,
         pmtu_state = quic_pmtu:new(),
         hs = (S0#state.hs)#hs{address_validated = true}
@@ -697,8 +697,4 @@ with_socket(F) ->
         gen_udp:close(Sock)
     end.
 
-received(Sock) ->
-    case gen_udp:recv(Sock, 0, 50) of
-        {ok, {_, _, D}} -> [D | received(Sock)];
-        {error, timeout} -> []
-    end.
+received(Sock) -> quic_connection_test_support:datagrams(Sock).
