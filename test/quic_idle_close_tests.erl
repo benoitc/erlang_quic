@@ -25,9 +25,10 @@ datagrams_on_close(Reason) ->
                 quic_connection_test_support:state_with_keys(server), 10
             )
         ),
-        S = quic_connection:initiate_close(Reason, S0#state{
-            coalesce = false, remote_addr = {{127, 0, 0, 1}, Port}
-        }),
+        S1 = S0#state{coalesce = false, remote_addr = {{127, 0, 0, 1}, Port}},
+        S = quic_connection:initiate_close(
+            Reason, quic_connection_test_support:confirmed(S1)
+        ),
         _ = quic_connection:flush_socket_batch(S),
         count(Peer)
     after

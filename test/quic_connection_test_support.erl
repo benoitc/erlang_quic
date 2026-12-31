@@ -33,6 +33,7 @@
     state_with_keys/1,
     with_keys_and_socket/1,
     server_with_peer_cid/1,
+    confirmed/1,
     pending_peer_path/1,
     old_path/1,
     waited_for/1,
@@ -369,9 +370,18 @@ with_keys_and_socket(State) ->
             initial_keys = IK,
             handshake_keys = HK,
             pn_initial = PNH,
-            pn_handshake = PNH
+            pn_handshake = PNH,
+            address_validated = true
         }
     }).
+
+%% The handshake is confirmed, so the client's address is validated.
+-spec confirmed(#state{}) -> #state{}.
+confirmed(#state{hs = HS, loss_state = Loss} = S) ->
+    S#state{
+        hs = HS#hs{address_validated = true},
+        loss_state = quic_loss:on_handshake_confirmed(Loss)
+    }.
 
 %% A sending server whose client uses DCID, with no spare CIDs from it.
 -spec server_with_peer_cid(binary()) -> #state{}.

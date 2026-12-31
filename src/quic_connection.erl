@@ -5279,7 +5279,7 @@ handle_packet(Data, State) ->
     coalescing_pass(
         fun(S0) ->
             S1 = handle_packet_loop(Data, S0),
-            drain_pending_hs(S1)
+            send_blocked(S1)
         end,
         State1
     ).
@@ -5295,11 +5295,16 @@ handle_packet(RemoteAddr, Data, State0) ->
     State2 = coalescing_pass(
         fun(S0) ->
             S1 = handle_packet_loop(Data, S0),
-            drain_pending_hs(peer_decided(follow_handshake_peer(RemoteAddr, Size, S0, S1)))
+            send_blocked(peer_decided(follow_handshake_peer(RemoteAddr, Size, S0, S1)))
         end,
         hold_owner_events(RemoteAddr, State1)
     ),
     release_owner_events(tell_peer_address(State0#state.remote_addr, State2)).
+
+%% What the limit on the client's address held back, as far as what arrived
+%% allows: the handshake first, then 1-RTT datagrams.
+send_blocked(State) ->
+    release_held(drain_pending_hs(State)).
 
 peer_decided(State) ->
     State#state{current_packet_source = undefined}.
@@ -5366,8 +5371,7 @@ gate(Space, InFlight, Size, Datagram, Payload, Frames, State) ->
 %% exemption. An address the client moved to during the handshake has
 %% its own limit until its path is validated (Section 9.3.1).
 amp_allows(Datagram, #state{cfg = #conn_cfg{role = server}} = State) ->
-    Cost = datagram_cost(Datagram, State),
-    hs_amp_allows(Cost, State) andalso Cost =< amp_room(State);
+    datagram_cost(Datagram, State) =< amp_room(State);
 amp_allows(_Datagram, _State) ->
     true.
 
@@ -5378,13 +5382,6 @@ hs_room(#state{
     max(0, 3 * Rx - Tx);
 hs_room(_State) ->
     infinity.
-
-hs_amp_allows(Cost, #state{
-    cfg = #conn_cfg{role = server}, hs = #hs{address_validated = false, amp_tx = Tx, amp_rx = Rx}
-}) ->
-    Tx + Cost =< 3 * Rx;
-hs_amp_allows(_Cost, _State) ->
-    true.
 
 datagram_cost({long, _Level, Packet, Pad}, #state{hs = #hs{dgram = Open}}) ->
     {_, Cost} = long_cost(Packet, Pad, Open),
@@ -5520,7 +5517,7 @@ handle_packets_batch(Packets, State) ->
     coalescing_pass(
         fun(S0) ->
             S1 = do_handle_packets_batch(Packets, S0),
-            drain_pending_hs(S1)
+            send_blocked(S1)
         end,
         State1
     ).
@@ -5533,7 +5530,7 @@ handle_packets_batch(RemoteAddr, Packets, State0) ->
     State2 = coalescing_pass(
         fun(S0) ->
             S1 = do_handle_packets_batch(Packets, S0),
-            drain_pending_hs(peer_decided(follow_handshake_peer(RemoteAddr, Size, S0, S1)))
+            send_blocked(peer_decided(follow_handshake_peer(RemoteAddr, Size, S0, S1)))
         end,
         hold_owner_events(RemoteAddr, State1)
     ),
@@ -13349,7 +13346,9 @@ send_stream_chunk_run(StreamId, Offset, Data, Fin, State0, BytesSentSoFar, Ctx, 
         ack_eliciting_since_recv = true,
         pto_dirty = true
     },
-    State2 = maybe_force_key_update(State1#state{mig = AmpState#state.mig}, K),
+    State2 = maybe_force_key_update(
+        State1#state{mig = AmpState#state.mig, hs = AmpState#state.hs}, K
+    ),
     send_stream_chunked_loop(
         StreamId, Offset1, Rest, Fin, State2, BytesSentSoFar + K * MaxChunkSize, Ctx
     ).
@@ -16746,7 +16745,7 @@ send_path_challenge(
             %% Get packet number and key phase
             PN = PNSpace#pn_space.next_pn,
             PNLen = send_pn_length(app, PN, State),
-            Room = path_room({IP, Port}, Via, State),
+            Room = room_to({IP, Port}, Via, State),
             PaddedPayload = pad_for_path_validation(Payload, DCID, PNLen, Room),
             KeyPhase = get_current_key_phase(State),
 
@@ -16762,21 +16761,12 @@ send_path_challenge(
             %% Send to the specific path address (not current remote_addr)
             PacketSize = byte_size(Packet),
             case
-                quic_cid:usable(State#state.cid_pool_state, DCID) andalso
-                    hs_amp_allows(PacketSize, State) andalso PacketSize =< Room andalso
+                quic_cid:usable(State#state.cid_pool_state, DCID) andalso PacketSize =< Room andalso
                     send_packet_via(Via, IP, Port, Packet, State)
             of
                 ok ->
                     %% Update path bytes_sent for anti-amplification tracking
-                    State1 = amp_charge(
-                        PacketSize,
-                        charge_pending_path(
-                            {IP, Port},
-                            Via,
-                            PacketSize,
-                            update_path_bytes_sent({IP, Port}, Via, PacketSize, State)
-                        )
-                    ),
+                    State1 = charge_path({IP, Port}, Via, PacketSize, State),
                     State2 = note_short_challenge(ChallengeData, PacketSize, State1),
                     %% Increment packet number
                     NewPnApp = PNSpace#pn_space{next_pn = PN + 1},
@@ -16992,7 +16982,7 @@ send_path_frames(
             Payload = iolist_to_binary([quic_frame:encode(F) || F <- Frames]),
             PN = PNSpace#pn_space.next_pn,
             PNLen = send_pn_length(app, PN, State),
-            Room = min(hs_room(State), path_room({IP, Port}, Via, State)),
+            Room = room_to({IP, Port}, Via, State),
             PaddedPayload = pad_for_path_validation(Payload, DCID, PNLen, Room),
             KeyPhase = get_current_key_phase(State),
             FirstByte = short_header_first_byte(KeyPhase, PNLen, State),
@@ -17006,20 +16996,9 @@ send_path_frames(
                     send_packet_via(Via, IP, Port, Packet, State)
             of
                 ok ->
-                    State1 = charge_pending_path(
-                        {IP, Port},
-                        Via,
-                        PacketSize,
-                        update_path_bytes_sent(
-                            {IP, Port},
-                            Via,
-                            PacketSize,
-                            amp_charge(
-                                PacketSize,
-                                State#state{pn_app = PNSpace#pn_space{next_pn = PN + 1}}
-                            )
-                        )
-                    ),
+                    State1 = charge_path({IP, Port}, Via, PacketSize, State#state{
+                        pn_app = PNSpace#pn_space{next_pn = PN + 1}
+                    }),
                     Meta = {app, PN, PacketSize, Frames, true, InFlight},
                     maybe_force_key_update(
                         register_now(Meta, erlang:monotonic_time(millisecond), State1), 1
@@ -17740,10 +17719,17 @@ path_room(Addr, Via, #state{cfg = #conn_cfg{role = server}, mig = #mig{alt_paths
 path_room(_Addr, _Via, _State) ->
     infinity.
 
-amp_room(#state{mig = #mig{migration_state = idle}}) ->
-    infinity;
+%% What may still go to the address in use: every datagram counts, those of
+%% the handshake and 1-RTT ones (RFC 9000 Section 8).
+amp_room(#state{mig = #mig{migration_state = idle}} = State) ->
+    hs_room(State);
 amp_room(#state{remote_addr = Addr} = State) ->
-    path_room(Addr, current_via(State), State).
+    room_to(Addr, current_via(State), State).
+
+%% The limit of the path, and the one of a client that has not been validated
+%% in the handshake yet.
+room_to(Addr, Via, State) ->
+    min(hs_room(State), path_room(Addr, Via, State)).
 
 charge_pending_path(Addr, Via, Size, #state{mig = Mig} = State) ->
     case Mig#mig.pending_peer_validation of
@@ -17771,8 +17757,13 @@ note_amp_send(Packet, _Size, _Room, true, #state{mig = #mig{held = Held} = Mig} 
         false -> State
     end;
 note_amp_send(_Packet, Size, _Room, false, #state{remote_addr = Addr} = State) ->
-    Via = current_via(State),
-    charge_pending_path(Addr, Via, Size, update_path_bytes_sent(Addr, Via, Size, State)).
+    charge_path(Addr, current_via(State), Size, State).
+
+%% Count a 1-RTT datagram for each limit it falls under.
+charge_path(Addr, Via, Size, State) ->
+    charge_pending_path(
+        Addr, Via, Size, update_path_bytes_sent(Addr, Via, Size, amp_charge(Size, State))
+    ).
 
 %% Send held datagrams, oldest first, as far as the limit allows; all of
 %% them once the address is validated or given up.
@@ -18037,9 +18028,7 @@ probe_old_path(
     } = State0
 ) ->
     Frames = [{path_challenge, Data}, padding],
-    case
-        hs_amp_allows(1200, State0) andalso send_path_frames(Addr, Via, DCID, Frames, true, State0)
-    of
+    case 1200 =< hs_room(State0) andalso send_path_frames(Addr, Via, DCID, Frames, true, State0) of
         false ->
             State0;
         #state{pn_app = PNSpace} ->

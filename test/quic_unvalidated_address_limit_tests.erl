@@ -186,6 +186,78 @@ budget_from_the_first_address_does_not_cover_a_new_one_test() ->
         ?assert(lists:sum([byte_size(D) || D <- recv_all(Sock)]) =< 300)
     end).
 
+%% 0-RTT data is acknowledged in 1-RTT packets, before the client's address is
+%% validated. They count for its limit like the handshake (Section 8.1).
+an_acknowledgement_before_validation_counts_test() ->
+    unvalidated(400, fun(Sock, S0) ->
+        S1 = quic_connection:send_app_ack(owing_ack(S0)),
+        [Ack] = recv_all(Sock),
+        ?assertEqual(byte_size(Ack), (S1#state.hs)#hs.amp_tx),
+        ?assertEqual(1200 - byte_size(Ack), quic_connection:hs_room(S1))
+    end).
+
+%% With nothing left of the limit it waits, and goes out once the client sends
+%% more or its address is validated.
+an_acknowledgement_over_the_limit_waits_test() ->
+    unvalidated(400, fun(Sock, #state{hs = Hs, remote_addr = Peer} = S0) ->
+        Full = S0#state{hs = Hs#hs{amp_tx = 1200}},
+        S1 = quic_connection:send_app_ack(owing_ack(Full)),
+        ?assertEqual([], recv_all(Sock)),
+        ?assertEqual(1200, (S1#state.hs)#hs.amp_tx),
+        S2 = quic_connection:handle_packet(Peer, binary:copy(<<0>>, 100), S1),
+        [Ack] = recv_all(Sock),
+        ?assertEqual(1200 + byte_size(Ack), (S2#state.hs)#hs.amp_tx),
+        S3 = quic_connection:amp_mark_validated(handshake, S1),
+        ?assertMatch(#state{}, quic_connection:send_blocked(S3)),
+        ?assertMatch([Ack], recv_all(Sock))
+    end).
+
+%% The bytes of the acknowledgement are not there for the handshake any more.
+the_handshake_and_acknowledgements_share_the_limit_test() ->
+    unvalidated(400, fun(Sock, S0) ->
+        S1 = lists:foldl(
+            fun(_, S) -> quic_connection:send_app_ack(owing_ack(S)) end, S0, lists:seq(1, 60)
+        ),
+        S2 = send_crypto(S1),
+        ?assert(lists:sum([byte_size(D) || D <- recv_all(Sock)]) =< 1200),
+        ?assert((S2#state.hs)#hs.amp_tx =< 1200)
+    end).
+
+%% A run of 1-RTT packets is counted packet by packet.
+a_run_before_validation_stays_within_the_limit_test() ->
+    unvalidated(1000, fun(Sock, S0) ->
+        Packets = [binary:copy(<<N>>, 1200) || N <- lists:seq(1, 5)],
+        Frames = lists:duplicate(5, ping),
+        {_, Tracked, S1} = quic_connection:send_run(Packets, Frames, 0, S0, S0#state.socket_state),
+        ?assertEqual(5, length(Tracked)),
+        ?assertEqual(2, length(recv_all(Sock))),
+        ?assertEqual(2400, (S1#state.hs)#hs.amp_tx),
+        ?assertEqual(3, length((S1#state.mig)#mig.held))
+    end).
+
+%% A challenge is padded only as far as the client's address allows.
+a_challenge_before_validation_fits_the_limit_test() ->
+    unvalidated(100, fun(Sock, #state{remote_addr = Peer} = S0) ->
+        S1 = quic_connection:send_path_challenge(Peer, <<1:64>>, <<"peer-cid">>, S0),
+        [Challenge] = recv_all(Sock),
+        ?assert(byte_size(Challenge) =< 300),
+        ?assertEqual(byte_size(Challenge), (S1#state.hs)#hs.amp_tx)
+    end).
+
+%% A server with 1-RTT keys that got Size bytes from a client whose address is
+%% not validated.
+unvalidated(Size, Fun) ->
+    with_peer(fun(Peer, Sock) ->
+        #state{hs = Hs} = S = hs_sending(handshaking()),
+        Fun(Sock, S#state{
+            remote_addr = Peer,
+            hs = Hs#hs{address_validated = false, amp_rx = Size, amp_tx = 0}
+        })
+    end).
+
+owing_ack(#state{pn_app = PN} = S) ->
+    S#state{pn_app = PN#pn_space{largest_recv = 3, ack_ranges = [{0, 3}]}}.
+
 %% The client moves on to the preferred address before its new address is
 %% validated. The server still sends to that one until the new path
 %% validates (Section 9.6.2), under the same limit.
