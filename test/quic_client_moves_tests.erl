@@ -50,6 +50,16 @@ no_packet_under_a_retired_id_test() ->
         ?assertEqual([], received(Sock))
     end).
 
+%% The client retired all its IDs but the one of an address that did not
+%% validate: the server goes back with that one, and does not retire it.
+the_only_id_left_is_not_retired_on_the_way_back_test() ->
+    S1 = new_id(2, 2, move(?OTHER_IP, server(2, 1))),
+    ?assertEqual(<<"spare-c2">>, S1#state.dcid),
+    S2 = quic_connection:abandon_peer_validation(S1),
+    ?assertEqual(?FIRST, S2#state.remote_addr),
+    ?assertEqual(<<"spare-c2">>, S2#state.dcid),
+    ?assertEqual([<<"peer-cid">>, <<"spare-c1">>], lists:sort(retired(S2))).
+
 %% The ID of the path the server may go back to is not given to another.
 the_id_of_the_last_validated_path_is_kept_test() ->
     S1 = move(?OTHER_IP, server(4, 1)),
@@ -127,6 +137,33 @@ the_path_in_use_is_challenged_test() ->
         ?assertEqual(Via, S2#state.socket),
         ?assertMatch([_ | _], [D || D <- received(Sock), byte_size(D) >= 1200]),
         gen_udp:close(Via)
+    end).
+
+%% The packet that moves the client during the handshake can probe the new
+%% address too. One entry stays for it, with what was sent there, so nothing
+%% is left to limit the address once it is validated (Section 8.1).
+an_address_probed_as_the_client_moves_there_has_one_path_test() ->
+    with_socket(fun(Addr, Sock) ->
+        #state{mig = Mig} = S0 = server(4, 2),
+        Probed = #path_state{
+            remote_addr = Addr,
+            status = validating,
+            dcid = <<"spare-c1">>,
+            dcid_seq = 1,
+            bytes_received = 1300,
+            bytes_sent = 1200
+        },
+        S1 = quic_connection:challenge_handshake_peer(
+            Addr, 1300, true, S0#state{mig = Mig#mig{alt_paths = [Probed]}}
+        ),
+        ?assertEqual([], quic_connection_test_support:alt_paths(S1)),
+        #path_state{bytes_received = Rx, bytes_sent = Tx, challenge_data = Data} =
+            quic_connection_test_support:pending_peer_path(S1),
+        ?assertEqual(1300, Rx),
+        ?assert(Tx >= 2400),
+        ?assertMatch([_ | _], received(Sock)),
+        S2 = quic_connection:handle_path_response(Data, S1),
+        ?assertEqual(infinity, quic_connection:amp_room(S2))
     end).
 
 %%====================================================================

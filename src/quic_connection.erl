@@ -17176,17 +17176,17 @@ follow_handshake_peer(_RemoteAddr, _Size, _Before, After) ->
 %% confirmed is validated, which takes a 1-RTT PATH_CHALLENGE. The
 %% client has no other CID yet, so the path keeps the current one.
 %% Validated says whether the address the peer left was validated.
-challenge_handshake_peer(
-    NewAddr, Size, Validated, #state{app_keys = {_, _}, mig = Mig} = State
-) ->
+challenge_handshake_peer(NewAddr, Size, Validated, #state{app_keys = {_, _}} = State0) ->
+    {Sent, Received, State} = take_probed_path(NewAddr, Size, State0),
+    Mig = State#state.mig,
     ChallengeData = crypto:strong_rand_bytes(8),
     Path = #path_state{
         remote_addr = NewAddr,
         status = validating,
         challenge_data = ChallengeData,
         challenge_count = 1,
-        bytes_sent = 0,
-        bytes_received = Size,
+        bytes_sent = Sent,
+        bytes_received = Received,
         dcid = State#state.dcid,
         %% Another IP is another path (RFC 9000 Section 9.4), also when the
         %% peer changes its port there before it was validated.
@@ -17217,6 +17217,21 @@ challenge_handshake_peer(
     State#state{remote_addr = NewAddr};
 challenge_handshake_peer(_NewAddr, _Size, _Validated, State) ->
     State.
+
+%% The peer can probe an address with the packet that moves it there. The
+%% path being validated then takes the place of the probed one, with what was
+%% sent and received there.
+take_probed_path(Addr, Size, #state{mig = Mig} = State) ->
+    Via = current_via(State),
+    case lists:partition(fun(P) -> is_path(Addr, Via, P) end, Mig#mig.alt_paths) of
+        {[#path_state{bytes_sent = Sent, bytes_received = Received} = Probed | _], Others} ->
+            State1 = retire_abandoned_path_cid(
+                cancel_probe_timer(Probed), State#state{mig = Mig#mig{alt_paths = Others}}
+            ),
+            {Sent, max(Size, Received), State1};
+        {[], _} ->
+            {0, Size, State}
+    end.
 
 %% Whether the path being validated differs by its port alone from the one
 %% the estimates are of.
@@ -17959,7 +17974,12 @@ abandon_peer_validation(#state{mig = Mig} = State) ->
     },
     %% The CID used until now can have been on other paths too, before one
     %% with a CID of its own was validated.
-    State2 = retire_abandoned_path_cid(Mig#mig.pending_peer_validation, State1),
+    State2 =
+        case Mig#mig.pending_peer_validation of
+            %% The peer gave no other: a CID in use is not one to retire.
+            #path_state{dcid = DCID} -> State1;
+            Abandoned -> retire_abandoned_path_cid(Abandoned, State1)
+        end,
     release_held(retire_left_dcids([State#state.dcid], [DCID], State2)).
 
 %% The validation of a path the peer left before any of its addresses was
