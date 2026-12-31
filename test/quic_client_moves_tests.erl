@@ -64,6 +64,129 @@ a_retired_id_does_not_come_back_in_the_handshake_test() ->
     S3 = quic_connection:forget_peer_validation(S2),
     ?assertNot(lists:member(S3#state.dcid, retired(S3))).
 
+%% The client retires every ID it gave, gives one more, and acknowledges the
+%% retirement or not, in time or after the packet was declared lost. Whatever
+%% path the server turns to next, it uses the one ID that is left.
+no_path_brings_a_retired_id_back_test_() ->
+    [
+        {atom_to_list(Turn) ++ ", " ++ atom_to_list(Ack), fun() -> turn_after(Turn, Ack) end}
+     || Turn <- [go_back, move_in_handshake, probed_path, late_answer],
+        Ack <- [unacknowledged, acknowledged, acknowledged_late]
+    ].
+
+turn_after(Turn, Ack) ->
+    {Turned, Retired} = turn(Turn, Ack),
+    ?assertEqual({Turn, <<"spare-c2">>}, {Turn, Turned#state.dcid}),
+    ?assertNot(lists:member(<<"spare-c2">>, retired(Turned))),
+    ?assertEqual([], [C || C <- Retired, quic_cid:usable(Turned#state.cid_pool_state, C)]).
+
+turn(go_back, Ack) ->
+    S = all_retired(Ack, move(?OTHER_IP, server(2, 1))),
+    Back = quic_connection:abandon_peer_validation(S),
+    ?assertEqual(?FIRST, Back#state.remote_addr),
+    {Back, given()};
+turn(move_in_handshake, Ack) ->
+    #state{mig = Mig} = S0 = move(?OTHER_IP, server(2, 1)),
+    S = all_retired(Ack, S0#state{mig = Mig#mig{validated_addr = none}}),
+    {quic_connection:forget_peer_validation(S), given()};
+turn(probed_path, Ack) ->
+    Addr = {{127, 0, 0, 1}, 40009},
+    #state{mig = Mig} = S0 = server(2, 1),
+    Probed = #path_state{
+        remote_addr = Addr, status = validating, dcid = <<"spare-c1">>, dcid_seq = 1
+    },
+    S = all_retired(Ack, S0#state{mig = Mig#mig{alt_paths = [Probed]}}),
+    Moved = move(Addr, S),
+    ?assertEqual(Addr, Moved#state.remote_addr),
+    {Moved, given()};
+turn(late_answer, Ack) ->
+    {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
+    S0 = quic_connection:maybe_handle_address_change({path, Via, ?FIRST}, 1200, server(2, 1)),
+    #path_state{challenge_data = Data} = quic_connection_test_support:pending_peer_path(S0),
+    Moved = quic_connection:handle_path_response(Data, all_retired(Ack, S0)),
+    ?assertEqual(Via, Moved#state.socket),
+    gen_udp:close(Via),
+    {Moved, given()}.
+
+given() -> [<<"peer-cid">>, <<"spare-c1">>].
+
+all_retired(Ack, State) ->
+    S = new_id(2, 2, State),
+    Frames = [{retire_connection_id, 0}, {retire_connection_id, 1}],
+    case Ack of
+        unacknowledged ->
+            S;
+        acknowledged ->
+            Sent = [
+                P
+             || P <- maps:values(quic_loss:sent_packets(app, S#state.loss_state)),
+                F <- P#sent_packet.frames,
+                lists:member(F, Frames)
+            ],
+            ?assertMatch([_ | _], Sent),
+            quic_connection:prune_retired_peer_cids(Sent, [], S);
+        acknowledged_late ->
+            quic_connection:prune_retired_peer_cids([], [Frames], S)
+    end.
+
+%% The last spare goes to the path in use, and its retirement is
+%% acknowledged: the other path stays silent, then answers under the next ID
+%% the client gives.
+a_path_without_an_id_waits_for_one_test() ->
+    with_socket(fun(Addr, Sock) ->
+        #state{mig = Mig} = S0 = server(3, 1),
+        Probed = #path_state{
+            remote_addr = Addr,
+            status = validating,
+            dcid = <<"spare-c1">>,
+            dcid_seq = 1,
+            bytes_received = 1200
+        },
+        S1 = all_retired(acknowledged_late, S0#state{mig = Mig#mig{alt_paths = [Probed]}}),
+        [Waiting] = quic_connection_test_support:alt_paths(S1),
+        _ = quic_connection:send_path_challenge(Addr, <<1:64>>, Waiting#path_state.dcid, S1),
+        ?assertEqual([], received(Sock)),
+        S2 = new_id(3, 2, S1),
+        [Served] = quic_connection_test_support:alt_paths(S2),
+        ?assertEqual(<<"spare-c3">>, Served#path_state.dcid),
+        _ = quic_connection:send_path_challenge(Addr, <<1:64>>, Served#path_state.dcid, S2),
+        ?assertMatch([<<_, "spare-c3", _/binary>>], received(Sock))
+    end).
+
+%% The server retired the ID it gave with its preferred address while the
+%% client was probing there. The client moves under the one that took its
+%% place.
+the_client_does_not_move_under_a_retired_id_test_() ->
+    Acked = [{retire_connection_id, 0}, {retire_connection_id, 1}],
+    [
+        ?_test(client_moves(Given, Late, Under))
+     || {Given, Under} <- [{[2], <<"server-2">>}, {[2, 3], <<"server-3">>}],
+        Late <- [[], [Acked]]
+    ].
+
+client_moves(Given, Late, Under) ->
+    Preferred = {{127, 0, 0, 1}, 9},
+    C0 = quic_connection_test_support:client_with_preferred_address(true),
+    C1 = quic_connection:maybe_probe_preferred_address(C0#state{
+        remote_addr = ?FIRST,
+        owner = spawn(fun() -> ok end),
+        pmtu_state = quic_pmtu:new()
+    }),
+    C2 = lists:foldl(
+        fun(N, C) ->
+            CID = <<"server-", (integer_to_binary(N))/binary>>,
+            quic_connection:process_frame(app, {new_connection_id, N, 2, CID, <<N:128>>}, C)
+        end,
+        C1,
+        Given
+    ),
+    ?assertEqual({?FIRST, <<"server-2">>}, {C2#state.remote_addr, C2#state.dcid}),
+    C3 = quic_connection:prune_retired_peer_cids([], Late, C2),
+    [#path_state{challenge_data = Data}] = quic_connection_test_support:alt_paths(C3),
+    C4 = quic_connection:handle_path_response(Data, C3),
+    ?assertEqual({Preferred, Under}, {C4#state.remote_addr, C4#state.dcid}),
+    ?assertNot(lists:member(Under, retired(C4))).
+
 %% With nothing to replace it, the path is silent until the client gives
 %% another.
 no_packet_under_a_retired_id_test() ->

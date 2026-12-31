@@ -266,6 +266,22 @@ held_datagrams_do_not_follow_to_the_preferred_address_test() ->
         gen_udp:close(Via)
     end).
 
+%% Acknowledging a retirement cannot make an old ID usable again.
+retire_ack_before_fallback_test() ->
+    Other = {{127, 0, 0, 2}, 40007},
+    S1 = quic_connection:maybe_handle_address_change(Other, 1200, with_spare_cid(state())),
+    ?assertEqual(<<1:64>>, S1#state.dcid),
+    S2 = quic_connection:process_frame(
+        app, {new_connection_id, 2, 2, <<"next-cid">>, crypto:strong_rand_bytes(16)}, S1
+    ),
+    ?assertEqual(<<"next-cid">>, S2#state.dcid),
+    S3 = quic_connection:prune_retired_peer_cids(
+        [], [[{retire_connection_id, 0}, {retire_connection_id, 1}]], S2
+    ),
+    S4 = quic_connection:abandon_peer_validation(S3),
+    ?assertEqual(?OLD, S4#state.remote_addr),
+    ?assertEqual(<<"next-cid">>, S4#state.dcid).
+
 pending(State) -> quic_connection_test_support:pending_peer_path(State).
 
 validated_connection_stays_put_without_a_path_to_validate_test() ->

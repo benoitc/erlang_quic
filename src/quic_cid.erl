@@ -386,13 +386,18 @@ bind_found(
     Bound = [bind_matching(SeqNum, PathRef, E) || E <- Peer],
     {ok, Pool#cid_pool_state{peer = Bound}, CID, SeqNum}.
 
-%% @doc Whether packets may go out under a CID: not one that was retired
-%% (RFC 9000 Section 5.1.2).
+%% @doc Whether packets may go out under a CID: one the peer gave and has
+%% not retired (RFC 9000 Section 5.1.2). The entry of a retired one goes
+%% once its retirement is acknowledged, so a CID that is not in the pool is
+%% not usable either. A peer with a zero-length CID gives no other and
+%% cannot retire it (Section 5.1.1).
 -spec usable(pool(), binary()) -> boolean().
+usable(_Pool, <<>>) ->
+    true;
 usable(#cid_pool_state{peer = Peer}, CID) ->
     case lists:keyfind(CID, #cid_entry.cid, Peer) of
-        #cid_entry{status = retired} -> false;
-        _ -> true
+        #cid_entry{status = active} -> true;
+        _ -> false
     end.
 
 %% @doc A replacement when the CID we send with has just been retired.
@@ -402,29 +407,29 @@ usable(#cid_pool_state{peer = Peer}, CID) ->
 %% announced. `keep' means the current DCID is still usable, or the peer
 %% retired everything without providing a replacement.
 -spec replacement_for_retired_dcid(pool(), binary()) -> {ok, binary()} | keep.
-replacement_for_retired_dcid(#cid_pool_state{peer = Peer}, CurrentDCID) ->
-    case lists:keyfind(CurrentDCID, #cid_entry.cid, Peer) of
-        #cid_entry{status = retired} ->
+replacement_for_retired_dcid(#cid_pool_state{peer = Peer} = Pool, CurrentDCID) ->
+    case usable(Pool, CurrentDCID) of
+        true ->
+            keep;
+        false ->
             case first_available(Peer, CurrentDCID) of
                 {ok, #cid_entry{cid = CID}} -> {ok, CID};
                 not_found -> keep
-            end;
-        _ ->
-            keep
+            end
     end.
 
 %% @doc The CID to go back to a path with: the one it had, another if the
 %% peer retired that meanwhile, or the one in use when there is no other.
 -spec dcid_to_go_back_to(pool(), binary(), binary()) -> binary().
-dcid_to_go_back_to(#cid_pool_state{peer = Peer}, Had, InUse) ->
-    case lists:keyfind(Had, #cid_entry.cid, Peer) of
-        #cid_entry{status = retired} ->
+dcid_to_go_back_to(#cid_pool_state{peer = Peer} = Pool, Had, InUse) ->
+    case usable(Pool, Had) of
+        true ->
+            Had;
+        false ->
             case first_available(Peer, Had) of
                 {ok, #cid_entry{cid = CID}} -> CID;
                 not_found -> InUse
-            end;
-        _ ->
-            Had
+            end
     end.
 
 %%====================================================================

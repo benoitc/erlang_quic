@@ -18413,9 +18413,13 @@ decide_migration_after_new_path_validated(ValidatedNewPath, State) ->
 %% @doc Handle successful peer path validation (server accepting client's new address).
 %% RFC 9000 Section 9: Complete migration to the validated peer address.
 -spec handle_peer_path_validated(#path_state{}, #state{}) -> #state{}.
-handle_peer_path_validated(PendingPath, #state{mig = #mig{path_validation_timer = Timer}} = State) ->
+handle_peer_path_validated(Path, #state{mig = #mig{path_validation_timer = Timer}} = State0) ->
     %% Cancel validation timer
     cancel_timer(Timer),
+    %% The peer can have retired the path's CID before it answered.
+    {PendingPath, State} = with_usable_cid(
+        Path#path_state{dcid = path_dcid(Path, State0)}, false, State0
+    ),
     %% RFC 9000 Section 9.5: the path already probed under its own CID, so
     %% that one is promoted here rather than a new one being chosen; the CID
     %% the old path used is then retired.
@@ -18494,7 +18498,7 @@ maybe_migrate_to_preferred_address(
             State1 = complete_migration(ValidatedPath, State),
             %% RFC 9000 Section 9.6: MUST use the new CID on the preferred address
             %% Switch CID BEFORE sending any packets (including PMTU probes)
-            State2 = switch_to_preferred_cid(PA, State1),
+            State2 = switch_to_preferred_cid(ValidatedPath, State1),
             %% Clear the preferred_address field since migration is complete
             State3 = migration_immediate_ack(
                 State2#state{mig = (State2#state.mig)#mig{preferred_address = undefined}}
@@ -18517,10 +18521,14 @@ is_preferred_address_path({IPv6, Port}, #preferred_address{ipv6_addr = IPv6, ipv
 is_preferred_address_path(_, _) ->
     false.
 
-%% Switch to using the CID from preferred_address
-switch_to_preferred_cid(#preferred_address{cid = CID}, #state{dcid = OldDCID} = State) ->
-    %% RFC 9000 Section 9.6: MUST use the new CID on the preferred address.
-    %% The one it replaces is retired, as on any other path change.
+%% RFC 9000 Section 9.6: MUST use the new CID on the preferred address. The
+%% path was probed under it, or under the one that took its place when the
+%% server retired it (Section 5.1.2). The one it replaces is retired, as on
+%% any other path change.
+switch_to_preferred_cid(Path0, #state{dcid = OldDCID} = State0) ->
+    {#path_state{dcid = CID}, State} = with_usable_cid(
+        Path0#path_state{dcid = path_dcid(Path0, State0)}, false, State0
+    ),
     retire_replaced_dcid(OldDCID, CID, State#state{dcid = CID}).
 
 %% @doc Whether a peer CID is free for a path we have not probed yet.

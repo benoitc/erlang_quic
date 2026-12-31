@@ -105,7 +105,11 @@ the_unvalidated_address_left_is_challenged_within_its_limit_test() ->
 %% second, under that CID.
 a_validated_address_with_its_own_cid_is_gone_back_to_test() ->
     Second = {{127, 0, 0, 1}, 40002},
-    S0 = validated(state()),
+    S = validated(state()),
+    {ok, Pool, _} = quic_cid:add_peer_cid(
+        S#state.cid_pool_state, 1, 0, <<"cid-two2">>, binary:copy(<<1>>, 16)
+    ),
+    S0 = S#state{cid_pool_state = Pool},
     S1 = quic_connection:challenge_handshake_peer(?SPOOFED, 100, false, S0),
     Path = #path_state{
         remote_addr = Second,

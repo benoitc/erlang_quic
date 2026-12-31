@@ -294,7 +294,11 @@ migrated(TP) ->
 moved_to_preferred(TP) ->
     S0 = quic_connection_test_support:client_with_preferred_address(true),
     Path = #path_state{
-        remote_addr = {{127, 0, 0, 1}, 9}, status = validated, is_nat_rebinding = false
+        remote_addr = {{127, 0, 0, 1}, 9},
+        status = validated,
+        is_nat_rebinding = false,
+        dcid = <<"pref-cid">>,
+        dcid_seq = 1
     },
     S = quic_connection:maybe_migrate_to_preferred_address(Path, S0#state{
         transport_params = TP,

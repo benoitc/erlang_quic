@@ -308,6 +308,7 @@ state_with_keys(Role) ->
     Keys = quic_connection:derive_initial_keys(<<"discard-cid">>, ?QUIC_VERSION_1),
     #state{
         dcid = <<"peer-cid">>,
+        cid_pool_state = peer_pool(<<"peer-cid">>),
         coalesce = true,
         app_keys = Keys,
         loss_state = quic_loss:new(),
@@ -339,6 +340,7 @@ empty_pn_space() ->
 with_keys_and_socket(State) ->
     #state{
         dcid = DCID,
+        cid_pool_state = Pool,
         app_keys = AK,
         loss_state = LS,
         cc_state = CC,
@@ -353,6 +355,7 @@ with_keys_and_socket(State) ->
     } = state_with_keys((State#state.cfg)#conn_cfg.role),
     state_sending(State#state{
         dcid = DCID,
+        cid_pool_state = Pool,
         app_keys = AK,
         pn_app = PNH,
         loss_state = LS,
@@ -372,8 +375,12 @@ with_keys_and_socket(State) ->
 -spec server_with_peer_cid(binary()) -> #state{}.
 server_with_peer_cid(DCID) ->
     S0 = with_keys_and_socket(state_for_role(server)),
-    Pool = quic_cid:set_initial_peer_cid(quic_cid:new(<<"own-cid0">>, 2), DCID, undefined),
-    S0#state{dcid = DCID, cid_pool_state = Pool}.
+    S0#state{dcid = DCID, cid_pool_state = peer_pool(DCID)}.
+
+%% The IDs of a connection whose peer uses DCID, as its first Initial leaves
+%% them (adopt_peer_scid/2).
+peer_pool(DCID) ->
+    quic_cid:set_initial_peer_cid(quic_cid:new(<<"own-cid0">>, 2), DCID, undefined).
 
 -spec pending_peer_path(#state{}) -> #path_state{} | undefined.
 pending_peer_path(#state{mig = #mig{pending_peer_validation = Path}}) -> Path.
