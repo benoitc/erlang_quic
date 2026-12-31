@@ -255,6 +255,25 @@ a_client_followed_without_keys_starts_a_new_limit_test() ->
     ?assertEqual(?OTHER_IP, S1#state.remote_addr),
     ?assertEqual({1250, 40}, {(S1#state.hs)#hs.amp_rx, (S1#state.hs)#hs.amp_tx}).
 
+%% More packets from the preferred address do not start its validation again
+%% (Section 9.3): the client could never answer the last challenge in time.
+a_validation_under_way_is_not_restarted_test() ->
+    {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
+    Send = fun(S) ->
+        quic_connection:maybe_handle_address_change({path, Via, ?FIRST}, 1200, S)
+    end,
+    S1 = Send(server(4, 3)),
+    #path_state{challenge_data = Data, dcid = DCID} =
+        quic_connection_test_support:pending_peer_path(S1),
+    S2 = Send(Send(S1)),
+    ?assertMatch(
+        #path_state{challenge_data = Data, dcid = DCID},
+        quic_connection_test_support:pending_peer_path(S2)
+    ),
+    ?assertEqual([], retired(S2)),
+    ?assertEqual(Via, (quic_connection:handle_path_response(Data, S2))#state.socket),
+    gen_udp:close(Via).
+
 %% A client on its way to the preferred address moves again before it
 %% answered there: the ID of the path that ends is retired.
 the_id_of_a_replaced_path_is_retired_test() ->

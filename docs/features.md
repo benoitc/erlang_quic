@@ -75,6 +75,9 @@ Not followed, on purpose:
 - A client that changes address before its hello has fully arrived is not
   asked at the first one (Section 9.3.3): there are no keys yet for a
   challenge, and nothing is sent to that address any more.
+- An acknowledgement of 0-RTT data does not count for the limit on an address
+  that is not validated yet (Section 8.1). It is a few dozen bytes for data
+  the client sent.
 - At most 64 PATH_CHALLENGE frames of one packet are answered (Section 8.2.2).
   A peer has no reason to send more than one (Section 8.2.1).
 - After a client moved to the preferred address, a newer packet at the old

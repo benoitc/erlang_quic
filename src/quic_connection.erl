@@ -17473,6 +17473,19 @@ maybe_handle_address_change(NewAddr, DataSize, State) ->
 %% may keep its own address, so a change of the local socket alone is a
 %% new path too. A peer with a zero-length CID needs none: that CID goes
 %% on every path (Section 5.1.1).
+maybe_handle_path_change(
+    Via,
+    NewAddr,
+    _DataSize,
+    #state{
+        mig = #mig{
+            migration_state = validating_peer,
+            pending_peer_validation = #path_state{remote_addr = NewAddr, via = Via}
+        }
+    } = State
+) ->
+    %% This path is being validated already (RFC 9000 Section 9.3).
+    State;
 maybe_handle_path_change(Via, NewAddr, DataSize, State0) ->
     State = keep_current_validation(Via, State0),
     Probed = lists:any(
