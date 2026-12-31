@@ -1,8 +1,9 @@
 %%% -*- erlang -*-
 %%%
-%%% Every PATH_CHALLENGE of a received packet is answered, and one
+%%% The PATH_CHALLENGE frames of a received packet are answered, and one
 %%% received packet draws at most one answer however many it carries
-%%% (RFC 9000 Sections 8.2.1 and 8.2.2).
+%%% (RFC 9000 Sections 8.2.1 and 8.2.2). An excess of them is dropped
+%%% (Section 21.9 and erratum 8875).
 
 -module(quic_path_challenge_answer_tests).
 
@@ -64,6 +65,40 @@ answers_are_bounded_test_() ->
         end}
      || N <- [64, 65]
     ].
+
+%% The excess is not kept to be cut later, whatever the size of the packet, and
+%% the next packet is answered as usual.
+an_excess_is_not_kept_test() ->
+    Most = lists:foldl(
+        fun(I, S) ->
+            Next = quic_connection:process_frame(app, {path_challenge, <<I:64>>}, S),
+            ?assert(length(Next#state.path_challenges) =< 64),
+            Next
+        end,
+        state(),
+        lists:seq(1, 5000)
+    ),
+    ?assertEqual([<<I:64>> || I <- lists:seq(64, 1, -1)], Most#state.path_challenges),
+    with_peer(fun(Peer, Sock) ->
+        S1 = recv(1, challenges(130), Peer, (state())#state{remote_addr = Peer}),
+        ?assertMatch([_], recv_all(Sock)),
+        S2 = recv(2, challenges(1), Peer, S1),
+        ?assertMatch([_], recv_all(Sock)),
+        ?assertEqual({undefined, []}, {S2#state.close_reason, S2#state.path_challenges})
+    end).
+
+%% With the congestion window full no more than the two latest answers wait,
+%% however many packets ask (Section 8.2.2 lets them wait for the window).
+few_answers_wait_for_the_window_test() ->
+    with_peer(fun(Peer, Sock) ->
+        #state{cc_state = CC} = S0 = state(),
+        Full = S0#state{remote_addr = Peer, cc_state = quic_cc:on_packet_sent(CC, 10000000)},
+        #state{ctrl_queue = {Held, _}} = lists:foldl(
+            fun(PN, S) -> recv(PN, challenges(70), Peer, S) end, Full, lists:seq(1, 50)
+        ),
+        ?assertEqual([], [D || D <- recv_all(Sock), byte_size(D) >= 1200]),
+        ?assertEqual(2, Held)
+    end).
 
 answers(S) ->
     [

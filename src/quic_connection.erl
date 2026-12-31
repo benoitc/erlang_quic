@@ -68,9 +68,10 @@
 %% Paths a server keeps for addresses that probed it.
 -define(MAX_PROBED_PATHS, 4).
 
-%% PATH_RESPONSE frames sent for one received packet. A peer SHOULD NOT
-%% put more than one PATH_CHALLENGE in a packet (RFC 9000 Section 8.2.1);
-%% past this many the rest go unanswered.
+%% PATH_CHALLENGE frames of one received packet that are kept and answered. A
+%% peer SHOULD NOT put more than one in a packet (RFC 9000 Section 8.2.1). An
+%% excess of them is dropped as Section 21.9 allows: erratum 8875 names
+%% PATH_CHALLENGE among the frames that applies to.
 -define(MAX_PATH_RESPONSES, 64).
 
 %% Challenges a path keeps when the peer moves to it after probing it: the
@@ -7197,14 +7198,13 @@ decode_and_process_streaming(Level, Plaintext, State) ->
     {ok, NewState, Frames} = decode_and_process_streaming(Level, Plaintext, State, []),
     {ok, packet_done(NewState), Frames}.
 
-%% Every PATH_CHALLENGE of a packet is answered (RFC 9000 Section 8.2.2),
-%% all in one packet, so a packet draws at most one answer. A closing
+%% The PATH_CHALLENGE frames of a packet are answered (RFC 9000 Section
+%% 8.2.2) all in one packet, so a packet draws at most one answer. A closing
 %% connection answers none.
 packet_done(#state{path_challenges = []} = State) ->
     State;
 packet_done(#state{path_challenges = Cs, close_reason = undefined} = State) ->
-    Datas = lists:sublist(lists:reverse(Cs), ?MAX_PATH_RESPONSES),
-    answer_path_challenges(Datas, State#state{path_challenges = []});
+    answer_path_challenges(lists:reverse(Cs), State#state{path_challenges = []});
 packet_done(State) ->
     State#state{path_challenges = []}.
 
@@ -7749,7 +7749,10 @@ process_frame(Level, {max_streams, Dir, _}, State) when Level =/= app ->
 %% PATH_CHALLENGE: answered with the packet's other challenges once the
 %% packet has been read (packet_done/1).
 process_frame(app, {path_challenge, ChallengeData}, #state{path_challenges = Cs} = State) ->
-    State#state{path_challenges = [ChallengeData | Cs]};
+    case length(Cs) < ?MAX_PATH_RESPONSES of
+        true -> State#state{path_challenges = [ChallengeData | Cs]};
+        false -> State
+    end;
 %% PATH_RESPONSE: Response to our PATH_CHALLENGE
 process_frame(app, {path_response, ResponseData}, State) ->
     handle_path_response(ResponseData, State);
