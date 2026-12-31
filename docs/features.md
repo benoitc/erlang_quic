@@ -16,7 +16,7 @@
 - [x] Latency spin bit (RFC 9000 §17.4) with `spin_bit => true | false`
 - [x] NEW_TOKEN frame dispatch (server rejects peer-received tokens per §8.1.3); client caches received tokens keyed by `{Host, Port}` and reuses them in the Initial of the next connect to the same endpoint
 - [x] Stateless reset (RFC 9000 §10.3): listener emits resets for orphan packets; per-connection `NEW_CONNECTION_ID` tokens share the listener's HMAC secret so they match orphan-path tokens
-- [x] Server-side address validation (RFC 9000 §8.1) with the `address_validation` option of `quic:start_server/3`. With `always`, the listener answers a client Initial without a token with a Retry packet carrying an HMAC-signed retry token; an Initial carrying a valid token skips the Retry and spawns a connection that echoes `retry_source_connection_id`. With `never`, the default, a busy server still sends a Retry to a client without a token: past `max_unvalidated_connections` (default 1024), or at `max_connections` while a client with a validated address would still fit. A function of the client's `{IP, Port}` returning a boolean lets the server decide per Initial without a valid token. The server issues a NEW_TOKEN after the handshake so the next reconnect skips the Retry
+- [x] Server-side address validation (RFC 9000 §8.1) with the `address_validation` option of `quic:start_server/3`. With `always`, the listener answers a client Initial without a token with a Retry packet carrying an encrypted retry token; an Initial carrying a valid token skips the Retry and spawns a connection that echoes `retry_source_connection_id`. With `never`, the default, a busy server still sends a Retry to a client without a token: past `max_unvalidated_connections` (default 1024), or at `max_connections` while a client with a validated address would still fit. A function of the client's `{IP, Port}` returning a boolean lets the server decide per Initial without a valid token. The server issues a NEW_TOKEN after the handshake so the next reconnect skips the Retry
 
 ### Streams
 - [x] Bidirectional streams (client and server initiated)
@@ -68,6 +68,11 @@
 
 Not followed, on purpose:
 
+- When a NAT gives a client another address and the client has no spare
+  connection ID to offer, the address it left is challenged under the one in
+  use (Section 9.3.3), so both addresses see the same ID (Section 9.5).
+- At most 64 PATH_CHALLENGE frames of one packet are answered (Section 8.2.2).
+  A peer has no reason to send more than one (Section 8.2.1).
 - After a client moved to the preferred address, a newer packet at the old
   server address is still read, and validated as a move back (Section 9.6.2
   says it SHOULD be dropped).

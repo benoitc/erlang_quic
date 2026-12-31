@@ -10,15 +10,16 @@ All notable changes to this project will be documented in this file.
   the first address without a limit. The server now closes the connection
   silently, since it has no validated address to go back to (RFC 9000
   Section 9.3.2). The owner gets `{closed, path_validation_failed}`.
-- A client that changes address during the handshake now gets a
-  PATH_CHALLENGE at the address it left too, within the limit there (RFC
-  9000 Section 9.3.3). If it answers, that is the address to go back to.
+- The address a client leaves is now always asked whether it still works:
+  after a move during the handshake, a move to the preferred address, and a
+  move to an address the client had probed first (RFC 9000 Section 9.3.3).
+  If it answers, that is the address to go back to.
 - A probe from an address the client chose was answered under the connection
   ID in use when the client had given no spare one. It now goes unanswered
   until there is one (RFC 9000 Section 9.5).
-- A client that moved to another IP address during the handshake kept the
-  congestion window and round-trip time of the first one (RFC 9000 Section
-  9.4).
+- A client that moved to another IP address during the handshake, or again
+  before its first move was validated, kept the congestion window and
+  round-trip time of the earlier address (RFC 9000 Section 9.4).
 - A server that followed a client to its preferred address could send
   packets from there under the connection ID of the path the client had
   left (RFC 9000 Section 9.5). They are now sent again as new packets.
@@ -27,6 +28,20 @@ All notable changes to this project will be documented in this file.
 - The limit on what a server sends to an address that is not validated yet
   was lifted when the client moved on to the server's preferred address
   before answering (RFC 9000 Sections 8 and 9.6.2).
+- Address validation tokens could be read by anyone on the network, and two
+  made at the same moment for the same client were equal, so a token could
+  link the connections of a client. They are now encrypted and each one is
+  different (RFC 9000 Section 8.1.3). Tokens made by an earlier version are
+  no longer accepted: a returning client is treated as one without a token.
+  Upgrade servers that share a `reset_secret` together.
+- When the peer replaced a connection ID, packets that validate or probe
+  another address could still go out under the old one. They now take a new
+  one, or wait until the peer gives one (RFC 9000 Section 5.1.2).
+- The answer to a path challenge was not padded during the handshake, and
+  went to the current address instead of the one that asked (RFC 9000 Section
+  8.2.2).
+- A connection that had to close when a probed address did not answer stayed
+  open.
 - With `socket_backend => socket`, a listener on all the addresses of a
   host now answers from the address the client sent to, connections and
   the listener's own answers (Version Negotiation, Retry, refusals and
@@ -34,7 +49,10 @@ All notable changes to this project will be documented in this file.
   a client drops packets from another address than the one it dialed (RFC
   9000 Section 9), so it could not connect on a secondary address. A
   `gen_udp` listener cannot do this and still has to be bound to its
-  address.
+  address. A warning is logged when the system does not tell the address.
+- With `socket_backend => socket` on macOS and FreeBSD, the server started
+  but no client could connect. It now uses `gen_udp` there and logs a
+  warning.
 
 ## [3.6.1] - 2026-12-31
 
