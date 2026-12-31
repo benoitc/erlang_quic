@@ -26,7 +26,7 @@ page still holds.
 
 **Can wait:**
 
-- `quic_connection` is 19,599 lines and 931 functions (18,951 lines before). The
+- `quic_connection` is 19,607 lines and 932 functions (18,951 lines before). The
   code that follows a client's address is about 1,900 lines with one purpose
   and its own state (`#mig{}`). It is the clearest candidate for a module of
   its own. Primary problem: **module organisation**.
