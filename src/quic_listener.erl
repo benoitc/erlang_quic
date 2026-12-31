@@ -807,16 +807,14 @@ handle_info(
         #{what => udp_received, src_ip => SrcIP, src_port => SrcPort, size => byte_size(Packet)},
         ?QUIC_LOG_META
     ),
-    Items = drain_recv_sweep(
-        Socket, gen_udp, ?RECV_SWEEP_MAX - 1, [{{SrcIP, SrcPort}, [Packet]}]
-    ),
+    Items = drain_recv_sweep(Socket, ?RECV_SWEEP_MAX - 1, [{{SrcIP, SrcPort}, [Packet]}]),
     dispatch_recv_sweep(filter_sweep(State#listener_state.datagram_filter, Items), State),
     {noreply, State};
 %% Handle GRO packets (socket backend with GRO)
 %% May receive multiple packets in single recv call
 handle_info(
     {gro_packets, SrcIP, SrcPort, Source, Packets},
-    #listener_state{socket_backend = socket, socket_state = SocketState} = State
+    #listener_state{socket_backend = socket} = State
 ) ->
     ?LOG_DEBUG(
         #{
@@ -827,13 +825,10 @@ handle_info(
         },
         ?QUIC_LOG_META
     ),
-    Items = drain_recv_sweep(
-        Source, socket, ?RECV_SWEEP_MAX - length(Packets), [{{SrcIP, SrcPort}, Packets}]
+    Items = drain_gro_sweep(
+        ?RECV_SWEEP_MAX - length(Packets), [{Source, {{SrcIP, SrcPort}, Packets}}]
     ),
-    %% Whatever this sweep sends or starts answers from the address its
-    %% packets were sent to.
-    SweepState = State#listener_state{socket_state = quic_socket:set_source(SocketState, Source)},
-    dispatch_recv_sweep(filter_sweep(State#listener_state.datagram_filter, Items), SweepState),
+    dispatch_gro_sweep(Items, State),
     {noreply, State};
 %% Handle socket going passive (backpressure with {active, N}) - gen_udp only
 handle_info(
@@ -901,18 +896,24 @@ handle_info(_Info, State) ->
 %% of once per datagram, and its batched receive path engages even for
 %% sparse per-connection traffic. Bounded to keep the listener
 %% responsive under floods. Returns [{Addr, Packets}] in arrival order.
-%% The first argument is the socket for gen_udp. For the socket backend it
-%% is the local address of the sweep, and packets to another one wait.
-drain_recv_sweep(_SocketOrSource, _Backend, Budget, Acc) when Budget =< 0 ->
+drain_recv_sweep(_Socket, Budget, Acc) when Budget =< 0 ->
     lists:reverse(Acc);
-drain_recv_sweep(SocketOrSource, Backend, Budget, Acc) ->
+drain_recv_sweep(Socket, Budget, Acc) ->
     receive
-        {udp, SocketOrSource, IP, Port, Packet} when Backend =:= gen_udp ->
-            drain_recv_sweep(SocketOrSource, Backend, Budget - 1, [{{IP, Port}, [Packet]} | Acc]);
-        {gro_packets, IP, Port, SocketOrSource, Packets} when Backend =:= socket ->
-            drain_recv_sweep(
-                SocketOrSource, Backend, Budget - length(Packets), [{{IP, Port}, Packets} | Acc]
-            )
+        {udp, Socket, IP, Port, Packet} ->
+            drain_recv_sweep(Socket, Budget - 1, [{{IP, Port}, [Packet]} | Acc])
+    after 0 ->
+        lists:reverse(Acc)
+    end.
+
+%% The same for the socket backend. Each item goes with the local address
+%% its packets were sent to.
+drain_gro_sweep(Budget, Acc) when Budget =< 0 ->
+    lists:reverse(Acc);
+drain_gro_sweep(Budget, Acc) ->
+    receive
+        {gro_packets, IP, Port, Source, Packets} ->
+            drain_gro_sweep(Budget - length(Packets), [{Source, {{IP, Port}, Packets}} | Acc])
     after 0 ->
         lists:reverse(Acc)
     end.
@@ -1010,6 +1011,20 @@ dispatch_recv_sweep(Items, State) ->
     maps:foreach(
         fun(Addr, Packets) -> handle_gro_packets(Packets, Addr, State) end,
         group_recv_sweep(Items)
+    ).
+
+%% Whatever is sent or started for a packet answers from the address the
+%% packet was sent to, so the sweep is dispatched one local address at a
+%% time.
+dispatch_gro_sweep(Items, #listener_state{socket_state = SS, datagram_filter = Filter} = State) ->
+    maps:foreach(
+        fun(Source, Sent) ->
+            dispatch_recv_sweep(
+                filter_sweep(Filter, Sent),
+                State#listener_state{socket_state = quic_socket:set_source(SS, Source)}
+            )
+        end,
+        maps:groups_from_list(fun({Source, _}) -> Source end, fun({_, Item}) -> Item end, Items)
     ).
 
 group_recv_sweep(Items) ->
