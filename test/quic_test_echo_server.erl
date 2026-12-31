@@ -10,7 +10,7 @@
 
 -module(quic_test_echo_server).
 
--export([start/0, start/1, stop/1, client_opts/0, cert_and_key/0]).
+-export([start/0, start/1, stop/1, client_opts/0, cert_and_key/0, decode_key/1]).
 
 -type handle() :: #{name := atom(), port := inet:port_number()}.
 

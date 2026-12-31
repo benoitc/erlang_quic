@@ -20,6 +20,7 @@
     control_plain_handshake/1,
     completes_after_a_rebind_before_the_first_reply/1,
     challenges_the_new_path/1,
+    the_challenge_comes_first_when_there_is_room/1,
     owner_is_told_before_the_handshake_ends/1,
     closes_when_no_address_validates/1,
     a_lossy_handshake_leaves_time_to_validate/1
@@ -35,6 +36,7 @@ all() ->
         control_plain_handshake,
         completes_after_a_rebind_before_the_first_reply,
         challenges_the_new_path,
+        the_challenge_comes_first_when_there_is_room,
         owner_is_told_before_the_handshake_ends,
         closes_when_no_address_validates,
         a_lossy_handshake_leaves_time_to_validate
@@ -99,6 +101,46 @@ challenges_the_new_path(_Config) ->
         ?assert(lists:member(Challenge, Responses)),
         quic:close(Conn, normal)
     end).
+
+%% The client repeats its hello from a new port, as nothing came back to the
+%% old one. The flight of a server with a small certificate leaves room for a
+%% challenge, and the QUIC Interop Runner wants one in the first packet to a
+%% new address.
+the_challenge_comes_first_when_there_is_room(Config) ->
+    {ok, #{port := Port}} =
+        Server = quic_test_echo_server:start(ec_certificate(?config(priv_dir, Config))),
+    try
+        Test = self(),
+        Record = fun(Pkt, _N) ->
+            Test ! {new_path_datagram, Pkt},
+            false
+        end,
+        Conn = connect_through_bridge(Port, #{rebind_at => 2, drop_in => Record}, Test),
+        connected_within(Conn, ?CONNECT_MS),
+        echo_roundtrip(Conn),
+        {_, #state{app_keys = {_, ServerKeys}, cfg = #conn_cfg{scid = SCID}}} = sys:get_state(Conn),
+        [First | _] = recorded(new_path_datagram),
+        ?assertMatch(<<0:1, 1:1, _/bitstring>>, First),
+        ?assertMatch(
+            {path_challenge, _},
+            lists:keyfind(path_challenge, 1, short_frames(ServerKeys, SCID, First))
+        ),
+        quic:close(Conn, normal)
+    after
+        quic_test_echo_server:stop(element(2, Server))
+    end.
+
+ec_certificate(Dir) ->
+    [Cert, Key] = [filename:join(Dir, F) || F <- ["ec_cert.pem", "ec_key.pem"]],
+    Out = os:cmd(
+        "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 "
+        "-subj /CN=localhost -keyout " ++ Key ++ " -out " ++ Cert
+    ),
+    {ok, CertPem} = file:read_file(Cert),
+    {ok, KeyPem} = file:read_file(Key),
+    [{'Certificate', Der, _}] = public_key:pem_decode(CertPem),
+    ct:pal("~s", [Out]),
+    #{cert => Der, key => quic_test_echo_server:decode_key(KeyPem)}.
 
 %% With notify_peer_address the server's owner hears of the new port, and
 %% what it hears agrees with quic:peername/1.
