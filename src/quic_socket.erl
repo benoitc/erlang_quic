@@ -942,13 +942,18 @@ bind_and_finalize_socket(Socket, Port, Family, BindAddr, BatchConfig) ->
 %% to, so the answer can leave from there: a client drops packets from an
 %% address it did not send to (RFC 9000 Section 9).
 maybe_enable_pktinfo(Socket, inet, Any) when Any =:= any; Any =:= {0, 0, 0, 0} ->
-    _ = socket:setopt(Socket, {ip, pktinfo}, true),
-    ok;
+    pktinfo_enabled(socket:setopt(Socket, {ip, pktinfo}, true));
 maybe_enable_pktinfo(Socket, inet6, Any) when Any =:= any; Any =:= {0, 0, 0, 0, 0, 0, 0, 0} ->
-    _ = socket:setopt(Socket, {ipv6, recvpktinfo}, true),
-    ok;
+    pktinfo_enabled(socket:setopt(Socket, {ipv6, recvpktinfo}, true));
 maybe_enable_pktinfo(_Socket, _Family, _BindAddr) ->
     ok.
+
+%% Without it the kernel picks the address to answer from, so only a client
+%% of the main address can connect.
+pktinfo_enabled(ok) ->
+    ok;
+pktinfo_enabled({error, Reason}) ->
+    ?LOG_WARNING(#{what => local_address_unavailable, reason => Reason}).
 
 build_socket_state(Socket, BatchConfig) ->
     %% GSO is applied per-message via the UDP_SEGMENT cmsg in

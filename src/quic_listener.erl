@@ -383,15 +383,27 @@ report_port({ok, {Socket, SocketState, Backend, _, _}, _} = Init, #{report_port_
 report_port(Init, _Opts) ->
     Init.
 
-%% Initialize with OTP socket backend (GRO support on Linux)
+%% Initialize with OTP socket backend (GRO support on Linux), or with
+%% gen_udp where the host does not have it.
 init_socket_backend(Port, Opts) ->
     case {preferred_endpoints(Opts), quic_socket:open(Port, Opts)} of
         {[_ | _], {ok, SocketState}} ->
             quic_socket:close(SocketState),
             {stop, preferred_address_requires_gen_udp};
         {[], {ok, SocketState}} ->
-            Socket = quic_socket:get_socket(SocketState),
-            {ok, {Socket, SocketState, socket, Opts, []}, {continue, discover_manager}};
+            case quic_socket:info(SocketState) of
+                #{backend := socket} ->
+                    Socket = quic_socket:get_socket(SocketState),
+                    {ok, {Socket, SocketState, socket, Opts, []}, {continue, discover_manager}};
+                #{backend := gen_udp} ->
+                    %% Off Linux, open/2 gives a gen_udp socket, which has
+                    %% its own receive path here.
+                    ?LOG_WARNING(
+                        #{what => socket_backend_unavailable, using => gen_udp}, ?QUIC_LOG_META
+                    ),
+                    quic_socket:close(SocketState),
+                    init_genudp_backend(Port, Opts)
+            end;
         {_, {error, Reason}} ->
             {stop, Reason}
     end.
