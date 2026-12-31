@@ -16637,8 +16637,11 @@ get_current_key_phase(#state{key_state = KeyState}) -> KeyState#key_update_state
 -spec initiate_path_validation({inet:ip_address(), inet:port_number()}, #state{}) -> #state{}.
 initiate_path_validation(RemoteAddr, State) ->
     case start_path_probe(RemoteAddr, State) of
-        {ok, State1, _DCID, _Seq} -> State1;
-        none -> State
+        {ok, #state{server_addrs = Known} = State1, _DCID, _Seq} ->
+            %% From now on the server's packets from there are read (Section 9.6).
+            State1#state{server_addrs = Known#{RemoteAddr => []}};
+        none ->
+            State
     end.
 
 %% Bind a CID to the path, record it, and send the first PATH_CHALLENGE
@@ -17096,11 +17099,7 @@ update_path_bytes_sent(Addr, Via, Bytes, #state{mig = #mig{alt_paths = AltPaths}
 -spec record_preferred_address(#preferred_address{}, #state{}) -> #state{}.
 record_preferred_address(#preferred_address{cid = CID, stateless_reset_token = Token} = PA, State0) ->
     State = State0#state{
-        server_addrs = #{
-            State0#state.remote_addr => [],
-            {PA#preferred_address.ipv4_addr, PA#preferred_address.ipv4_port} => [],
-            {PA#preferred_address.ipv6_addr, PA#preferred_address.ipv6_port} => []
-        }
+        server_addrs = #{State0#state.remote_addr => []}
     },
     %% RFC 9000 Section 9.6: the client must use the CID the preferred
     %% address carries, which has an implicit sequence number of 1.
@@ -17136,11 +17135,9 @@ maybe_probe_preferred_address(
         undefined ->
             State;
         RemoteAddr ->
-            case
-                lists:keymember(
-                    RemoteAddr, #path_state.remote_addr, (State#state.mig)#mig.alt_paths
-                )
-            of
+            %% Once from each local port. With no CID for it, the probe waits
+            %% for one (complete_waiting_path/1).
+            case is_map_key(RemoteAddr, State#state.server_addrs) of
                 true -> State;
                 false -> initiate_path_validation(RemoteAddr, State)
             end
@@ -18777,7 +18774,7 @@ complete_waiting_path(
         ]
     of
         [Path | _] -> maybe_migrate_to_preferred_address(Path, State);
-        [] -> State
+        [] -> maybe_probe_preferred_address(State)
     end;
 complete_waiting_path(State) ->
     State.
@@ -18905,10 +18902,31 @@ has_unused_cid(#state{cid_pool_state = Pool, dcid = CurrentDCID}) ->
 %% @doc Move to a new path: take a fresh CID for it, retire the one the old
 %% path used, and validate (RFC 9000 Section 9.5).
 -spec migrate_to({inet:ip_address(), inet:port_number()}, #state{}) -> #state{}.
-migrate_to(RemoteAddr, #state{dcid = OldDCID} = State) ->
-    case start_path_probe(RemoteAddr, State) of
+%%
+%% The other paths were probed from the local address the client leaves, so they
+%% end, and their CIDs with them. The preferred address is probed again from the
+%% new one (Section 9.6.3).
+migrate_to(RemoteAddr, #state{dcid = OldDCID, mig = Mig} = State) ->
+    #mig{alt_paths = Paths} = Mig,
+    case start_path_probe(RemoteAddr, State#state{mig = Mig#mig{alt_paths = []}}) of
         {ok, State1, NewCID, _Seq} ->
-            migration_immediate_ack(retire_path_cid(OldDCID, State1#state{dcid = NewCID}));
+            State2 = lists:foldl(
+                fun(Path, S) -> retire_abandoned_path_cid(cancel_probe_timer(Path), S) end,
+                retire_path_cid(OldDCID, State1#state{dcid = NewCID}),
+                Paths
+            ),
+            %% The preferred address was not probed from this port yet, unless it is
+            %% the one in use.
+            Known = maps:filter(
+                fun(Addr, _) ->
+                    Addr =:= RemoteAddr orelse
+                        not is_preferred_address_path(Addr, Mig#mig.preferred_address)
+                end,
+                State#state.server_addrs
+            ),
+            maybe_probe_preferred_address(
+                migration_immediate_ack(State2#state{server_addrs = Known})
+            );
         none ->
             State
     end.
