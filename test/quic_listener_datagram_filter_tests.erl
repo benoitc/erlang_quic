@@ -237,9 +237,9 @@ receiver_keeps_every_datagram_below_the_hard_bound_when_filtering_test() ->
     Conns = ets:new(conns, [set]),
     try
         Len = fun() -> element(2, erlang:process_info(Busy, message_queue_len)) end,
-        quic_listener:forward_to_listener(Busy, ?LOOPBACK, 1, [Unknown], Conns, 8, 16),
+        quic_listener:forward_to_listener(Busy, ?LOOPBACK, 1, [], [Unknown], Conns, 8, 16),
         ?assertEqual(1100, Len()),
-        quic_listener:forward_to_listener(Busy, ?LOOPBACK, 1, [Unknown], undefined, 8, 16),
+        quic_listener:forward_to_listener(Busy, ?LOOPBACK, 1, [], [Unknown], undefined, 8, 16),
         ?assertEqual(1101, Len())
     after
         Busy ! stop,

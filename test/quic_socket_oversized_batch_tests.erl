@@ -46,8 +46,8 @@ send_runs(Runs) ->
     with_receiver(fun(Recv, Port) ->
         {ok, S} = socket:open(inet, dgram, udp),
         try
-            Dest = #{family => inet, addr => ?LOCALHOST, port => Port},
-            ?assertEqual(ok, quic_socket:send_runs(S, Dest, Runs)),
+            Head = #{addr => #{family => inet, addr => ?LOCALHOST, port => Port}},
+            ?assertEqual(ok, quic_socket:send_runs(S, Head, Runs)),
             recv_all(Recv)
         after
             socket:close(S)

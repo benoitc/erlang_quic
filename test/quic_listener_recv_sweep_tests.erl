@@ -32,22 +32,34 @@ drains_gen_udp_messages_in_order_test() ->
 
 drains_gro_trains_within_budget_test() ->
     flush(),
-    self() ! {gro_packets, element(1, ?B), element(2, ?B), [<<"b1">>, <<"b2">>, <<"b3">>]},
-    self() ! {gro_packets, element(1, ?A), element(2, ?A), [<<"a4">>]},
+    self() ! {gro_packets, element(1, ?B), element(2, ?B), [], [<<"b1">>, <<"b2">>, <<"b3">>]},
+    self() ! {gro_packets, element(1, ?A), element(2, ?A), [], [<<"a4">>]},
     %% Budget 3 admits the first train (which overshoots) and stops.
-    Items = quic_listener:drain_recv_sweep(undefined, socket, 3, [{?A, [<<"a1">>]}]),
+    Items = quic_listener:drain_recv_sweep([], socket, 3, [{?A, [<<"a1">>]}]),
     ?assertEqual([{?A, [<<"a1">>]}, {?B, [<<"b1">>, <<"b2">>, <<"b3">>]}], Items),
     receive
-        {gro_packets, _, _, [<<"a4">>]} -> ok
+        {gro_packets, _, _, _, [<<"a4">>]} -> ok
+    after 0 -> ?assert(false)
+    end.
+
+%% One sweep answers from one address, so packets to another one wait.
+packets_to_another_local_address_wait_test() ->
+    flush(),
+    self() ! {gro_packets, element(1, ?B), element(2, ?B), other, [<<"b1">>]},
+    self() ! {gro_packets, element(1, ?A), element(2, ?A), local, [<<"a2">>]},
+    Items = quic_listener:drain_recv_sweep(local, socket, 10, [{?A, [<<"a1">>]}]),
+    ?assertEqual([{?A, [<<"a1">>]}, {?A, [<<"a2">>]}], Items),
+    receive
+        {gro_packets, _, _, other, [<<"b1">>]} -> ok
     after 0 -> ?assert(false)
     end.
 
 backend_mismatch_is_left_alone_test() ->
     flush(),
-    self() ! {gro_packets, element(1, ?A), element(2, ?A), [<<"x">>]},
+    self() ! {gro_packets, element(1, ?A), element(2, ?A), [], [<<"x">>]},
     ?assertEqual([], quic_listener:drain_recv_sweep(sock, gen_udp, 10, [])),
     receive
-        {gro_packets, _, _, _} -> ok
+        {gro_packets, _, _, _, _} -> ok
     after 0 -> ?assert(false)
     end.
 

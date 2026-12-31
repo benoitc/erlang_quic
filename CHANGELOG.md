@@ -27,6 +27,14 @@ All notable changes to this project will be documented in this file.
 - The limit on what a server sends to an address that is not validated yet
   was lifted when the client moved on to the server's preferred address
   before answering (RFC 9000 Sections 8 and 9.6.2).
+- With `socket_backend => socket`, a listener on all the addresses of a
+  host now answers from the address the client sent to, connections and
+  the listener's own answers (Version Negotiation, Retry, refusals and
+  stateless resets) alike. The kernel used to pick the source address, and
+  a client drops packets from another address than the one it dialed (RFC
+  9000 Section 9), so it could not connect on a secondary address. A
+  `gen_udp` listener cannot do this and still has to be bound to its
+  address.
 
 ## [3.6.1] - 2026-12-31
 
@@ -79,6 +87,7 @@ All notable changes to this project will be documented in this file.
   the way to a preferred address. They are not new, and are listed under
   Connection Migration in `docs/features.md`. A later release will fix them.
 
+||||||| 36567006
 ## [3.6.0] - 2026-12-30
 
 ### Added
