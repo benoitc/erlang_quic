@@ -35,6 +35,25 @@ retired_ids_leave_every_path_test() ->
     ?assertEqual(3, length(lists:usort([S3#state.dcid, Back, Alt#path_state.dcid]))),
     [?assertNot(lists:member(C, retired(S3))) || C <- [S3#state.dcid, Back, Alt#path_state.dcid]].
 
+%% The client probed with no spare ID, replaced its only one, then moves to
+%% where it probed: no data goes there under the old one. Another port is
+%% followed under the new ID, another IP once the client gives a spare.
+a_retired_id_does_not_come_back_with_a_probed_path_test() ->
+    lists:foreach(
+        fun({Addr, Followed}) ->
+            #state{mig = Mig} = S0 = server(2, 0),
+            Probed = #path_state{remote_addr = Addr, status = validating, dcid = <<"peer-cid">>},
+            S1 = new_id(1, 1, S0#state{mig = Mig#mig{alt_paths = [Probed]}}),
+            ?assertEqual([<<"peer-cid">>], retired(S1)),
+            S2 = move(Addr, S1),
+            ?assertEqual({Followed, <<"spare-c1">>}, {S2#state.remote_addr, S2#state.dcid}),
+            S3 = move(Addr, new_id(2, 1, S2)),
+            ?assertEqual(Addr, S3#state.remote_addr),
+            ?assertNot(lists:member(S3#state.dcid, retired(S3)))
+        end,
+        [{{{127, 0, 0, 1}, 40009}, {{127, 0, 0, 1}, 40009}}, {?OTHER_IP, ?FIRST}]
+    ).
+
 %% With nothing to replace it, the path is silent until the client gives
 %% another.
 no_packet_under_a_retired_id_test() ->
@@ -167,6 +186,93 @@ an_address_probed_as_the_client_moves_there_has_one_path_test() ->
     end).
 
 %%====================================================================
+%% The limit on an address that is not validated (Section 8)
+%%====================================================================
+
+%% What answered a probe still counts when the client moves there.
+a_probed_address_keeps_its_limit_test() ->
+    with_socket(fun(Addr, Sock) ->
+        #state{mig = Mig} = S0 = server(4, 2),
+        Probed = #path_state{
+            remote_addr = Addr,
+            status = validating,
+            dcid = <<"spare-c1">>,
+            dcid_seq = 1,
+            bytes_received = 100,
+            bytes_sent = 290,
+            short_challenges = [<<7:64>>]
+        },
+        S1 = quic_connection:maybe_handle_address_change(
+            Addr, 100, S0#state{mig = Mig#mig{alt_paths = [Probed]}}
+        ),
+        ?assertEqual(Addr, S1#state.remote_addr),
+        ?assertEqual(10, quic_connection:amp_room(S1)),
+        ?assertEqual([], received(Sock)),
+        %% And the challenge it was sent can still be answered.
+        S2 = quic_connection:handle_path_response(<<7:64>>, S1),
+        ?assertEqual(infinity, quic_connection:amp_room(S2))
+    end).
+
+%% An address the client proved it owns is not limited again.
+a_validated_probed_address_has_no_limit_test() ->
+    #state{mig = Mig} = S0 = server(4, 2),
+    Probed = #path_state{
+        remote_addr = ?OTHER_IP,
+        status = validated,
+        dcid = <<"spare-c1">>,
+        dcid_seq = 1,
+        bytes_received = 1200,
+        bytes_sent = 90000
+    },
+    S1 = quic_connection:maybe_handle_address_change(
+        ?OTHER_IP, 1200, S0#state{mig = Mig#mig{alt_paths = [Probed]}}
+    ),
+    ?assertEqual(infinity, quic_connection:amp_room(S1)).
+
+%% During the handshake a datagram raises the limit of the address it came
+%% from, not of the one in use.
+another_address_does_not_raise_the_limit_test() ->
+    S0 = unvalidated(server(2, 0)),
+    Junk = <<0:(8 * 1200)>>,
+    #state{hs = Hs1} = S1 = quic_connection:handle_packet(?FIRST, Junk, S0),
+    ?assertEqual(1200, Hs1#hs.amp_rx),
+    #state{hs = Hs2} = S2 = quic_connection:handle_packet(?OTHER_IP, Junk, S1),
+    ?assertEqual(1200, Hs2#hs.amp_rx),
+    #state{hs = Hs3} = quic_connection:handle_packets_batch(?OTHER_IP, [Junk, Junk], S2),
+    ?assertEqual(1200, Hs3#hs.amp_rx).
+
+%% Followed before there are keys to validate it, the new address starts
+%% with what it sent itself.
+a_client_followed_without_keys_starts_a_new_limit_test() ->
+    S0 = unvalidated((server(2, 0))#state{app_keys = undefined}),
+    Before = S0#state{hs = (S0#state.hs)#hs{amp_rx = 1200, amp_tx = 3000}},
+    Hs = Before#state.hs,
+    PN = Hs#hs.pn_initial,
+    After = Before#state{
+        hs = Hs#hs{amp_tx = 3040, pn_initial = PN#pn_space{largest_recv = 9}}
+    },
+    S1 = quic_connection:follow_handshake_peer(?OTHER_IP, 1250, Before, After),
+    ?assertEqual(?OTHER_IP, S1#state.remote_addr),
+    ?assertEqual({1250, 40}, {(S1#state.hs)#hs.amp_rx, (S1#state.hs)#hs.amp_tx}).
+
+%% A client on its way to the preferred address moves again before it
+%% answered there: the ID of the path that ends is retired.
+the_id_of_a_replaced_path_is_retired_test() ->
+    {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
+    To = fun(Port, S) ->
+        quic_connection:maybe_handle_address_change(
+            {path, Via, {{127, 0, 0, 1}, Port}}, 1200, S
+        )
+    end,
+    ID = fun(S) -> (quic_connection_test_support:pending_peer_path(S))#path_state.dcid end,
+    S1 = To(40011, server(4, 3)),
+    ?assertEqual([], retired(S1)),
+    S2 = To(40012, S1),
+    ?assertEqual([ID(S1)], retired(S2)),
+    ?assertNotEqual(ID(S1), ID(S2)),
+    gen_udp:close(Via).
+
+%%====================================================================
 %% Estimates (Section 9.4)
 %%====================================================================
 
@@ -208,6 +314,9 @@ new_id(N, RetirePrior, State) ->
     quic_connection:process_frame(
         app, {new_connection_id, N, RetirePrior, CID, crypto:strong_rand_bytes(16)}, State
     ).
+
+unvalidated(#state{hs = Hs} = State) ->
+    State#state{hs = Hs#hs{address_validated = false, amp_rx = 0, amp_tx = 0}}.
 
 move(Addr, State) -> quic_connection:maybe_handle_address_change(Addr, 5000, State).
 

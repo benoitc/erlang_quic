@@ -73,6 +73,10 @@
 %% past this many the rest go unanswered.
 -define(MAX_PATH_RESPONSES, 64).
 
+%% Challenges a path keeps when the peer moves to it after probing it: the
+%% last full one, two short ones and a few that were sent again.
+-define(MAX_CARRIED_CHALLENGES, 6).
+
 %% Replacements issued for retired connection IDs per interval: four full
 %% rotations of what the peer may hold.
 -define(CID_REISSUE_BURST, 32).
@@ -5256,7 +5260,7 @@ handle_packet(Data, State) ->
     %% RFC 9000 §8.1: count every received byte toward the
     %% anti-amplification budget, then retry any flight a gate held back,
     %% which the fresh budget (or address validation) may now let out.
-    State1 = amp_account_recv(Data, State),
+    State1 = amp_account_recv(byte_size(Data), State),
     coalescing_pass(
         fun(S0) ->
             S1 = handle_packet_loop(Data, S0),
@@ -5271,7 +5275,7 @@ handle_packet(Data, State) ->
 handle_packet(RemoteAddr, Data, State0) ->
     Size = byte_size(Data),
     State1 = account_path_recv(
-        RemoteAddr, undefined, Size, amp_account_recv(Data, from_source(RemoteAddr, State0))
+        RemoteAddr, undefined, Size, amp_account_from(RemoteAddr, Size, State0)
     ),
     State2 = coalescing_pass(
         fun(S0) ->
@@ -5290,15 +5294,24 @@ from_source(RemoteAddr, State) ->
 %% A blocked server arms no probe, so a receive that lifts the block has
 %% to plan one: it sends nothing in flight, and nothing else would.
 amp_account_recv(
-    Data, #state{cfg = #conn_cfg{role = server}, hs = #hs{address_validated = false} = HS} = State0
+    Size, #state{cfg = #conn_cfg{role = server}, hs = #hs{address_validated = false}} = State
 ) ->
-    State = State0#state{
-        hs = HS#hs{amp_rx = HS#hs.amp_rx + byte_size(Data), amp_probe_blocked = false}
-    },
-    Lifted = amplification_blocked(State0) andalso not amplification_blocked(State),
-    State#state{pto_dirty = State#state.pto_dirty orelse Lifted};
-amp_account_recv(_Data, State) ->
+    amp_add_received(Size, State);
+amp_account_recv(_Size, State) ->
     State.
+
+%% The limit is on what an address sent (RFC 9000 Section 8), so a datagram
+%% from another one counts only once the client is followed there
+%% (follow_handshake_peer/4).
+amp_account_from(RemoteAddr, Size, #state{remote_addr = RemoteAddr} = State) ->
+    amp_account_recv(Size, from_source(RemoteAddr, State));
+amp_account_from(RemoteAddr, _Size, State) ->
+    from_source(RemoteAddr, State).
+
+amp_add_received(Size, #state{hs = HS} = State0) ->
+    State = State0#state{hs = HS#hs{amp_rx = HS#hs.amp_rx + Size, amp_probe_blocked = false}},
+    Lifted = amplification_blocked(State0) andalso not amplification_blocked(State),
+    State#state{pto_dirty = State#state.pto_dirty orelse Lifted}.
 
 %% Both gates a pre-handshake packet has to clear, in the only order
 %% that lets a refusal cost nothing.
@@ -5485,7 +5498,7 @@ early_keys_discard_delay(LossState) -> 3 * quic_loss:base_pto(LossState).
 %% froze at the first datagram under load and held flights never went
 %% out.
 handle_packets_batch(Packets, State) ->
-    State1 = lists:foldl(fun amp_account_recv/2, State, Packets),
+    State1 = amp_account_recv(lists:sum([byte_size(P) || P <- Packets]), State),
     coalescing_pass(
         fun(S0) ->
             S1 = do_handle_packets_batch(Packets, S0),
@@ -5497,10 +5510,7 @@ handle_packets_batch(Packets, State) ->
 handle_packets_batch(RemoteAddr, Packets, State0) ->
     Size = lists:sum([byte_size(P) || P <- Packets]),
     State1 = account_path_recv(
-        RemoteAddr,
-        undefined,
-        Size,
-        lists:foldl(fun amp_account_recv/2, from_source(RemoteAddr, State0), Packets)
+        RemoteAddr, undefined, Size, amp_account_from(RemoteAddr, Size, State0)
     ),
     State2 = coalescing_pass(
         fun(S0) ->
@@ -17164,29 +17174,37 @@ follow_handshake_peer(RemoteAddr, Size, Before, #state{remote_addr = Current} = 
 ->
     case largest_received(After) =/= largest_received(Before) of
         true ->
-            Validated = (Before#state.hs)#hs.address_validated,
-            challenge_handshake_peer(RemoteAddr, Size, Validated, After);
+            #hs{address_validated = Validated, amp_tx = Sent} = Before#state.hs,
+            challenge_handshake_peer(
+                RemoteAddr, Size, Validated, amp_followed(Size, Sent, After)
+            );
         false ->
             After
     end;
 follow_handshake_peer(_RemoteAddr, _Size, _Before, After) ->
     After.
 
+%% What the new address sent counts from here. With no 1-RTT keys there is
+%% no path to hold the limit of the new address (challenge_handshake_peer/4),
+%% so the connection's own starts over with this datagram.
+amp_followed(Size, Sent, #state{app_keys = undefined, hs = HS} = State) ->
+    amp_add_received(Size, State#state{
+        hs = HS#hs{amp_rx = 0, amp_tx = max(0, HS#hs.amp_tx - Sent)}
+    });
+amp_followed(Size, _Sent, State) ->
+    amp_add_received(Size, State).
+
 %% RFC 9000 Section 9: a peer that moves before the handshake is
 %% confirmed is validated, which takes a 1-RTT PATH_CHALLENGE. The
 %% client has no other CID yet, so the path keeps the current one.
 %% Validated says whether the address the peer left was validated.
 challenge_handshake_peer(NewAddr, Size, Validated, #state{app_keys = {_, _}} = State0) ->
-    {Sent, Received, State} = take_probed_path(NewAddr, Size, State0),
+    {Carried, State} = take_probed_path(NewAddr, Size, State0),
     Mig = State#state.mig,
     ChallengeData = crypto:strong_rand_bytes(8),
-    Path = #path_state{
-        remote_addr = NewAddr,
-        status = validating,
+    Path = Carried#path_state{
         challenge_data = ChallengeData,
         challenge_count = 1,
-        bytes_sent = Sent,
-        bytes_received = Received,
         dcid = State#state.dcid,
         %% Another IP is another path (RFC 9000 Section 9.4), also when the
         %% peer changes its port there before it was validated.
@@ -17219,19 +17237,47 @@ challenge_handshake_peer(_NewAddr, _Size, _Validated, State) ->
     State.
 
 %% The peer can probe an address with the packet that moves it there. The
-%% path being validated then takes the place of the probed one, with what was
-%% sent and received there.
+%% path being validated then takes the place of the probed one.
 take_probed_path(Addr, Size, #state{mig = Mig} = State) ->
     Via = current_via(State),
     case lists:partition(fun(P) -> is_path(Addr, Via, P) end, Mig#mig.alt_paths) of
-        {[#path_state{bytes_sent = Sent, bytes_received = Received} = Probed | _], Others} ->
+        {[Probed | _], Others} ->
             State1 = retire_abandoned_path_cid(
                 cancel_probe_timer(Probed), State#state{mig = Mig#mig{alt_paths = Others}}
             ),
-            {Sent, max(Size, Received), State1};
+            {carried(Probed, Size), State1};
         {[], _} ->
-            {0, Size, State}
+            {new_path(Addr, Size), State}
     end.
+
+%% A path to validate, from the datagram of Size bytes that moved the peer
+%% there.
+new_path(Addr, Size) ->
+    #path_state{remote_addr = Addr, status = validating, bytes_received = Size}.
+
+%% The same for an address the peer probed before: what was sent there still
+%% counts for its limit, and it may still answer the challenges it has.
+carried(
+    #path_state{
+        remote_addr = Addr,
+        status = Status,
+        bytes_sent = Sent,
+        bytes_received = Received,
+        address_validated = Validated,
+        challenge_data = Data,
+        old_challenges = Old,
+        short_challenges = Short
+    },
+    Size
+) ->
+    (new_path(Addr, max(Size, Received)))#path_state{
+        bytes_sent = Sent,
+        address_validated = Validated orelse Status =:= validated,
+        old_challenges = lists:sublist(
+            lists:uniq([D || D <- [Data | Short ++ Old], D =/= undefined]), ?MAX_CARRIED_CHALLENGES
+        ),
+        short_challenges = Short
+    }.
 
 %% Whether the path being validated differs by its port alone from the one
 %% the estimates are of.
@@ -17429,7 +17475,12 @@ maybe_handle_address_change(NewAddr, DataSize, State) ->
 %% on every path (Section 5.1.1).
 maybe_handle_path_change(Via, NewAddr, DataSize, State0) ->
     State = keep_current_validation(Via, State0),
-    Probed = lists:any(fun(P) -> is_path(NewAddr, Via, P) end, alt_paths(State)),
+    Probed = lists:any(
+        fun(#path_state{dcid = DCID} = P) ->
+            is_path(NewAddr, Via, P) andalso quic_cid:usable(State#state.cid_pool_state, DCID)
+        end,
+        alt_paths(State)
+    ),
     KeptCID = Via =:= current_via(State) andalso kept_its_cid(State),
     case Probed orelse has_unused_cid(State) orelse KeptCID orelse State#state.dcid =:= <<>> of
         true -> initiate_peer_path_validation(NewAddr, Via, false, DataSize, State);
@@ -17642,44 +17693,81 @@ send_held(Packet, State) ->
 initiate_peer_path_validation(NewAddr, IsNATRebinding, DataSize, State) ->
     initiate_peer_path_validation(NewAddr, current_via(State), IsNATRebinding, DataSize, State).
 
-initiate_peer_path_validation(NewAddr, Via, IsNATRebinding, DataSize, State0) ->
+initiate_peer_path_validation(NewAddr, Via, IsNATRebinding, DataSize, State) ->
+    State0 = drop_replaced_path(State),
     %% A genuine migration takes a CID of its own; a NAT rebinding keeps the
     %% one in use, which Section 9.5 permits for an unintentional change.
     %% A path the peer probed first already has one.
     CurrentVia = current_via(State0),
     case lists:partition(fun(P) -> is_path(NewAddr, Via, P) end, alt_paths(State0)) of
-        {[#path_state{status = validated, dcid = D} = Probed | _], Others} when
-            D =/= undefined, Via =/= CurrentVia
-        ->
-            %% The peer already answered our challenge on this path. The one it
-            %% leaves is still challenged (RFC 9000 Section 9.3.3).
-            State1 = probe_old_path(State0#state{
-                mig = (State0#state.mig)#mig{
-                    alt_paths = Others, old_path_validation = path_in_use(State0)
-                }
-            }),
-            handle_peer_path_validated(
-                (cancel_probe_timer(Probed))#path_state{via = Via}, State1
-            );
-        {[#path_state{dcid = D, dcid_seq = Q} = Probed | _], Others} when D =/= undefined ->
-            _ = cancel_probe_timer(Probed),
+        {[#path_state{dcid = Known} = Found | _], Others} when Known =/= undefined ->
             State1 = State0#state{mig = (State0#state.mig)#mig{alt_paths = Others}},
-            start_peer_path_validation(NewAddr, Via, IsNATRebinding, DataSize, D, Q, State1);
+            {#path_state{dcid = D, dcid_seq = Q} = Probed, State2} =
+                with_usable_cid(
+                    cancel_probe_timer(Found), IsNATRebinding, State1
+                ),
+            case Probed#path_state.status of
+                validated when Via =/= CurrentVia ->
+                    %% The peer already answered our challenge on this path. The
+                    %% one it leaves is still challenged (RFC 9000 Section 9.3.3).
+                    handle_peer_path_validated(
+                        Probed#path_state{via = Via},
+                        probe_old_path(State2#state{
+                            mig = (State2#state.mig)#mig{
+                                old_path_validation = path_in_use(State2)
+                            }
+                        })
+                    );
+                _ ->
+                    start_peer_path_validation(
+                        carried(Probed, DataSize), Via, IsNATRebinding, D, Q, State2
+                    )
+            end;
         _ ->
             {State1, D, Q} = path_cid_for(NewAddr, IsNATRebinding, State0),
-            start_peer_path_validation(NewAddr, Via, IsNATRebinding, DataSize, D, Q, State1)
+            start_peer_path_validation(
+                new_path(NewAddr, DataSize), Via, IsNATRebinding, D, Q, State1
+            )
     end.
 
-start_peer_path_validation(NewAddr, Via, IsNATRebinding, DataSize, NewDCID, NewSeq, State) ->
+%% A probed path that shared the CID in use, or got no replacement, can hold
+%% one the peer has retired since (RFC 9000 Section 5.1.2).
+with_usable_cid(#path_state{remote_addr = Addr, dcid = DCID} = Path, IsNATRebinding, State) ->
+    case quic_cid:usable(State#state.cid_pool_state, DCID) of
+        true ->
+            {Path, State};
+        false ->
+            {State1, New, Seq} = path_cid_for(Addr, IsNATRebinding, State),
+            {Path#path_state{dcid = New, dcid_seq = Seq}, State1}
+    end.
+
+%% The peer moves again before it answered on another socket than the one in
+%% use: that path ends here, and its CID with it.
+drop_replaced_path(
+    #state{
+        dcid = Current,
+        mig = #mig{pending_peer_validation = #path_state{via = Via, dcid = DCID} = Path} = Mig
+    } = State
+) when DCID =/= Current ->
+    case current_via(State) of
+        Via ->
+            State;
+        _ ->
+            retire_abandoned_path_cid(
+                Path, State#state{mig = Mig#mig{pending_peer_validation = undefined}}
+            )
+    end;
+drop_replaced_path(State) ->
+    State.
+
+start_peer_path_validation(
+    #path_state{remote_addr = NewAddr} = Path, Via, IsNATRebinding, NewDCID, NewSeq, State
+) ->
     %% Create path state for the new address
     NewChallengeData = crypto:strong_rand_bytes(8),
-    NewPathState = #path_state{
-        remote_addr = NewAddr,
-        status = validating,
+    NewPathState = Path#path_state{
         challenge_data = NewChallengeData,
         challenge_count = 1,
-        bytes_sent = 0,
-        bytes_received = DataSize,
         dcid = NewDCID,
         dcid_seq = NewSeq,
         is_nat_rebinding = IsNATRebinding,

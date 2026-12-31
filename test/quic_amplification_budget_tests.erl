@@ -73,7 +73,7 @@ refused_probe_of_a_queued_packet_keeps_it_test() ->
 kept_packet_goes_out_when_the_budget_grows_test() ->
     S1 = probe(handshake, with_queued_handshake()),
     S2 = quic_connection:drain_pending_hs(
-        quic_connection:amp_account_recv(binary:copy(<<0>>, 1200), S1)
+        quic_connection:amp_account_recv(1200, S1)
     ),
     ?assertEqual([], quic_connection_test_support:pending_hs(S2, handshake)),
     [#{frames := Frames}] = sent_handshake(S2),
@@ -83,7 +83,7 @@ kept_packet_goes_out_when_the_budget_grows_test() ->
 %% receiving it sends nothing in flight, so without this nothing would.
 probe_armed_when_budget_grows_test() ->
     S0 = probe(initial, blocked_with_flight_outstanding()),
-    S1 = quic_connection:amp_account_recv(binary:copy(<<0>>, 1200), S0),
+    S1 = quic_connection:amp_account_recv(1200, S0),
     S2 = quic_connection:flush_event(S1, event),
     ?assertNotEqual(undefined, quic_connection_test_support:state_get(S2, pto_timer)).
 

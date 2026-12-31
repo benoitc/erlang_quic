@@ -29,6 +29,13 @@ All notable changes to this project will be documented in this file.
 - The limit on what a server sends to an address that is not validated yet
   was lifted when the client moved on to the server's preferred address
   before answering (RFC 9000 Sections 8 and 9.6.2).
+- That limit was also too high in two other cases: during the handshake,
+  datagrams from any address raised it for the address in use, and a client
+  that moved to an address it had probed was given it a second time. It now
+  counts only what each address sent (RFC 9000 Section 8).
+- A client on its way to the preferred address that changed its port before
+  it answered there cost the server a connection ID each time, until none was
+  left for another move.
 - Address validation tokens could be read by anyone on the network, and two
   made at the same moment for the same client were equal, so a token could
   link the connections of a client. They are now encrypted and each one is
@@ -37,8 +44,9 @@ All notable changes to this project will be documented in this file.
   Upgrade servers that share a `reset_secret` together.
 - When the peer replaced a connection ID, packets that validate or probe
   another address could still go out under the old one, and so could data
-  after going back to the earlier address. They now take a new one, or wait
-  until the peer gives one (RFC 9000 Section 5.1.2).
+  after going back to the earlier address or following the client to one it
+  had probed. They now take a new one, or wait until the peer gives one (RFC
+  9000 Section 5.1.2).
 - The answer to a path challenge was not padded during the handshake, and
   went to the current address instead of the one that asked (RFC 9000 Section
   8.2.2).
