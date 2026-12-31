@@ -47,8 +47,10 @@ client_reconnects_test_() ->
 expired_tokens_leave_the_table_test() ->
     Used = quic_address_token:new_used([]),
     Now = now_ms(),
-    [?assert(first_use(Used, Now - 2000 + N, 60000)) || N <- lists:seq(1, 50)],
-    ?assertNot(first_use(Used, Now - 1999, 60000)),
+    Token = quic_address_token:encode_new_token(?SECRET, {?IP, 1}, Now - 1999),
+    ?assert(first_use_of(Used, Token, 60000)),
+    ?assertNot(first_use_of(Used, Token, 60000)),
+    [?assert(first_use(Used, Now - 2000 + N, 60000)) || N <- lists:seq(2, 50)],
     ?assertEqual(50, ets:info(Used, size)),
     [?assert(first_use(Used, Now + N, 1000)) || N <- lists:seq(1, 50)],
     ?assertEqual(50, ets:info(Used, size)).
@@ -73,6 +75,9 @@ fill(Used, Now, N) ->
 
 first_use(Used, Ts, MaxAge) ->
     Token = quic_address_token:encode_new_token(?SECRET, {?IP, 1}, Ts),
+    first_use_of(Used, Token, MaxAge).
+
+first_use_of(Used, Token, MaxAge) ->
     {ok, Decoded} = quic_address_token:decode(?SECRET, Token),
     quic_address_token:first_use(Used, Token, Decoded, MaxAge).
 
