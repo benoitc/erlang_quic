@@ -30,9 +30,18 @@ All notable changes to this project will be documented in this file.
   it, or on to its preferred address, and so did a client that moved there.
   Nothing is now sent to such an address until the peer gives an ID for it (RFC
   9000 Section 9.5).
-- A client that a NAT moved again before its last address was validated cost
-  the server another connection ID, or was not followed when it had migrated
-  just before. It now goes on under the ID it has (RFC 9000 Section 9.5).
+- A client that a NAT moved again before its last address was validated, or
+  after it had only probed from there, cost the server another connection ID or
+  was not followed. It now goes on under the ID it has (RFC 9000 Section 9.5).
+- When packets that a client sent to two connection IDs of the server were read
+  together, the server could take a migration for a NAT rebinding, or the other
+  way round (RFC 9000 Section 9.5).
+- A client that called `quic:migrate/1,2` while it was probing the server's
+  preferred address went on probing under the same connection ID from its new
+  port (RFC 9000 Section 9.5). It now starts again under another one, as soon as
+  it has one.
+- A client read packets from the server's preferred address before it had
+  probed that address. It now discards them (RFC 9000 Section 9.6).
 - A client that moved to another IP address during the handshake, or again
   before its first move was validated, kept the congestion window and
   round-trip time of the earlier address (RFC 9000 Section 9.4). The owner

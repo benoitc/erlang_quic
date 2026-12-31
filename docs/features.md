@@ -69,7 +69,7 @@
 How the rules on connection IDs apply (Section 9.5):
 
 - A client that a NAT moves keeps sending to the same connection ID of the
-  server. It is then followed under the ID in use, whether it gave spare ones
+  server. It is then followed under the ID it had, whether it gave spare ones
   or not. The address it left is challenged under that ID as well (Section
   9.3.3).
 - A client that also changed its own connection ID is followed only under one
@@ -78,6 +78,12 @@ How the rules on connection IDs apply (Section 9.5):
 - The same holds when the server goes back to an earlier address or on to its
   preferred one, and when a client moves to that one: with no ID for it, nothing
   is sent there until the peer gives one.
+- An address that did not answer in time keeps its ID, for a client that is
+  there after all, until the client is heard at the address the server went back
+  to. The ID is retired then.
+- `quic:migrate/1,2` ends the probes sent from the port the client leaves, and
+  retires their IDs. The preferred address is probed again from the new port, once
+  the server has given an ID for it.
 - An ID is never used from two addresses of the server.
 
 A packet can hold any number of PATH_CHALLENGE frames, though a peer has no
