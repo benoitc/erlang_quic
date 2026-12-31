@@ -256,14 +256,75 @@ another_address_does_not_raise_the_limit_test() ->
 a_client_followed_without_keys_starts_a_new_limit_test() ->
     S0 = unvalidated((server(2, 0))#state{app_keys = undefined}),
     Before = S0#state{hs = (S0#state.hs)#hs{amp_rx = 1200, amp_tx = 3000}},
-    Hs = Before#state.hs,
-    PN = Hs#hs.pn_initial,
-    After = Before#state{
-        hs = Hs#hs{amp_tx = 3040, pn_initial = PN#pn_space{largest_recv = 9}}
-    },
-    S1 = quic_connection:follow_handshake_peer(?OTHER_IP, 1250, Before, After),
+    S1 = follow(?OTHER_IP, 1250, Before),
     ?assertEqual(?OTHER_IP, S1#state.remote_addr),
-    ?assertEqual({1250, 40}, {(S1#state.hs)#hs.amp_rx, (S1#state.hs)#hs.amp_tx}).
+    ?assertEqual({1250, 0}, {(S1#state.hs)#hs.amp_rx, (S1#state.hs)#hs.amp_tx}).
+
+%% The datagram being filled when the client is followed goes to the new
+%% address and counts there, or to the old one when that is too much.
+the_open_datagram_counts_for_the_new_address_test() ->
+    with_socket(fun(Addr, Sock) ->
+        S0 = unvalidated((server(2, 0))#state{remote_addr = Addr}),
+        Open = {[], [binary:copy(<<1>>, 900)], 900, false},
+        Before = S0#state{hs = (S0#state.hs)#hs{amp_rx = 5000, amp_tx = 900, dgram = Open}},
+        S1 = follow(?OTHER_IP, 301, Before),
+        ?assertEqual([], received(Sock)),
+        ?assertEqual(3, quic_connection:amp_room(S1)),
+        S2 = follow(?OTHER_IP, 299, Before),
+        ?assertMatch([D] when byte_size(D) =:= 900, received(Sock)),
+        ?assert(quic_connection:amp_room(S2) =< 3 * 299),
+        #state{hs = Hs} = follow(?OTHER_IP, 301, Before#state{app_keys = undefined}),
+        ?assertEqual({301, 900}, {Hs#hs.amp_rx, Hs#hs.amp_tx})
+    end).
+
+%% An address that shared the ID of the path the server gives up keeps its
+%% count, and gets nothing until the client sends from there again.
+a_probed_address_keeps_its_count_without_its_id_test() ->
+    with_socket(fun(Addr, Sock) ->
+        #state{mig = Mig} = S1 = move(?OTHER_IP, server(3, 1)),
+        Probed = #path_state{
+            remote_addr = Addr,
+            status = validating,
+            dcid = S1#state.dcid,
+            bytes_received = 100,
+            bytes_sent = 290
+        },
+        S2 = quic_connection:abandon_peer_validation(
+            S1#state{mig = Mig#mig{alt_paths = [Probed]}}
+        ),
+        ?assertMatch(
+            [#path_state{dcid = undefined, bytes_received = 100, bytes_sent = 290}],
+            quic_connection_test_support:alt_paths(S2)
+        ),
+        ?assertEqual([], received(Sock)),
+        S3 = move(Addr, 100, new_id(2, 0, S2)),
+        ?assertEqual(10, quic_connection:amp_room(S3)),
+        ?assertNot(lists:member(S3#state.dcid, retired(S3)))
+    end).
+
+%% The client probed from its validated address while it was being validated
+%% at another: back there, no entry limits it.
+going_back_leaves_no_limit_on_the_validated_address_test() ->
+    #state{mig = Mig} = S1 = move(?OTHER_IP, server(5, 3)),
+    Probed = #path_state{
+        remote_addr = ?FIRST, status = validating, dcid = <<"spare-c1">>, bytes_received = 50
+    },
+    ?assertNotEqual(<<"spare-c1">>, S1#state.dcid),
+    S2 = quic_connection:abandon_peer_validation(S1#state{mig = Mig#mig{alt_paths = [Probed]}}),
+    ?assertEqual(?FIRST, S2#state.remote_addr),
+    ?assertEqual([], quic_connection_test_support:alt_paths(S2)).
+
+%% A probe from the address being validated on another socket is counted by
+%% its own size.
+a_probe_counts_its_own_size_test() ->
+    {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
+    #state{mig = Mig} =
+        S1 = quic_connection:maybe_handle_address_change({path, Via, ?FIRST}, 1200, server(4, 3)),
+    #state{mig = Counted} = quic_connection:account_path_recv(
+        ?FIRST, Via, 60, S1#state{mig = Mig#mig{pass_rx = 9000}}
+    ),
+    ?assertEqual(60, Counted#mig.pass_rx),
+    gen_udp:close(Via).
 
 %% More packets from the preferred address do not start its validation again
 %% (Section 9.3): the client could never answer the last challenge in time.
@@ -347,7 +408,14 @@ new_id(N, RetirePrior, State) ->
 unvalidated(#state{hs = Hs} = State) ->
     State#state{hs = Hs#hs{address_validated = false, amp_rx = 0, amp_tx = 0}}.
 
-move(Addr, State) -> quic_connection:maybe_handle_address_change(Addr, 5000, State).
+move(Addr, State) -> move(Addr, 5000, State).
+
+move(Addr, Size, State) -> quic_connection:maybe_handle_address_change(Addr, Size, State).
+
+%% A newer Initial of Size bytes comes from Addr during the handshake.
+follow(Addr, Size, #state{hs = #hs{pn_initial = PN} = Hs} = Before) ->
+    After = Before#state{hs = Hs#hs{pn_initial = PN#pn_space{largest_recv = 9}}},
+    quic_connection:follow_handshake_peer(Addr, Size, Before, After).
 
 retired(#state{cid_pool_state = Pool}) ->
     [C || #cid_entry{status = retired, cid = C} <- quic_cid:peer_entries(Pool)].
