@@ -674,7 +674,11 @@
     peer_active_limit = 2 :: non_neg_integer(),
 
     %% The largest retire_prior_to the peer has sent
-    peer_retire_prior_to = 0 :: non_neg_integer()
+    peer_retire_prior_to = 0 :: non_neg_integer(),
+
+    %% Sequence numbers of the peer's CIDs whose retirement it acknowledged,
+    %% which are not in `peer' any more, as sorted ranges
+    peer_gone = [] :: [{non_neg_integer(), non_neg_integer()}]
 }).
 
 %% Stream state

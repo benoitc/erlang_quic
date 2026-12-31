@@ -63,6 +63,9 @@
 
 -export_type([pool/0]).
 
+%% Ranges of retired sequence numbers remembered for a peer.
+-define(MAX_GONE_RANGES, 64).
+
 -opaque pool() :: #cid_pool_state{}.
 
 %%====================================================================
@@ -200,17 +203,20 @@ add_peer_cid(
             {duplicate, Pool};
         #cid_entry{} ->
             {error, {reuse, SeqNum}};
-        false when SeqNum < RetirePrior ->
-            %% RFC 9000 Section 19.15: retired on arrival.
-            Entry = #cid_entry{
-                seq_num = SeqNum, cid = CID, stateless_reset_token = Token, status = retired
-            },
-            within_retire_limit(Pool#cid_pool_state{peer = [Entry | Peer]}, [SeqNum]);
         false ->
-            Entry = #cid_entry{
-                seq_num = SeqNum, cid = CID, stateless_reset_token = Token, status = active
-            },
-            add_active_peer_cid(Pool, Entry, RetirePrior, Limit)
+            Entry = #cid_entry{seq_num = SeqNum, cid = CID, stateless_reset_token = Token},
+            case quic_interval:member(SeqNum, Pool#cid_pool_state.peer_gone) of
+                true ->
+                    %% RFC 9000 Section 19.15: a late copy of the frame. Its CID
+                    %% was retired, and the peer knows.
+                    {duplicate, Pool};
+                false when SeqNum < RetirePrior ->
+                    %% RFC 9000 Section 19.15: retired on arrival.
+                    Retired = Entry#cid_entry{status = retired},
+                    within_retire_limit(Pool#cid_pool_state{peer = [Retired | Peer]}, [SeqNum]);
+                false ->
+                    add_active_peer_cid(Pool, Entry, RetirePrior, Limit)
+            end
     end.
 
 %% Retire what RetirePrior covers, then add Entry within the limit.
@@ -295,14 +301,29 @@ record_initial_reset_token(Pool, _Token) ->
 -spec prune_retired_peer(pool(), [non_neg_integer()]) -> pool().
 prune_retired_peer(Pool, []) ->
     Pool;
-prune_retired_peer(#cid_pool_state{peer = Peer} = Pool, AckedSeqs) ->
+prune_retired_peer(#cid_pool_state{peer = Peer, peer_gone = Gone} = Pool, AckedSeqs) ->
+    {Pruned, Kept} = lists:partition(
+        fun(#cid_entry{seq_num = S, status = St}) ->
+            St =:= retired andalso lists:member(S, AckedSeqs)
+        end,
+        Peer
+    ),
     Pool#cid_pool_state{
-        peer = [
-            E
-         || #cid_entry{seq_num = S, status = St} = E <- Peer,
-            St =/= retired orelse not lists:member(S, AckedSeqs)
-        ]
+        peer = Kept,
+        peer_gone = lists:foldl(
+            fun(#cid_entry{seq_num = S}, Acc) -> remember_gone(S, Acc) end, Gone, Pruned
+        )
     }.
+
+%% A peer numbers its CIDs one by one, so they make few ranges. One that
+%% leaves gaps loses the oldest: what it skipped there counts as retired.
+remember_gone(SeqNum, Gone) ->
+    case quic_interval:add(SeqNum, Gone) of
+        [{From, _}, {_, To} | Rest] = Ranges when length(Ranges) > ?MAX_GONE_RANGES ->
+            [{From, To} | Rest];
+        Ranges ->
+            Ranges
+    end.
 
 %% @doc Retire one peer CID by value, reporting its sequence number so the
 %% caller can announce it. Used when a path stops using a CID, which

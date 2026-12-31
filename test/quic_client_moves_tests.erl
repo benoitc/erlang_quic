@@ -129,6 +129,26 @@ all_retired(Ack, State) ->
             quic_connection:prune_retired_peer_cids([], [Frames], S)
     end.
 
+%% The frame that gave an ID comes again after the ID was used, retired and
+%% that was acknowledged: the connection goes on, and the ID stays unused.
+a_late_copy_of_an_id_is_ignored_test() ->
+    lists:foreach(
+        fun(Later) ->
+            S0 = new_id(2, 2, server(2, 1)),
+            S1 = quic_connection:prune_retired_peer_cids(
+                [], [[{retire_connection_id, 0}, {retire_connection_id, 1}]], S0
+            ),
+            S2 = lists:foldl(fun(N, S) -> new_id(N, 0, S) end, S1, Later),
+            S3 = new_id(1, 0, S2),
+            ?assertEqual(undefined, S3#state.close_reason),
+            ?assertEqual(S2#state.cid_pool_state, S3#state.cid_pool_state),
+            ?assertEqual(
+                Later =/= [], quic_connection:has_unused_cid(S3)
+            )
+        end,
+        [[], [3]]
+    ).
+
 %% The last spare goes to the path in use, and its retirement is
 %% acknowledged: the other path stays silent, then answers under the next ID
 %% the client gives.

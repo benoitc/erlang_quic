@@ -154,6 +154,51 @@ a_pruned_cid_is_not_usable_test() ->
         [Pool1, quic_cid:prune_retired_peer(Pool1, [0])]
     ).
 
+%% RFC 9000 Section 19.15: a late copy of the frame that gave a retired CID
+%% neither brings it back nor is an error, with or without room for it.
+a_late_copy_does_not_revive_a_retired_cid_test() ->
+    Pool0 = quic_cid:set_initial_peer_cid(quic_cid:new(<<"own">>, 2), <<"first">>, undefined),
+    {ok, Pool1, []} = quic_cid:add_peer_cid(Pool0, 1, 0, <<"second">>, <<1:128>>),
+    {ok, Pool2, 1} = quic_cid:retire_peer(Pool1, <<"second">>),
+    Room = quic_cid:prune_retired_peer(Pool2, [1]),
+    {ok, Full, []} = quic_cid:add_peer_cid(Room, 2, 0, <<"third">>, <<2:128>>),
+    lists:foreach(
+        fun(Pool) ->
+            ?assertEqual(
+                {duplicate, Pool}, quic_cid:add_peer_cid(Pool, 1, 0, <<"second">>, <<1:128>>)
+            ),
+            ?assertNot(quic_cid:usable(Pool, <<"second">>))
+        end,
+        [Pool2, Room, Full]
+    ),
+    %% One that is only late, not repeated, is still taken.
+    {ok, Skipped, []} = quic_cid:add_peer_cid(Room, 3, 0, <<"fourth">>, <<3:128>>),
+    {ok, Gap, 3} = quic_cid:retire_peer(Skipped, <<"fourth">>),
+    ?assertMatch(
+        {ok, _, []},
+        quic_cid:add_peer_cid(quic_cid:prune_retired_peer(Gap, [3]), 2, 0, <<"third">>, <<2:128>>)
+    ).
+
+%% What is remembered of retired CIDs stays small, also for a peer that
+%% skips numbers.
+retired_sequence_numbers_take_little_room_test() ->
+    Give = fun(Step) ->
+        lists:foldl(
+            fun(N, P0) ->
+                CID = <<N:64>>,
+                {ok, P1, []} = quic_cid:add_peer_cid(P0, N * Step, 0, CID, <<N:128>>),
+                {ok, P2, Seq} = quic_cid:retire_peer(P1, CID),
+                quic_cid:prune_retired_peer(P2, [Seq])
+            end,
+            quic_cid:set_initial_peer_cid(quic_cid:new(<<"own">>, 2), <<"first">>, undefined),
+            lists:seq(1, 1000)
+        )
+    end,
+    ?assertEqual([{1, 1000}], (Give(1))#cid_pool_state.peer_gone),
+    Gaps = (Give(3))#cid_pool_state.peer_gone,
+    ?assertEqual(64, length(Gaps)),
+    ?assertEqual({3, 3000}, {element(1, hd(Gaps)), element(2, lists:last(Gaps))}).
+
 %% With no spare, the one in use is the only one to go back with.
 a_pruned_cid_with_no_spare_gives_way_to_the_one_in_use_test() ->
     Pool0 = quic_cid:set_initial_peer_cid(quic_cid:new(<<"own">>, 2), <<"first">>, undefined),
