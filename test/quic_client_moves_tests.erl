@@ -602,6 +602,68 @@ every_address_left_in_the_handshake_is_challenged_test() ->
         end)
     end).
 
+%% The client moved before its hello had fully arrived, when there were no
+%% keys to challenge the address it left. That is done once it has completed
+%% the handshake, under the limit that address had.
+an_address_left_before_there_are_keys_is_challenged_test() ->
+    with_socket(fun(First, Sock) ->
+        S0 = unvalidated((server(2, 0))#state{remote_addr = First, app_keys = undefined}),
+        S1 = S0#state{hs = (S0#state.hs)#hs{amp_rx = 1200, amp_tx = 100}},
+        S2 = follow(?OTHER_IP, 1200, S1),
+        ?assertMatch(
+            [#path_state{remote_addr = First, bytes_received = 1200, bytes_sent = 100}],
+            quic_connection_test_support:alt_paths(S2)
+        ),
+        ?assertEqual([], received(Sock)),
+        S3 = completed(S2, server(2, 0)),
+        [Challenge] = received(Sock),
+        ?assert(byte_size(Challenge) >= 1200),
+        [#path_state{bytes_sent = Sent, challenge_data = Data}] =
+            quic_connection_test_support:alt_paths(S3),
+        ?assertEqual(100 + byte_size(Challenge), Sent),
+        %% The answer says the client is still there too: it stays where it is.
+        S4 = quic_connection:handle_path_response(Data, S3),
+        ?assertEqual(?OTHER_IP, S4#state.remote_addr),
+        ?assertMatch(
+            [#path_state{status = validated}], quic_connection_test_support:alt_paths(S4)
+        )
+    end).
+
+%% With less received from there, the challenge is as small as that asks.
+the_deferred_challenge_fits_the_limit_test() ->
+    with_socket(fun(First, Sock) ->
+        S0 = unvalidated((server(2, 0))#state{remote_addr = First, app_keys = undefined}),
+        S1 = follow(?OTHER_IP, 1200, S0#state{hs = (S0#state.hs)#hs{amp_rx = 100}}),
+        _ = completed(S1, server(2, 0)),
+        ?assertMatch([D] when byte_size(D) =< 300, received(Sock))
+    end).
+
+%% However often the client moves, few of the addresses are remembered. One it
+%% comes back to goes on with the bytes it had.
+few_addresses_are_kept_before_there_are_keys_test() ->
+    S0 = unvalidated((server(2, 0))#state{app_keys = undefined}),
+    At = fun(N) -> {{127, 0, 0, 1}, 42000 + N} end,
+    S1 = lists:foldl(fun(N, S) -> follow(At(N), 100, S) end, S0, lists:seq(1, 50)),
+    ?assertEqual(
+        [At(N) || N <- [49, 48, 47, 46]],
+        [A || #path_state{remote_addr = A} <- quic_connection_test_support:alt_paths(S1)]
+    ),
+    S2 = S1#state{hs = (S1#state.hs)#hs{amp_tx = 300}},
+    S3 = quic_connection:account_path_recv(At(50), undefined, 10, follow(At(51), 100, S2)),
+    S4 = follow(At(50), 10, S3),
+    ?assertEqual({110, 300}, {(S4#state.hs)#hs.amp_rx, (S4#state.hs)#hs.amp_tx}),
+    ?assertNot(
+        lists:keymember(
+            At(50), #path_state.remote_addr, quic_connection_test_support:alt_paths(S4)
+        )
+    ).
+
+%% The client's Finished comes from the address in use.
+completed(#state{hs = Hs} = S, #state{app_keys = Keys}) ->
+    Before = S#state{app_keys = Keys, hs = Hs#hs{address_validated = true, tls_state = finished}},
+    Done = Before#state{hs = Hs#hs{address_validated = true, tls_state = handshake_complete}},
+    quic_connection:challenge_completed(Before, Done).
+
 %% The client probed from its validated address while it was being validated
 %% at another: back there, no entry limits it.
 going_back_leaves_no_limit_on_the_validated_address_test() ->

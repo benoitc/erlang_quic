@@ -5295,7 +5295,8 @@ handle_packet(RemoteAddr, Data, State0) ->
     State2 = coalescing_pass(
         fun(S0) ->
             S1 = handle_packet_loop(Data, S0),
-            send_blocked(peer_decided(follow_handshake_peer(RemoteAddr, Size, S0, S1)))
+            S2 = peer_decided(follow_handshake_peer(RemoteAddr, Size, S0, S1)),
+            send_blocked(challenge_completed(S0, S2))
         end,
         hold_owner_events(RemoteAddr, State1)
     ),
@@ -5530,7 +5531,8 @@ handle_packets_batch(RemoteAddr, Packets, State0) ->
     State2 = coalescing_pass(
         fun(S0) ->
             S1 = do_handle_packets_batch(Packets, S0),
-            send_blocked(peer_decided(follow_handshake_peer(RemoteAddr, Size, S0, S1)))
+            S2 = peer_decided(follow_handshake_peer(RemoteAddr, Size, S0, S1)),
+            send_blocked(challenge_completed(S0, S2))
         end,
         hold_owner_events(RemoteAddr, State1)
     ),
@@ -9179,10 +9181,9 @@ process_tls_message(
                     %% The server's handshake is confirmed once complete
                     %% (RFC 9001 §4.1.2); tell the client.
                     State2 = send_handshake_done(confirm_handshake(State1)),
-                    State3 = challenge_after_handshake(State2),
 
                     %% Send NewSessionTicket to enable session resumption
-                    send_new_session_ticket(State3);
+                    send_new_session_ticket(State2);
                 false ->
                     send_tls_alert(?TLS_ALERT_DECRYPT_ERROR, State)
             end;
@@ -17214,7 +17215,7 @@ follow_handshake_peer(RemoteAddr, Size, Before, #state{remote_addr = Current} = 
         true ->
             #hs{address_validated = Validated} = Before#state.hs,
             challenge_handshake_peer(
-                RemoteAddr, Size, Validated, amp_followed(Size, After)
+                RemoteAddr, Size, Validated, amp_followed(RemoteAddr, Size, After)
             );
         false ->
             After
@@ -17227,19 +17228,49 @@ follow_handshake_peer(_RemoteAddr, _Size, _Before, After) ->
 %% then it goes to the old address. With no 1-RTT keys there is no path to hold
 %% the limit of the new address (challenge_handshake_peer/4), so the
 %% connection's own starts over.
-amp_followed(Size, State0) ->
+amp_followed(NewAddr, Size, State0) ->
     State =
         case open_datagram_cost(State0) > 3 * Size of
             true -> flush_long_datagram(State0);
             false -> State0
         end,
     case State of
-        #state{app_keys = undefined, hs = HS} ->
-            Open = open_datagram_cost(State),
-            amp_add_received(Size, State#state{hs = HS#hs{amp_rx = 0, amp_tx = Open}});
+        #state{app_keys = undefined, hs = #hs{address_validated = false}} ->
+            amp_add_received(Size, left_before_keys(NewAddr, Size, State));
         _ ->
             amp_add_received(Size, State)
     end.
+
+%% The address the client leaves is challenged as well (RFC 9000 Section
+%% 9.3.3), which takes 1-RTT keys. Until then its path and its limit are kept
+%% (challenge_after_handshake/1). One it left before goes on with what it had,
+%% where the datagram of Size bytes is counted already (account_path_recv/4).
+left_before_keys(NewAddr, Size, #state{hs = #hs{amp_rx = Rx, amp_tx = Tx}, mig = Mig} = State) ->
+    Via = current_via(State),
+    Open = open_datagram_cost(State),
+    {Earlier, Others} = lists:partition(fun(P) -> is_path(NewAddr, Via, P) end, Mig#mig.alt_paths),
+    {Rx0, Tx0} =
+        case Earlier of
+            [#path_state{bytes_received = R, bytes_sent = T} | _] -> {max(0, R - Size), T};
+            [] -> {0, 0}
+        end,
+    Left = left_path(State#state.remote_addr, Rx, Tx - Open, State),
+    keep_left_path(Left, State#state{
+        hs = (State#state.hs)#hs{amp_rx = Rx0, amp_tx = Tx0 + Open},
+        mig = Mig#mig{alt_paths = Others}
+    }).
+
+%% A path the peer left before its address was validated, with what was
+%% received from there and sent there.
+left_path(Addr, Rx, Tx, State) ->
+    #path_state{
+        remote_addr = Addr,
+        via = current_via(State),
+        status = validating,
+        bytes_received = Rx,
+        bytes_sent = Tx,
+        dcid = State#state.dcid
+    }.
 
 open_datagram_cost(#state{hs = #hs{dgram = {_, _, Size, Pad}}}) when Size > 0 ->
     datagram_size(Size, Pad);
@@ -17352,7 +17383,7 @@ same_network_path(undefined) -> true.
 %% The path a peer leaves during the handshake is challenged as well (RFC
 %% 9000 Section 9.3.3), once the peer can answer (challenge_after_handshake/1).
 left_in_handshake(Validated, Size, Before, #state{mig = Mig} = State) ->
-    #state{remote_addr = Addr, dcid = DCID, hs = Hs, mig = MigBefore} = Before,
+    #state{remote_addr = Addr, hs = Hs, mig = MigBefore} = Before,
     case MigBefore of
         #mig{pending_peer_validation = #path_state{} = Left} ->
             %% Asked again once the client can read it (challenge_left_paths/1).
@@ -17360,15 +17391,8 @@ left_in_handshake(Validated, Size, Before, #state{mig = Mig} = State) ->
         _ when Validated ->
             State#state{mig = Mig#mig{old_path_validation = old_path_state(Addr, Before)}};
         _ ->
-            Left = #path_state{
-                remote_addr = Addr,
-                via = current_via(Before),
-                status = validating,
-                bytes_received = max(0, Hs#hs.amp_rx - Size),
-                bytes_sent = Hs#hs.amp_tx,
-                dcid = DCID
-            },
-            keep_left_path(Left, State)
+            Rx = max(0, Hs#hs.amp_rx - Size),
+            keep_left_path(left_path(Addr, Rx, Hs#hs.amp_tx, Before), State)
     end.
 
 %% An address the peer left before it was validated goes on as a probed
@@ -17406,8 +17430,24 @@ challenge_left_path(#path_state{remote_addr = Addr, via = Via} = Left0, State) -
             send_path_frames(Addr, Via, path_dcid(Left, State1), Frames, State1)
     end.
 
+%% The handshake was completed by what was just read, and it is known where
+%% the client is: one that moved with it has its challenges already
+%% (challenge_handshake_peer/4).
+challenge_completed(
+    #state{hs = #hs{tls_state = Before}, remote_addr = Addr},
+    #state{
+        cfg = #conn_cfg{role = server},
+        hs = #hs{tls_state = ?TLS_HANDSHAKE_COMPLETE},
+        remote_addr = Addr
+    } = State
+) when Before =/= ?TLS_HANDSHAKE_COMPLETE ->
+    challenge_after_handshake(State);
+challenge_completed(_Before, State) ->
+    State.
+
 %% The handshake is complete, so the client can read a challenge now. The
-%% time to answer starts here.
+%% time to answer starts here. A client that moved before there were keys has
+%% only addresses it left to challenge.
 challenge_after_handshake(
     #state{
         mig =
@@ -17418,7 +17458,7 @@ challenge_after_handshake(
 ) ->
     challenge_pending_path(State);
 challenge_after_handshake(State) ->
-    State.
+    challenge_left_paths(State).
 
 challenge_pending_path(State) ->
     start_path_validation_timer(challenge_left_paths(probe_old_path(send_new_challenge(State)))).
