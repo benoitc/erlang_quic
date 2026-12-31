@@ -6322,16 +6322,21 @@ replay_early_packets(#state{hs = #hs{early_packets = Early} = HS} = State) ->
         {[], _} ->
             State;
         {Ready, Waiting} ->
-            Source = State#state.current_packet_source,
+            #state{current_packet_source = Source, mig = #mig{pass_rx = Size}} = State,
             State1 = lists:foldl(
                 fun({_, Data, From}, Acc) ->
-                    handle_packet_loop(Data, Acc#state{current_packet_source = From})
+                    handle_packet_loop(Data, reading_from(From, byte_size(Data), Acc))
                 end,
                 State#state{hs = HS#hs{early_packets = Waiting}},
                 Ready
             ),
-            State1#state{current_packet_source = Source}
+            reading_from(Source, Size, State1)
     end.
+
+%% What a kept packet probes is limited by its own size (RFC 9000 Section 8),
+%% not by the datagram that brought the keys.
+reading_from(Source, Size, #state{mig = Mig} = State) ->
+    State#state{current_packet_source = Source, mig = Mig#mig{pass_rx = Size}}.
 
 has_keys_for(handshake, #state{hs = #hs{handshake_keys = Keys}}) ->
     Keys =/= undefined;

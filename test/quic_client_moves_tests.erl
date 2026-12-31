@@ -405,6 +405,34 @@ a_probe_counts_its_own_size_test() ->
     ?assertEqual(60, Counted#mig.pass_rx),
     gen_udp:close(Via).
 
+%% A probe kept until the handshake is complete is counted by its own size,
+%% whatever the datagram that completes it.
+a_kept_probe_counts_its_own_size_test() ->
+    with_socket(fun(Addr, Sock) ->
+        S0 = server(4, 2),
+        #state{app_keys = {Keys, _}, cfg = #conn_cfg{scid = SCID}, hs = Hs, mig = Mig} = S0,
+        #crypto_keys{key = Key, iv = IV, hp = HP, cipher = Cipher} = Keys,
+        Probe = quic_aead:protect_short_packet(
+            Cipher,
+            Key,
+            IV,
+            HP,
+            6,
+            16#40,
+            SCID,
+            iolist_to_binary([quic_frame:encode({path_challenge, <<1:64>>}), <<0:64>>])
+        ),
+        S1 = quic_connection:replay_early_packets(S0#state{
+            hs = Hs#hs{tls_state = handshake_complete, early_packets = [{app, Probe, Addr}]},
+            mig = Mig#mig{pass_rx = 1300},
+            current_packet_source = ?FIRST
+        }),
+        Sent = lists:sum([byte_size(D) || D <- received(Sock)]),
+        ?assert(Sent > 0),
+        ?assert(Sent =< 3 * byte_size(Probe)),
+        ?assertEqual({?FIRST, 1300}, {S1#state.current_packet_source, (S1#state.mig)#mig.pass_rx})
+    end).
+
 %% More packets from the preferred address do not start its validation again
 %% (Section 9.3): the client could never answer the last challenge in time.
 a_validation_under_way_is_not_restarted_test() ->
