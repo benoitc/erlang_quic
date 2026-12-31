@@ -16767,7 +16767,7 @@ send_path_challenge(
                             {IP, Port},
                             Via,
                             PacketSize,
-                            update_path_bytes_sent(IP, Port, PacketSize, State)
+                            update_path_bytes_sent({IP, Port}, Via, PacketSize, State)
                         )
                     ),
                     State2 = note_short_challenge(ChallengeData, PacketSize, State1),
@@ -16846,6 +16846,20 @@ on_current_path(Addr, #state{current_packet_via = Via} = State) ->
 %% preferred address: answer it and challenge the path back in the same
 %% packet, under a CID of the path's own (RFC 9000 Sections 8.2 and 9.5).
 %% The path is kept so the client's response validates it.
+%%
+%% A path that is being validated already has its CID, its challenge and its
+%% limit, so it is only answered. That one is not the path in use while the
+%% peer moves to the preferred address (Section 9.6.2).
+answer_probe_on_new_path(
+    Addr,
+    Datas,
+    #state{
+        current_packet_via = Via,
+        mig = #mig{pending_peer_validation = #path_state{remote_addr = Addr, via = Via} = Pending}
+    } = State
+) ->
+    Frames = [{path_response, Data} || Data <- Datas],
+    send_path_frames(Addr, Via, path_dcid(Pending, State), Frames, State);
 answer_probe_on_new_path(Addr, Datas, #state{current_packet_via = Via} = State0) ->
     {State, DCID, Seq} =
         case
@@ -16989,8 +17003,8 @@ send_path_frames(
                         Via,
                         PacketSize,
                         update_path_bytes_sent(
-                            IP,
-                            Port,
+                            {IP, Port},
+                            Via,
                             PacketSize,
                             amp_charge(
                                 PacketSize,
@@ -17015,20 +17029,19 @@ send_path_frames(
     end.
 
 %% @doc Update bytes_sent for anti-amplification tracking on a path.
--spec update_path_bytes_sent(inet:ip_address(), inet:port_number(), non_neg_integer(), #state{}) ->
-    #state{}.
-update_path_bytes_sent(IP, Port, Bytes, #state{mig = #mig{alt_paths = AltPaths}} = State) ->
-    NewAltPaths = lists:map(
-        fun
-            (#path_state{remote_addr = {PathIP, PathPort}} = PS) when
-                PathIP =:= IP, PathPort =:= Port
-            ->
-                PS#path_state{bytes_sent = PS#path_state.bytes_sent + Bytes};
-            (PS) ->
-                PS
-        end,
-        AltPaths
-    ),
+%% The peer can use one address on the listening socket and on that of the
+%% preferred address: these are two paths.
+-spec update_path_bytes_sent(
+    {inet:ip_address(), inet:port_number()}, term(), non_neg_integer(), #state{}
+) -> #state{}.
+update_path_bytes_sent(Addr, Via, Bytes, #state{mig = #mig{alt_paths = AltPaths}} = State) ->
+    NewAltPaths = [
+        case is_path(Addr, Via, P) of
+            true -> P#path_state{bytes_sent = P#path_state.bytes_sent + Bytes};
+            false -> P
+        end
+     || P <- AltPaths
+    ],
     State#state{mig = (State#state.mig)#mig{alt_paths = NewAltPaths}}.
 
 %% @doc Initiate path validation for server's preferred address (RFC 9000 Section 9.6).
@@ -17731,10 +17744,9 @@ note_amp_send(Packet, _Size, _Room, true, #state{mig = #mig{held = Held} = Mig} 
         %% Already tracked as sent, so loss detection resends what it carried.
         false -> State
     end;
-note_amp_send(_Packet, Size, _Room, false, #state{remote_addr = {IP, Port} = Addr} = State) ->
-    charge_pending_path(
-        Addr, current_via(State), Size, update_path_bytes_sent(IP, Port, Size, State)
-    ).
+note_amp_send(_Packet, Size, _Room, false, #state{remote_addr = Addr} = State) ->
+    Via = current_via(State),
+    charge_pending_path(Addr, Via, Size, update_path_bytes_sent(Addr, Via, Size, State)).
 
 %% Send held datagrams, oldest first, as far as the limit allows; all of
 %% them once the address is validated or given up.

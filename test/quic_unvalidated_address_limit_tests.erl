@@ -382,6 +382,115 @@ retire_ack_before_fallback_test() ->
     ?assertEqual(?OLD, S4#state.remote_addr),
     ?assertEqual(<<"next-cid">>, S4#state.dcid).
 
+%% The pending path already has a CID to answer with (Section 8.2.2).
+preferred_probe_while_pending_test() ->
+    with_peer(fun(Peer, Sock) ->
+        {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
+        S0 = with_spare_cid((state())#state{remote_addr = Peer}),
+        S1 = quic_connection:server_recv_pass([packet(1, ping, 1200, S0)], Peer, Via, S0),
+        ?assertEqual(<<1:64>>, (pending(S1))#path_state.dcid),
+        ?assertMatch([_], [D || <<_, 1:64, _/binary>> = D <- recv_all(Sock)]),
+        S2 = quic_connection:server_recv_pass(
+            [packet(2, {path_challenge, <<2:64>>}, 1200, S1)], Peer, Via, S1
+        ),
+        ?assertEqual(<<1:64>>, (pending(S2))#path_state.dcid),
+        Replies = [D || <<_, 1:64, _/binary>> = D <- recv_all(Sock)],
+        gen_udp:close(Via),
+        ?assertMatch([_], Replies),
+        ?assert(lists:member({path_response, <<2:64>>}, reply_frames(hd(Replies), S2)))
+    end).
+
+%% The answer is all that changes: the validation goes on as it was, on the
+%% same ID, with spare ones left alone and no second entry for the path. Then
+%% it completes.
+a_probe_does_not_disturb_the_pending_validation_test() ->
+    on_preferred(fun(Peer, Via, _Sock, S1) ->
+        #state{mig = Mig1, cid_pool_state = Pool} = S1,
+        S2 = probe_via(2, 1200, Peer, Via, S1),
+        #state{mig = Mig2} = S2,
+        Same = fun(#path_state{} = P) -> P#path_state{bytes_sent = 0, bytes_received = 0} end,
+        ?assertEqual(Same(pending(S1)), Same(pending(S2))),
+        ?assertEqual(Mig1#mig.path_validation_token, Mig2#mig.path_validation_token),
+        ?assertEqual({[], Pool}, {Mig2#mig.alt_paths, S2#state.cid_pool_state}),
+        S3 = quic_connection:handle_path_response((pending(S2))#path_state.challenge_data, S2),
+        ?assertEqual({Via, <<1:64>>}, {S3#state.socket, S3#state.dcid})
+    end).
+
+%% The answers draw on what the path has left of its limit (Section 8), and
+%% stop there.
+answers_stay_within_the_limit_of_the_pending_path_test() ->
+    %% What goes out on this path, by its ID.
+    Bytes = fun(Ds) -> lists:sum([byte_size(D) || <<_, 1:64, _/binary>> = D <- Ds]) end,
+    on_preferred(fun(Peer, Via, Sock, S1) ->
+        #path_state{bytes_received = Rx, bytes_sent = Tx} = pending(S1),
+        Mig = S1#state.mig,
+        Full = S1#state{
+            mig = Mig#mig{pending_peer_validation = (pending(S1))#path_state{bytes_sent = 3 * Rx}}
+        },
+        S2 = probe_via(2, 60, Peer, Via, Full),
+        Sent = Bytes(recv_all(Sock)),
+        ?assert(Sent > 0),
+        ?assert(Sent =< 3 * 60),
+        ?assertEqual(3 * Rx + Sent, (pending(S2))#path_state.bytes_sent),
+        S3 = probe_via(3, 1200, Peer, Via, S1),
+        ?assertEqual(
+            Tx + Bytes(recv_all(Sock)),
+            (pending(S3))#path_state.bytes_sent
+        )
+    end).
+
+%% The client uses one address on both sockets. A probe on the listening one
+%% is about the path in use: it is answered under its ID, and not counted for
+%% the path that is being validated.
+a_probe_on_the_other_socket_is_not_the_pending_path_test() ->
+    on_preferred(fun(Peer, Via, Sock, S1) ->
+        S2 = probe_via(2, 1200, Peer, undefined, S1),
+        ?assertMatch([<<_, "peer-cid", _/binary>>], recv_all(Sock)),
+        ?assertEqual(pending(S1), pending(S2)),
+        %% Nor the other way round.
+        Mig = S2#state.mig,
+        InUse = #path_state{remote_addr = Peer, status = validating, dcid = <<"peer-cid">>},
+        S3 = probe_via(3, 1200, Peer, Via, S2#state{mig = Mig#mig{alt_paths = [InUse]}}),
+        ?assertMatch([#path_state{bytes_sent = 0}], (S3#state.mig)#mig.alt_paths)
+    end).
+
+%% The client retires the ID of the path and leaves none for it: there is
+%% nothing to answer with, not even the retired one, until it gives another.
+a_pending_path_without_an_id_answers_once_it_has_one_test() ->
+    on_preferred(fun(Peer, Via, Sock, S1) ->
+        New = fun(N, S) ->
+            quic_connection:process_frame(
+                app, {new_connection_id, N, 2, <<N:64>>, crypto:strong_rand_bytes(16)}, S
+            )
+        end,
+        S2 = quic_connection:prune_retired_peer_cids(
+            [], [[{retire_connection_id, 0}, {retire_connection_id, 1}]], New(2, S1)
+        ),
+        _ = recv_all(Sock),
+        S3 = probe_via(2, 1200, Peer, Via, S2),
+        ?assertEqual([], recv_all(Sock)),
+        _ = probe_via(3, 1200, Peer, Via, New(3, S3)),
+        ?assertMatch([_], [D || <<_, 3:64, _/binary>> = D <- recv_all(Sock)])
+    end).
+
+%% A client that gave one spare ID and moves to the preferred address: Fun
+%% gets its address, the server's socket there, and the state with that path
+%% being validated and its challenge received.
+on_preferred(Fun) ->
+    with_peer(fun(Peer, Sock) ->
+        {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
+        S0 = with_spare_cid((state())#state{remote_addr = Peer}),
+        S1 = quic_connection:server_recv_pass([packet(1, ping, 1200, S0)], Peer, Via, S0),
+        ?assertMatch(#path_state{via = Via, dcid = <<1:64>>}, pending(S1)),
+        _ = recv_all(Sock),
+        Fun(Peer, Via, Sock, S1),
+        gen_udp:close(Via)
+    end).
+
+probe_via(PN, Size, Peer, Via, S) ->
+    Packet = packet(PN, {path_challenge, <<PN:64>>}, Size, S),
+    quic_connection:server_recv_pass([Packet], Peer, Via, S).
+
 reply_frames(Packet, #state{dcid = DCID, app_keys = {_, ServerKeys}}) ->
     #crypto_keys{key = Key, iv = IV, hp = HP, cipher = Cipher} = ServerKeys,
     Len = 1 + byte_size(DCID),
