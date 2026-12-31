@@ -16645,9 +16645,16 @@ bind_path_cid(PathRef, #state{cid_pool_state = Pool, dcid = CurrentDCID} = State
 path_dcid(#path_state{dcid = DCID}, _State) when DCID =/= undefined -> DCID;
 path_dcid(_PathState, #state{dcid = DCID}) -> DCID.
 
-%% The CID bound to the path towards Addr: a response on a path being
-%% validated must not carry the CID of another path (RFC 9000 Section 9.5).
-addr_dcid(
+%% The CID of the path towards Addr: a response on a path being validated must
+%% not carry the CID of another path (RFC 9000 Section 9.5). The path in use
+%% has the one in use, whatever an earlier probe of that address was given.
+addr_dcid(Addr, Via, State) ->
+    case on_path(Addr, Via, State) of
+        true -> State#state.dcid;
+        false -> other_path_dcid(Addr, Via, State)
+    end.
+
+other_path_dcid(
     Addr, Via, #state{mig = #mig{alt_paths = Paths, pending_peer_validation = Pending}} = State
 ) ->
     case
@@ -16865,12 +16872,13 @@ answer_probe_on_new_path(Addr, Datas, #state{current_packet_via = Via} = State0)
         case
             [
                 P
-             || #path_state{remote_addr = A, via = V} = P <- alt_paths(State0),
-                {A, V} =:= {Addr, Via}
+             || #path_state{dcid = DCID0} = P <- alt_paths(State0),
+                is_path(Addr, Via, P),
+                has_usable_cid(DCID0, State0)
             ]
         of
-            [#path_state{dcid = D, dcid_seq = Q} | _] when D =/= undefined -> {State0, D, Q};
-            _ -> probe_cid_for(Addr, Via, State0)
+            [#path_state{dcid = D, dcid_seq = Q} | _] -> {State0, D, Q};
+            [] -> probe_cid_for(Addr, Via, State0)
         end,
     answer_probe_on_new_path(Addr, Via, Datas, State, DCID, Seq).
 

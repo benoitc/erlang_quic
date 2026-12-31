@@ -207,6 +207,53 @@ client_moves(Given, Late, Under) ->
     ?assertEqual({Preferred, Under}, {C4#state.remote_addr, C4#state.dcid}),
     ?assertNot(lists:member(Under, retired(C4))).
 
+%% The client retired the ID of an address it had probed and gave no spare,
+%% then probes from there again. As from a new address, it is answered under
+%% the ID in use if it still sends to the same one of ours (Section 9.5).
+a_probed_address_without_its_id_is_answered_test() ->
+    with_socket(fun(Addr, Sock) ->
+        #state{mig = Mig} = S0 = server(2, 1),
+        Probed = #path_state{
+            remote_addr = Addr,
+            status = validating,
+            dcid = <<"spare-c1">>,
+            dcid_seq = 1,
+            bytes_received = 1200
+        },
+        S1 = all_retired(acknowledged, S0#state{mig = Mig#mig{alt_paths = [Probed]}}),
+        Probe = fun(PassDCID) ->
+            Mig1 = S1#state.mig,
+            quic_connection:answer_probe_on_new_path(Addr, [<<9:64>>], S1#state{
+                mig = Mig1#mig{peer_dcid = <<"own-cid0">>, pass_dcid = PassDCID},
+                current_packet_source = Addr
+            })
+        end,
+        S2 = Probe(<<"own-cid0">>),
+        ?assertMatch([<<_, "spare-c2", _/binary>>], received(Sock)),
+        ?assertMatch(
+            [#path_state{dcid = <<"spare-c2">>, bytes_received = 1200}],
+            quic_connection_test_support:alt_paths(S2)
+        ),
+        _ = Probe(<<"own-cid1">>),
+        ?assertEqual([], received(Sock))
+    end).
+
+%% A client that migrated twice still has an entry for the server's address
+%% from the first time, with an ID it gave up. It answers a challenge there
+%% under the ID in use.
+the_path_in_use_is_answered_under_the_id_in_use_test() ->
+    with_socket(fun(Addr, Sock) ->
+        C0 = quic_connection_test_support:client_with_preferred_address(true),
+        C1 = C0#state{remote_addr = Addr, cc_state = quic_cc:new(#{})},
+        #state{mig = Mig, dcid = Used} = C1,
+        Earlier = #path_state{remote_addr = Addr, status = validating, dcid = <<"given-up">>},
+        _ = quic_connection:send_path_response_to_addr(
+            Addr, [<<9:64>>], C1#state{mig = Mig#mig{alt_paths = [Earlier]}}
+        ),
+        Size = byte_size(Used),
+        ?assertMatch([<<_, Used:Size/binary, _/binary>>], received(Sock))
+    end).
+
 %% With nothing to replace it, the path is silent until the client gives
 %% another.
 no_packet_under_a_retired_id_test() ->
