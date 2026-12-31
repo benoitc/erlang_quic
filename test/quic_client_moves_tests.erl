@@ -54,6 +54,16 @@ a_retired_id_does_not_come_back_with_a_probed_path_test() ->
         [{{{127, 0, 0, 1}, 40009}, {{127, 0, 0, 1}, 40009}}, {?OTHER_IP, ?FIRST}]
     ).
 
+%% The same for a client that moves again during the handshake, before any
+%% of its addresses was validated.
+a_retired_id_does_not_come_back_in_the_handshake_test() ->
+    #state{mig = Mig} = S1 = move(?OTHER_IP, server(3, 1)),
+    ?assertEqual(<<"spare-c1">>, S1#state.dcid),
+    S2 = new_id(2, 1, S1#state{mig = Mig#mig{validated_addr = none}}),
+    ?assertEqual([<<"peer-cid">>], retired(S2)),
+    S3 = quic_connection:forget_peer_validation(S2),
+    ?assertNot(lists:member(S3#state.dcid, retired(S3))).
+
 %% With nothing to replace it, the path is silent until the client gives
 %% another.
 no_packet_under_a_retired_id_test() ->

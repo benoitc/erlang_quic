@@ -18089,7 +18089,9 @@ abandon_peer_validation(#state{mig = Mig} = State) ->
 %% state it had; keep_left_path/2 follows once the peer has moved.
 forget_peer_validation(#state{mig = Mig} = State) ->
     State#state{
-        dcid = validated_dcid(Mig, State#state.dcid),
+        dcid = quic_cid:dcid_to_go_back_to(
+            State#state.cid_pool_state, validated_dcid(Mig, State#state.dcid), State#state.dcid
+        ),
         mig = Mig#mig{
             held = [],
             pending_peer_validation = undefined,
