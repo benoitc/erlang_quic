@@ -2,6 +2,33 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+- Erlang distribution now frames handshake messages on stream 0 with a
+  16-bit length prefix, matching `docs/QUIC_DIST.md` and OTP's `{packet, 2}`
+  handshake mode. Nodes on this version and earlier ones cannot connect to
+  each other; upgrade cluster nodes together.
+- A server advertising a preferred address now allows up to six peer
+  connection IDs by default instead of two, unless
+  `active_connection_id_limit` is set (RFC 9000 Section 18.2).
+
+### Fixed
+- Back-to-back Erlang distribution handshake messages on stream 0 could
+  coalesce into a single read and make `net_kernel:connect_node/1` fail
+  intermittently. `priv/bin/quic_call.sh` now sends OTP logs to stderr
+  instead of stdout.
+- A server with a long certificate chain now splits Handshake CRYPTO data
+  to fit the remaining three-times limit of an unvalidated address (RFC 9000
+  Section 8.1), so handshakes where the client's port changes complete
+  instead of timing out.
+- A client probing a server's preferred address from many ports could run
+  out of peer connection IDs or be followed several packets late. Probes
+  from other ports at the same IP under the same server connection ID now
+  reuse that path's peer connection ID (RFC 9000 Section 9.5), idle probed
+  paths are evicted when peer connection IDs are exhausted, and the server
+  remembers that the preferred address was probed (RFC 9000 Section 9.6.2).
+
 ## [3.6.2] - 2027-01-01
 
 ### Fixed
