@@ -84,6 +84,52 @@ max_connections_test_() ->
     end).
 
 %%====================================================================
+%% Handshake framing and ALPN
+%%====================================================================
+
+handshake_framing_alpn_test_() ->
+    with_pki(fun(Pki) ->
+        Base = file_creds(Pki),
+        Both = [<<"erlang-dist-2">>, <<"erlang-dist">>],
+        V2Only = [<<"erlang-dist-2">>],
+        [
+            {"default mode advertises v2 then legacy",
+                ?_assertEqual({ok, Both}, listener_opt(Base, alpn))},
+            {"framed advertises v2 then legacy",
+                ?_assertEqual(
+                    {ok, Both}, listener_opt(Base ++ [{handshake_framing, framed}], alpn)
+                )},
+            {"legacy_compat advertises v2 then legacy",
+                ?_assertEqual(
+                    {ok, Both},
+                    listener_opt(Base ++ [{handshake_framing, legacy_compat}], alpn)
+                )},
+            {"strict advertises v2 only",
+                ?_assertEqual(
+                    {ok, V2Only}, listener_opt(Base ++ [{handshake_framing, strict}], alpn)
+                )},
+            {"-quic_dist_handshake_framing strict overrides env",
+                ?_assertEqual(
+                    {ok, V2Only},
+                    listener_opt(
+                        Base ++ [{handshake_framing, legacy_compat}],
+                        ["-quic_dist_handshake_framing", "strict"],
+                        alpn
+                    )
+                )},
+            {"-quic_dist handshake_framing strict overrides env",
+                ?_assertEqual(
+                    {ok, V2Only},
+                    listener_opt(
+                        Base ++ [{handshake_framing, framed}],
+                        ["-quic_dist", "handshake_framing", "strict"],
+                        alpn
+                    )
+                )}
+        ]
+    end).
+
+%%====================================================================
 %% Listen address
 %%====================================================================
 
@@ -144,7 +190,12 @@ bad_app_env_test_() ->
                 {"external_psk unknown mode", external_psk,
                     Base ++ [{external_psk, {<<"id">>, <<"secret">>, [bogus]}}]},
                 {"max_connections zero", max_connections, Base ++ [{max_connections, 0}]},
-                {"max_connections atom", max_connections, Base ++ [{max_connections, foo}]}
+                {"max_connections atom", max_connections, Base ++ [{max_connections, foo}]},
+                {"handshake_framing atom", handshake_framing, Base ++ [{handshake_framing, bogus}]},
+                {"handshake_framing boolean", handshake_framing,
+                    Base ++ [{handshake_framing, true}]},
+                {"handshake_framing binary", handshake_framing,
+                    Base ++ [{handshake_framing, <<"framed">>}]}
             ]
         ] ++
             [
@@ -198,7 +249,26 @@ bad_boot_flag_test_() ->
                 {"-quic_dist auth_callback", auth_callback, [
                     "-quic_dist", "auth_callback", "nocolon"
                 ]},
-                {"-quic_dist psk_callback", psk_callback, ["-quic_dist", "psk_callback", "m:f:g"]}
+                {"-quic_dist psk_callback", psk_callback, ["-quic_dist", "psk_callback", "m:f:g"]},
+                {"-quic_dist_handshake_framing value", handshake_framing, [
+                    "-quic_dist_handshake_framing", "bogus"
+                ]},
+                {"-quic_dist_handshake_framing repeated", quic_dist_handshake_framing, [
+                    "-quic_dist_handshake_framing",
+                    "framed",
+                    "-quic_dist_handshake_framing",
+                    "strict"
+                ]},
+                {"-quic_dist handshake_framing value", handshake_framing, [
+                    "-quic_dist", "handshake_framing", "bogus"
+                ]},
+                {"handshake_framing in both flag forms", handshake_framing, [
+                    "-quic_dist_handshake_framing",
+                    "framed",
+                    "-quic_dist",
+                    "handshake_framing",
+                    "strict"
+                ]}
             ]
         ]
     end).
@@ -211,6 +281,10 @@ good_settings_test_() ->
         [
             {"verify_peer as a string",
                 ?_assertMatch({ok, _}, listen(early, Base ++ [{verify, "verify_peer"}, CA]))},
+            {"handshake_framing as strings",
+                ?_assertMatch(
+                    {ok, _}, listen(early, Base ++ [{handshake_framing, "legacy_compat"}])
+                )},
             {"cacert as a list",
                 ?_assertMatch(
                     {ok, _},
@@ -283,6 +357,11 @@ setup_bad_config_test_() ->
                     {bad_config, {verify, bogus}},
                     setup_exit(Base ++ [{verify, bogus}])
                 )},
+            {"malformed handshake_framing",
+                ?_assertEqual(
+                    {bad_config, {handshake_framing, bogus}},
+                    setup_exit(Base ++ [{handshake_framing, bogus}])
+                )},
             {"well-formed settings get past the config",
                 ?_assertNotMatch({bad_config, _}, setup_exit(Base))}
         ]
@@ -345,7 +424,10 @@ server_cacerts(DistOpts) ->
 
 %% An option the supervised listener was started with.
 listener_opt(DistOpts, Key) ->
-    with_peer(supervised, DistOpts, [], fun(Peer) ->
+    listener_opt(DistOpts, [], Key).
+
+listener_opt(DistOpts, Args, Key) ->
+    with_peer(supervised, DistOpts, Args, fun(Peer) ->
         case call(Peer, quic_dist, listen, [cfgtest]) of
             {ok, _} ->
                 {ok, #{opts := Opts}} = call(Peer, quic, get_server_info, [?SERVER]),

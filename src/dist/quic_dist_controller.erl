@@ -206,20 +206,37 @@
     verify_host = false :: boolean(),
     %% The peer announced a name we did not know, and has not shown the
     %% cookie yet (quic_dist_auth:admit_name/1)
-    new_name = false :: boolean()
+    new_name = false :: boolean(),
+
+    %% Stream-0 handshake framing mode and resolved wire framing.
+    %% In `legacy_compat' on the server, `hs_framing' starts as `pending'
+    %% until `{connected, Info}' delivers the negotiated ALPN.
+    framing_mode = framed :: framed | legacy_compat | strict,
+    hs_framing = framed :: framed | legacy | pending,
+    alpn = undefined :: binary() | undefined,
+    %% True until the first handshake message has been read from stream 0;
+    %% used in `framed' mode to fail fast on an unframed <= 3.6.2 send_name.
+    hs_first_recv = true :: boolean()
 }).
 
 %%====================================================================
 %% API
 %%====================================================================
 
+-type controller_opts() :: #{
+    auth => undefined | {quic_dist:auth_callback(), timeout()},
+    verify_host => boolean(),
+    handshake_framing => framed | legacy_compat | strict,
+    alpn => binary() | undefined
+}.
+
 %% @doc Start a controller for a QUIC distribution connection.
 -spec start_link(Conn :: pid(), Role :: client | server) ->
     {ok, pid()} | {error, term()}.
 start_link(Conn, Role) ->
-    start_link(Conn, Role, undefined).
+    start_link(Conn, Role, #{}).
 
-%% @doc Start a controller, optionally gating it behind an auth handshake.
+%% @doc Start a controller with either an auth spec or an options map.
 %%
 %% With an auth spec the server-role controller stays in `init_state'
 %% until the QUIC handshake completes, runs the callback, and only then
@@ -227,9 +244,11 @@ start_link(Conn, Role) ->
 -spec start_link(
     Conn :: pid(),
     Role :: client | server,
-    Auth :: undefined | {quic_dist:auth_callback(), timeout()}
+    AuthOrOpts :: undefined | {quic_dist:auth_callback(), timeout()} | controller_opts()
 ) ->
     {ok, pid()} | {error, term()}.
+start_link(Conn, Role, Opts) when (Role =:= client orelse Role =:= server) andalso is_map(Opts) ->
+    gen_statem:start_link(?MODULE, {Conn, Role, Opts}, []);
 start_link(Conn, Role, Auth) ->
     start_link(Conn, Role, Auth, false).
 
@@ -243,7 +262,7 @@ start_link(Conn, Role, Auth) ->
 ) ->
     {ok, pid()} | {error, term()}.
 start_link(Conn, Role, Auth, VerifyHost) when Role =:= client; Role =:= server ->
-    gen_statem:start_link(?MODULE, {Conn, Role, Auth, VerifyHost}, []).
+    start_link(Conn, Role, #{auth => Auth, verify_host => VerifyHost}).
 
 %% @doc Hand QUIC events buffered by a previous owner to a controller.
 %%
@@ -470,12 +489,18 @@ callback_mode() ->
 %% which the connection still delivers to a process that has stopped
 %% reading. Swapping in `init/1' makes the setup process's drain final.
 %% The forward cannot reorder dist data: we open stream 0 after the swap.
-init({Conn, client, _Auth, _VerifyHost}) ->
+init({Conn, client, Opts}) when is_map(Opts) ->
+    FramingMode = maps:get(handshake_framing, Opts, framed),
+    Alpn = maps:get(alpn, Opts, undefined),
+    HsFraming = resolve_framing(FramingMode, Alpn),
     case quic:set_owner_sync(Conn, self()) of
         ok ->
             State = init_backpressure_config(#state{
                 conn = Conn,
-                role = client
+                role = client,
+                framing_mode = FramingMode,
+                hs_framing = HsFraming,
+                alpn = Alpn
             }),
             {ok, init_state, State};
         {error, Reason} ->
@@ -488,14 +513,33 @@ init({Conn, client, _Auth, _VerifyHost}) ->
 %% Initialize for server role. The listener installs us as the connection
 %% owner before it hands the connection its first packet, so there is
 %% nothing to take over here.
-init({Conn, server, Auth, VerifyHost}) ->
+init({Conn, server, Opts}) when is_map(Opts) ->
+    Auth = maps:get(auth, Opts, undefined),
+    VerifyHost = maps:get(verify_host, Opts, false),
+    FramingMode = maps:get(handshake_framing, Opts, framed),
+    Alpn = maps:get(alpn, Opts, undefined),
+    HsFraming = initial_server_framing(FramingMode, Alpn),
     State = init_backpressure_config(#state{
         conn = Conn,
         role = server,
         auth = Auth,
-        verify_host = VerifyHost
+        verify_host = VerifyHost,
+        framing_mode = FramingMode,
+        hs_framing = HsFraming,
+        alpn = Alpn
     }),
     {ok, init_state, State}.
+
+%% @private
+initial_server_framing(legacy_compat, undefined) -> pending;
+initial_server_framing(Mode, Alpn) -> resolve_framing(Mode, Alpn).
+
+%% @private
+%% Only `legacy_compat' negotiating the legacy `erlang-dist' ALPN uses
+%% unframed stream 0; `framed' and `strict' (and `erlang-dist-2' in any
+%% mode) always use `{packet, 2}' framing.
+resolve_framing(legacy_compat, ?QUIC_DIST_ALPN) -> legacy;
+resolve_framing(_Mode, _Alpn) -> framed.
 
 %% @private
 %% Initialize backpressure configuration from application environment.
@@ -599,9 +643,18 @@ init_state(enter, _OldState, #state{role = server} = State) ->
         {error, Reason} ->
             {stop, {stream_setup_failed, Reason}}
     end;
-%% Without an auth callback the connection is admitted straight away. We
-%% do not wait for `{connected, _}': the control stream is stream 0,
-%% opened by the client.
+%% Without an auth callback in `legacy_compat' mode we still wait for
+%% `{connected, Info}' to learn the negotiated ALPN before reading or
+%% writing stream 0; early dist_util send/recv calls are postponed.
+init_state(
+    state_timeout,
+    proceed_to_handshaking,
+    #state{auth = undefined, hs_framing = pending} = State
+) ->
+    {keep_state, State};
+%% Without an auth callback (and framing already resolved) the connection
+%% is admitted straight away. We do not wait for `{connected, _}': the
+%% control stream is stream 0, opened by the client.
 init_state(state_timeout, proceed_to_handshaking, #state{auth = undefined} = State) ->
     {next_state, handshaking, State};
 %% With one, hold here until the QUIC handshake completes and the
@@ -616,21 +669,28 @@ init_state(state_timeout, auth_timeout, #state{conn = Conn} = State) ->
         ?QUIC_LOG_META
     ),
     {stop, normal, State};
-%% Handshake complete. With auth pending this is the gate; otherwise we
-%% have already moved on and this is a late duplicate.
+%% Handshake complete. With auth pending this is the gate; resolve
+%% stream-0 framing from the negotiated ALPN before entering handshaking.
 init_state(
     info,
-    {quic, Conn, {connected, _Info}},
-    #state{conn = Conn, auth = {Callback, Timeout}} = State
+    {quic, Conn, {connected, Info}},
+    #state{conn = Conn, auth = {Callback, Timeout}, framing_mode = Mode} = State
 ) ->
+    Alpn = maps:get(alpn, Info, State#state.alpn),
+    HsFraming = resolve_framing(Mode, Alpn),
     case quic_dist_auth:run(Callback, Conn, server, Timeout) of
-        {ok, Info} ->
+        {ok, AuthInfo} ->
             %% Only now: notify_acceptor/1 starts the dist_util worker,
             %% whose f_send/f_recv are calls into this process. Notifying
             %% before the callback returns would deadlock them against it.
             quic_dist:notify_acceptor(self()),
-            AuthNode = quic_dist_auth:authenticated_node(Info),
-            {next_state, handshaking, State#state{auth = undefined, auth_node = AuthNode}};
+            AuthNode = quic_dist_auth:authenticated_node(AuthInfo),
+            {next_state, handshaking, State#state{
+                auth = undefined,
+                auth_node = AuthNode,
+                alpn = Alpn,
+                hs_framing = HsFraming
+            }};
         {error, Reason} ->
             ?LOG_DEBUG(
                 #{what => dist_auth_refused, conn => Conn, reason => Reason},
@@ -640,8 +700,17 @@ init_state(
             %% peer is an outcome, not a crash.
             {stop, normal, State}
     end;
-init_state(info, {quic, Conn, {connected, _Info}}, #state{conn = Conn} = State) ->
-    {keep_state, State};
+init_state(
+    info,
+    {quic, Conn, {connected, Info}},
+    #state{conn = Conn, auth = undefined, hs_framing = pending, framing_mode = Mode} = State
+) ->
+    Alpn = maps:get(alpn, Info, State#state.alpn),
+    HsFraming = resolve_framing(Mode, Alpn),
+    {next_state, handshaking, State#state{alpn = Alpn, hs_framing = HsFraming}};
+init_state(info, {quic, Conn, {connected, Info}}, #state{conn = Conn} = State) ->
+    Alpn = maps:get(alpn, Info, State#state.alpn),
+    {keep_state, State#state{alpn = Alpn}};
 init_state(state_timeout, start_handshake, State) ->
     {next_state, handshaking, State};
 %% Dist handshake calls can arrive before we finish transitioning to
@@ -777,10 +846,29 @@ setup_streams(#state{role = server} = State) ->
 %% State: handshaking
 %%====================================================================
 
+handshaking(
+    enter,
+    _OldState,
+    #state{hs_framing = legacy, conn = Conn, role = Role, alpn = Alpn}
+) ->
+    ?LOG_WARNING(
+        #{
+            what => dist_legacy_handshake_framing,
+            conn => Conn,
+            role => Role,
+            alpn => Alpn
+        },
+        ?QUIC_LOG_META
+    ),
+    keep_state_and_data;
 handshaking(enter, _OldState, _State) ->
     keep_state_and_data;
-%% Handle tick during handshake - keep transport alive without writing
-%% raw 4-byte ticks onto the {packet, 2} framed control stream
+%% Handle tick during handshake: in legacy mode send the stream-0 <<0:32>>
+%% tick frame as <= 3.6.2 did; in framed mode keep transport alive via
+%% QUIC PING without writing raw 4-byte ticks onto the {packet, 2} stream.
+handshaking(cast, tick, #state{hs_framing = legacy} = State) ->
+    State1 = do_send_tick_frame(State),
+    {keep_state, State1};
 handshaking(cast, tick, #state{conn = Conn} = State) ->
     _ = quic:send_ping(Conn),
     {keep_state, State};
@@ -804,7 +892,9 @@ handshaking({call, From}, {recv, Length}, State) ->
             %% Queue the waiter
             Ref = make_ref(),
             Waiters = [{From, Ref, Length} | State1#state.recv_waiters],
-            {keep_state, State1#state{recv_waiters = Waiters}}
+            {keep_state, State1#state{recv_waiters = Waiters}};
+        {error, legacy_unframed_peer, State1} ->
+            reject_legacy_unframed_peer([{From, undefined, Length}], [], State1)
     end;
 %% Handshake complete notification with DHandle
 handshaking(info, {handshake_complete, Node, DHandle}, State0) ->
@@ -920,7 +1010,9 @@ connected({call, From}, {recv, Length}, State) ->
         {need_more, State1} ->
             Ref = make_ref(),
             Waiters = [{From, Ref, Length} | State1#state.recv_waiters],
-            {keep_state, State1#state{recv_waiters = Waiters}}
+            {keep_state, State1#state{recv_waiters = Waiters}};
+        {error, legacy_unframed_peer, State1} ->
+            reject_legacy_unframed_peer([{From, undefined, Length}], [], State1)
     end;
 %% Handle tick (from mf_tick callback)
 %% CRITICAL: Always send tick frame FIRST as the liveness signal.
@@ -1202,13 +1294,14 @@ handle_common_event(
     {keep_state, State#state{session_ticket = Ticket}};
 handle_common_event(
     info,
-    {quic, Conn, {connected, _Info}},
+    {quic, Conn, {connected, Info}},
     _StateName,
     #state{conn = Conn} = State
 ) ->
     %% Connection fully established - we may receive this after transitioning
-    %% to handshaking state, just acknowledge and continue
-    {keep_state, State};
+    %% to handshaking state; record negotiated ALPN if not yet set.
+    Alpn = maps:get(alpn, Info, State#state.alpn),
+    {keep_state, State#state{alpn = Alpn}};
 handle_common_event(
     info,
     {quic, Conn, {stream_opened, _StreamId}},
@@ -1250,6 +1343,9 @@ handle_common_event(
     {keep_state, State};
 %% Handle tick in any non-connected state (fallback)
 handle_common_event(cast, tick, connected, State) ->
+    State1 = do_send_tick_frame(State),
+    {keep_state, State1};
+handle_common_event(cast, tick, _StateName, #state{hs_framing = legacy} = State) ->
     State1 = do_send_tick_frame(State),
     {keep_state, State1};
 handle_common_event(cast, tick, _StateName, #state{conn = Conn} = State) ->
@@ -1397,17 +1493,19 @@ forward_pending_data(State) ->
 %%====================================================================
 
 %% @private
-%% Send a single handshake message on the control stream with a 2-byte
-%% big-endian length prefix, matching OTP's `{packet, 2}' framing during
-%% the distribution handshake so back-to-back sends (such as `send_status'
-%% followed immediately by `send_challenge') never coalesce into one read.
+%% Send a single handshake message on the control stream.
+%% In `framed' mode (default and `erlang-dist-2'), prefix with a 2-byte
+%% big-endian length matching OTP's `{packet, 2}' framing so back-to-back
+%% sends never coalesce into one read. In `legacy' mode (`legacy_compat'
+%% with `erlang-dist'), send raw bytes as <= 3.6.2 did.
 do_send_control(
     Data,
     #state{
         conn = Conn,
         control_stream = StreamId,
         send_cnt = SendCnt,
-        send_oct = SendOct
+        send_oct = SendOct,
+        hs_framing = framed
     } = State
 ) ->
     DataBin = iolist_to_binary(Data),
@@ -1428,6 +1526,29 @@ do_send_control(
                 Error ->
                     Error
             end
+    end;
+do_send_control(
+    Data,
+    #state{
+        conn = Conn,
+        control_stream = StreamId,
+        send_cnt = SendCnt,
+        send_oct = SendOct,
+        hs_framing = legacy
+    } = State
+) ->
+    DataBin = iolist_to_binary(Data),
+    Len = byte_size(DataBin),
+    case quic:send_data(Conn, StreamId, DataBin, false) of
+        ok ->
+            Now = erlang:monotonic_time(millisecond),
+            {ok, State#state{
+                send_cnt = SendCnt + 1,
+                last_send_time = Now,
+                send_oct = SendOct + Len
+            }};
+        Error ->
+            Error
     end.
 
 %% @private
@@ -1882,21 +2003,51 @@ deliver_complete_messages(DHandle, Buffer, Remaining, Deliver, Sid) ->
 
 %% @private
 %% Try to receive data from the control-stream buffer.
-%% When Length = 0 (OTP `dist_util' handshake reads), decode one 2-byte
-%% length-prefixed message (`{packet, 2}'). When Length > 0, return that
-%% many raw bytes.
-try_recv(0, #state{recv_buffer = <<0:16, Rest/binary>>} = State) ->
+%% When Length = 0 (OTP `dist_util' handshake reads):
+%%   - `framed' mode decodes one 2-byte length-prefixed message (`{packet, 2}')
+%%     and fails fast if the first stream-0 bytes are raw `$N'/`$n' from an
+%%     unframed <= 3.6.2 peer instead of stalling until `net_setuptime'.
+%%   - `legacy' mode returns all buffered bytes (stripping leading `<<0:32>>'
+%%     handshaking ticks), matching <= 3.6.2.
+%% When Length > 0, return that many raw bytes.
+try_recv(
+    0,
+    #state{hs_framing = legacy, recv_buffer = <<0:32/big-unsigned, Rest/binary>>} = State
+) ->
+    try_recv(0, State#state{recv_buffer = Rest});
+try_recv(0, #state{hs_framing = legacy, recv_buffer = <<>>} = State) ->
+    {need_more, State};
+try_recv(0, #state{hs_framing = legacy, recv_buffer = Buffer} = State) ->
+    {ok, Buffer, State#state{recv_buffer = <<>>, hs_first_recv = false}};
+try_recv(0, #state{hs_framing = framed, recv_buffer = <<0:16, Rest/binary>>} = State) ->
     %% Ignore empty keep-alive frames at a message boundary.
     try_recv(0, State#state{recv_buffer = Rest});
-try_recv(0, #state{recv_buffer = <<Len:16/big-unsigned, Data:Len/binary, Rest/binary>>} = State) ->
-    {ok, Data, State#state{recv_buffer = Rest}};
-try_recv(0, State) ->
+try_recv(
+    0,
+    #state{
+        hs_framing = framed,
+        recv_buffer = <<Len:16/big-unsigned, Data:Len/binary, Rest/binary>>
+    } = State
+) ->
+    {ok, Data, State#state{recv_buffer = Rest, hs_first_recv = false}};
+try_recv(
+    0,
+    #state{
+        hs_framing = framed,
+        hs_first_recv = true,
+        recv_buffer = <<Tag, _Second, _/binary>>
+    } = State
+) when Tag =:= $N; Tag =:= $n ->
+    %% Raw $N (0x4E) / $n (0x6E) implies a 16-bit length >= 19968, far above
+    %% the ~270-byte maximum OTP send_name: this is an unframed <= 3.6.2 peer.
+    {error, legacy_unframed_peer, State};
+try_recv(0, #state{hs_framing = framed} = State) ->
     {need_more, State};
 try_recv(Length, #state{recv_buffer = Buffer} = State) when
     Length > 0, byte_size(Buffer) >= Length
 ->
     <<Data:Length/binary, Rest/binary>> = Buffer,
-    {ok, Data, State#state{recv_buffer = Rest}};
+    {ok, Data, State#state{recv_buffer = Rest, hs_first_recv = false}};
 try_recv(_Length, State) ->
     {need_more, State}.
 
@@ -1934,6 +2085,13 @@ handle_control_data(
         end,
     handle_control_data(Rest, connected, State1);
 handle_control_data(
+    <<0:32/big-unsigned, Rest/binary>>,
+    StateName,
+    #state{hs_framing = legacy} = State
+) when StateName =/= connected ->
+    %% Legacy tick frame during handshake - just consume, don't respond
+    handle_control_data(Rest, StateName, State);
+handle_control_data(
     Data,
     StateName,
     #state{
@@ -1962,9 +2120,36 @@ handle_control_data(
                 recv_oct = RecvOct + byte_size(Data),
                 recv_waiters = []
             },
-            {State2, Actions} = satisfy_waiters(Waiters, State1, []),
-            {keep_state, State2, Actions}
+            case satisfy_waiters(Waiters, State1, []) of
+                {ok, State2, Actions} ->
+                    {keep_state, State2, Actions};
+                {stop_legacy_unframed, RemainingWaiters, State2, PriorActions} ->
+                    reject_legacy_unframed_peer(RemainingWaiters, PriorActions, State2)
+            end
     end.
+
+%% Fail fast when a framed peer receives an unframed <= 3.6.2 send_name.
+%% terminate/3 closes the QUIC connection so the peer fails fast too.
+reject_legacy_unframed_peer(
+    Waiters,
+    PriorActions,
+    #state{conn = Conn, alpn = Alpn} = State
+) ->
+    ?LOG_WARNING(
+        #{
+            what => dist_legacy_unframed_peer,
+            conn => Conn,
+            alpn => Alpn,
+            hint =>
+                <<"set {handshake_framing, legacy_compat} for rolling upgrade from <= 3.6.2">>
+        },
+        ?QUIC_LOG_META
+    ),
+    FailReplies = [
+        {reply, From, {error, legacy_unframed_peer}}
+     || {From, _Ref, _Len} <- Waiters
+    ],
+    {stop_and_reply, normal, PriorActions ++ FailReplies, State#state{recv_waiters = []}}.
 
 %% terminate/3 closes the connection.
 handshake_buffer_exceeded(#state{conn = Conn} = State) ->
@@ -2066,7 +2251,7 @@ buffer_stream_data(
 %% @private
 %% Try to satisfy waiting recv requests.
 satisfy_waiters([], State, Actions) ->
-    {State, lists:reverse(Actions)};
+    {ok, State, lists:reverse(Actions)};
 satisfy_waiters([{From, _Ref, Length} | Rest], State, Actions) ->
     case try_recv(Length, State) of
         {ok, Data, State1} ->
@@ -2075,7 +2260,10 @@ satisfy_waiters([{From, _Ref, Length} | Rest], State, Actions) ->
             satisfy_waiters(Rest, State1, [{reply, From, {ok, DataList}} | Actions]);
         {need_more, State1} ->
             %% Put waiter back
-            {State1#state{recv_waiters = [{From, _Ref, Length} | Rest]}, lists:reverse(Actions)}
+            {ok, State1#state{recv_waiters = [{From, _Ref, Length} | Rest]},
+                lists:reverse(Actions)};
+        {error, legacy_unframed_peer, State1} ->
+            {stop_legacy_unframed, [{From, _Ref, Length} | Rest], State1, lists:reverse(Actions)}
     end.
 
 %%====================================================================
