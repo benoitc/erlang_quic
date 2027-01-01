@@ -366,7 +366,7 @@ When no acceptor is available for an incoming stream, the stream is immediately 
 
 ### Message Framing
 
-During handshake (stream 0):
+During handshake (stream 0, `erlang-dist-2` or default `framed` mode):
 ```
 +--------+--------+------------------+
 | Length (16-bit) | Handshake Data   |
@@ -379,6 +379,11 @@ Post-handshake (data streams):
 |        Length (32-bit)            | Distribution Msg |
 +--------+--------+--------+--------+------------------+
 ```
+
+ALPN selects the stream-0 handshake framing mode: `erlang-dist-2` uses
+the 16-bit length prefix (`{packet, 2}`) and sends QUIC PING frames for
+handshaking ticks. See [Handshake Framing and Rolling Upgrades](#handshake-framing-and-rolling-upgrades)
+below for upgrading clusters from `<= 3.6.2`.
 
 ## Module Internals
 
@@ -525,22 +530,59 @@ with a PSK, since a PSK handshake carries no certificate.
 ### Boot Flags and Malformed Settings
 
 You can give `cert`, `key`, `cacert`, `verify`, `auth_callback`,
-`auth_handshake_timeout`, `register_with_epmd` and `psk_callback` on
-the command line, either one per flag or several pairs in one:
+`auth_handshake_timeout`, `register_with_epmd`, `psk_callback` and
+`handshake_framing` on the command line, either one per flag or several
+pairs in one:
 
 ```bash
 erl ... -quic_dist_verify verify_peer -quic_dist_cacert /path/to/ca.pem
 erl ... -quic_dist verify verify_peer cacert /path/to/ca.pem
+erl ... -quic_dist_handshake_framing legacy_compat
 ```
 
 A boot flag wins over the application environment. A setting given
 more than once, in either form, a `-quic_dist` key quic_dist does not
 know, and a malformed value (a `verify` other than `verify_peer` or
-`verify_none`, a callback that is not `Mod:Fun`, `{Mod, Fun}` or a fun
-of the right arity, a `cacert` that is not DER, a certificate without
-its key) all fail `listen` with `{error, {bad_config, Reason}}` and
-connection setup with exit reason `{bad_config, Reason}`, instead of
-falling back to a default.
+`verify_none`, a `handshake_framing` other than `framed`,
+`legacy_compat` or `strict`, a callback that is not `Mod:Fun`,
+`{Mod, Fun}` or a fun of the right arity, a `cacert` that is not DER,
+a certificate without its key) all fail `listen` with
+`{error, {bad_config, Reason}}` and connection setup with exit reason
+`{bad_config, Reason}`, instead of falling back to a default.
+
+### Handshake Framing and Rolling Upgrades
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `handshake_framing` | `framed` \| `legacy_compat` \| `strict` | `framed` | Controls ALPN advertisement and stream-0 handshake framing |
+
+- `framed` (default): offers and accepts `[<<"erlang-dist-2">>, <<"erlang-dist">>]`,
+  using 16-bit length-prefixed framing (`{packet, 2}`) and QUIC PING
+  handshaking ticks on both ALPNs. Stays compatible with 3.7.0 while
+  upgrading newer pairs to `erlang-dist-2`. If an unframed `<= 3.6.2`
+  peer connects and sends raw `$N`/`$n` bytes on stream 0, the
+  controller closes the connection immediately and logs
+  `dist_legacy_unframed_peer` instead of stalling until `net_setuptime`.
+- `legacy_compat`: offers and accepts `[<<"erlang-dist-2">>, <<"erlang-dist">>]`.
+  Connections that negotiate `erlang-dist-2` use `{packet, 2}` framing
+  and QUIC PING handshaking ticks; connections that fall back to
+  `erlang-dist` use the legacy unframed stream 0 and `<<0:32>>`
+  handshaking ticks in both directions and log
+  `dist_legacy_handshake_framing`.
+- `strict`: offers and accepts `[<<"erlang-dist-2">>]` only. Peers that
+  only support `erlang-dist` are rejected during TLS ALPN negotiation.
+
+To perform a zero-downtime rolling upgrade of a cluster running
+`<= 3.6.2`:
+
+1. Upgrade nodes one by one with `{handshake_framing, legacy_compat}`
+   (or `-quic_dist_handshake_framing legacy_compat`). Upgraded nodes
+   automatically negotiate `erlang-dist-2` with each other while
+   remaining interoperable with `<= 3.6.2` nodes over `erlang-dist`.
+2. Once every node is upgraded and `dist_legacy_handshake_framing`
+   warnings stop appearing, remove `legacy_compat` (returning to the
+   default `framed` mode) or set `{handshake_framing, strict}` to lock
+   the cluster to `erlang-dist-2`.
 
 ### Discovery Settings
 
@@ -752,7 +794,7 @@ logger:set_module_level(quic_dist_controller, debug).
    Without `verify_peer`, or an `auth_callback` that names the node, a node accepts at most 100,000 unknown node names from peers that never show the cookie. OTP makes an atom of each before it checks the cookie, and atoms are never freed. Past that, a node it has never seen, or one that asks for a dynamic name, is refused until a restart, and the log says `dist_unknown_names_refused`.
 2. **Certificate management**: Use short-lived certificates with auto-renewal
 3. **Distribution cookie**: The Erlang distribution cookie is still used for application-level authentication
-4. **ALPN**: Connections use `erlang-dist` ALPN to prevent protocol confusion
+4. **ALPN**: Connections use `erlang-dist-2` (with `erlang-dist` fallback unless `handshake_framing` is `strict`) to prevent protocol confusion
 
 ## Performance Tuning
 
