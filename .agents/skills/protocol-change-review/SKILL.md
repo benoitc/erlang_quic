@@ -51,7 +51,8 @@ touches plus handshake, transfer and http3), and for distribution changes the
    revision: setting ids, frame types and error codes are what drifts between
    revisions.
 3. Check for errata on https://www.rfc-editor.org/errata/rfcNNNN.
-4. Write the version and the date checked in the PR description.
+4. Record the version and the date checked in the review report (hand-off or
+   review comment, not the PR description).
 5. If the latest text disagrees with the code, fix it in the change or say in
    the PR that it is out of scope, and add it under "Pending updates" in
    AGENTS.md. Moving to a new version follows "Keeping the specifications
@@ -95,7 +96,9 @@ description. Authentication and key handling stay security issues. See
 
 ## Report
 
-One block per commit, in the PR description or the hand-off:
+One block per commit, in the hand-off or a review comment (keep PR
+descriptions short and conversational — never paste this report into a PR
+description):
 
 ```
 <sha> <subject>

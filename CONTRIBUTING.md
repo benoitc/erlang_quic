@@ -18,9 +18,11 @@ them.
   the options you set, the peer implementation, a minimal reproduction, what
   you got and what you expected. A packet capture with a key log
   (`SSLKEYLOGFILE`) helps most.
-- A pull request says what was wrong and why it matters, the fix in a few
-  lines, and any breaking change. Link the issue. Don't walk through the diff
-  file by file; the reviewer reads the code.
+- Keep pull request descriptions short, concise and conversational: say what
+  problem is solved, what was done in a few plain sentences, and any breaking
+  change. Link the issue. Do not walk through the diff, list changed files, or
+  paste test results, CI output, or review checklists into the PR description;
+  the diff and CI already show those.
 - A fix comes with a test that fails without it.
 
 AI tools are fine to use. Before you open anything, you must have read the
@@ -179,7 +181,11 @@ Write the commit subject in the imperative, describing what the code now does ra
 
 A change to protocol code passes the three checks in [AGENTS.md](https://github.com/benoitc/erlang_quic/blob/main/AGENTS.md#first-principle-compliance-latest-spec-safety) before it is opened: compliance with the spec section, the spec being the current one, and safety against a hostile peer.
 
-Say what the change is for and how it works. Skip the test inventory: CI reports that. If the change touches the public API, show it in a short code block.
+Keep the description short, concise and conversational: say what problem is
+solved, what was done, and any breaking change. Do not walk through the diff,
+list changed files, or paste test/CI results or review checklists — the diff
+and CI already show them. If the change touches the public API, show it in a
+short code block.
 
 Sync a branch that has fallen behind by merging `main` into it, not by rebasing.
 
