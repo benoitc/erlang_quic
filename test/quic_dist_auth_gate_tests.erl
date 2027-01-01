@@ -480,8 +480,74 @@ control_stream_over_bound_stops_test() ->
 control_stream_under_bound_is_read_test() ->
     {Conn, Ctrl} = handshaking_controller(),
     Data = filler(1000),
-    Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_CONTROL_STREAM, Data, false}},
+    Framed = <<(byte_size(Data)):16/big-unsigned, Data/binary>>,
+    Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_CONTROL_STREAM, Framed, false}},
     ?assertEqual({ok, binary_to_list(Data)}, quic_dist_controller:recv(Ctrl, 0, 1000)),
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
+%% Back-to-back handshake messages (such as dist_util's send_status("sok")
+%% followed immediately by send_challenge) arriving in a single STREAM frame
+%% must be delivered one message per recv(Ctrl, 0, ...) call.
+control_stream_coalesced_handshake_messages_test() ->
+    {Conn, Ctrl} = handshaking_controller(),
+    Status = <<"sok">>,
+    Challenge = <<$N, 0:64, 42:32, 1:32, 6:16, "a@host">>,
+    Coalesced = <<
+        (byte_size(Status)):16/big-unsigned,
+        Status/binary,
+        (byte_size(Challenge)):16/big-unsigned,
+        Challenge/binary
+    >>,
+    Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_CONTROL_STREAM, Coalesced, false}},
+    ?assertEqual({ok, binary_to_list(Status)}, quic_dist_controller:recv(Ctrl, 0, 1000)),
+    ?assertEqual({ok, binary_to_list(Challenge)}, quic_dist_controller:recv(Ctrl, 0, 1000)),
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
+%% A handshake message split across two STREAM frames waits until all of it
+%% has arrived, and a chunk starting with four zero bytes inside a payload
+%% is not stripped as a tick frame.
+control_stream_split_handshake_message_test() ->
+    {Conn, Ctrl} = handshaking_controller(),
+    Msg = <<$N, 0:64, 7:32, 1:32, 6:16, "a@host">>,
+    Framed = <<(byte_size(Msg)):16/big-unsigned, Msg/binary>>,
+    <<Part1:3/binary, Part2/binary>> = Framed,
+    Parent = self(),
+    Reader = spawn(fun() ->
+        Parent ! {recv_res, quic_dist_controller:recv(Ctrl, 0, 1000)}
+    end),
+    Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_CONTROL_STREAM, Part1, false}},
+    receive
+        {recv_res, Early} -> ?assertEqual(unexpected_early_read, Early)
+    after 50 ->
+        ok
+    end,
+    Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_CONTROL_STREAM, Part2, false}},
+    receive
+        {recv_res, Res} -> ?assertEqual({ok, binary_to_list(Msg)}, Res)
+    after 1000 ->
+        ?assert(false)
+    end,
+    _ = Reader,
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
+control_stream_send_frames_with_2_byte_length_test() ->
+    Conn = fake_conn(self()),
+    {ok, Ctrl} = start_server_controller(Conn, undefined),
+    handshaking = wait_for_state(Ctrl, handshaking, 40),
+    ?assertEqual(ok, quic_dist_controller:send(Ctrl, "sok")),
+    receive
+        {conn_call, {send_data, ?QUIC_DIST_CONTROL_STREAM, Wire, false}} ->
+            ?assertEqual(<<3:16/big-unsigned, "sok">>, Wire)
+    after 1000 ->
+        ?assert(false)
+    end,
+    ?assertEqual(
+        {error, message_too_large},
+        quic_dist_controller:send(Ctrl, binary:copy(<<$a>>, 70000))
+    ),
     gen_statem:stop(Ctrl),
     Conn ! stop.
 

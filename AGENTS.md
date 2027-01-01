@@ -93,9 +93,12 @@ change. Docs and CHANGELOG entries go in the same pull request.
 - Every bug fix and feature has a test. Show it failing on main.
 - Never relax a limit or a check to make a peer pass; exclude the legitimate
   case precisely.
-- Descriptions state what was wrong, the fix in a few lines, and breaking
-  changes. Reference issues with `Fixes #N`. No test plan, no file-by-file
-  walkthrough.
+- Keep descriptions short, concise and conversational: say what problem is
+  solved, what was done in a few plain sentences, and any breaking change.
+  Reference issues with `Fixes #N`. Do not walk through the diff, list changed
+  files, or paste test plans, test/CI results, or protocol-change-review blocks
+  into the PR description — put review reports in the hand-off or a review
+  comment instead.
 - No `Co-Authored-By`, "Generated with" or similar trailers, in commits or
   pull requests.
 - CHANGELOG: plain English, what was wrong and what it means for the user,

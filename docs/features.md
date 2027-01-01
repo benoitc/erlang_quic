@@ -432,7 +432,8 @@ ok = quic:set_stream_reliable_size(Conn, StreamId, byte_size(Header)).
 - `notify_peer_address` - The owner receives `{quic, Conn, {peer_address_changed, OldAddr, NewAddr}}` each time the address packets are sent to changes: a NAT rebinding, a migration, or the return to the old address when the new one does not validate (RFC 9000 Section 9.3; default: false). It comes before the stream data and datagrams that arrived with the move; an owner past `max_owner_queue` is told once it has caught up, of the latest address only. `NewAddr` may not be validated yet. `quic_h3:connect/3` and `quic_h3:start_server/3` take it too and pass on `{quic_h3, Conn, {peer_address_changed, OldAddr, NewAddr}}`
 - `stream_reset_final_size` - The owner's notice of a peer's reset is `{stream_reset, StreamId, ErrorCode, FinalSize}` instead of `{stream_reset, StreamId, ErrorCode}`, `FinalSize` being the RESET_STREAM or RESET_STREAM_AT final size (default: false). `quic_h3` sets it on the connections it owns
 - `active_connection_id_limit` - How many of the peer's connection IDs to hold,
-  counting the handshake CID (default: 2). Advertised to the peer and enforced
+  counting the handshake CID (default: 2, or 6 on a server that sets
+  `preferred_ipv4` or `preferred_ipv6`). Advertised to the peer and enforced
   on inbound NEW_CONNECTION_ID; exceeding it closes with
   CONNECTION_ID_LIMIT_ERROR
 - `alpn` - ALPN protocols list

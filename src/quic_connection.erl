@@ -65,6 +65,12 @@
 %% A PATH_RESPONSE and a PATH_CHALLENGE in an unpadded 1-RTT packet.
 -define(SHORT_PROBE_ANSWER_SIZE, 60).
 
+%% Minimum CRYPTO payload bytes to split out when the anti-amplification
+%% limit leaves less room than a full Handshake packet (RFC 9000 §8.1).
+%% Small enough that a single unpadded Handshake ACK (~45 B -> ~135 B
+%% budget) advances the flight, large enough to avoid tiny-packet churn.
+-define(MIN_CRYPTO_SPLIT_BYTES, 16).
+
 %% Paths a server keeps for addresses that probed it.
 -define(MAX_PROBED_PATHS, 4).
 
@@ -933,7 +939,7 @@ init({server, Opts}) ->
     %% work out how many more to issue. Its reset token travels in our
     %% transport parameters, not in a NEW_CONNECTION_ID frame.
     {CIDPool, PreferredAddress} = server_preferred_address(
-        Opts, quic_cid:new(SCID, maps:get(active_connection_id_limit, Opts, 2))
+        Opts, quic_cid:new(SCID, default_server_cid_limit(Opts))
     ),
 
     %% Initialize state
@@ -1114,6 +1120,20 @@ init_pmtu_state(Opts) ->
         pmtu_max_mtu => maps:get(pmtu_max_mtu, Opts, 1500)
     },
     quic_pmtu:new(PMTUOpts).
+
+%% RFC 9000 Section 18.2 sets 2 as the minimum. A server advertising a
+%% preferred address may see a client probe from several ports while
+%% holding up to ?MAX_PROBED_PATHS probed paths alongside the current and
+%% migrating paths, so allow ?MAX_PROBED_PATHS + 2 (6) peer CIDs by default
+%% unless the caller set active_connection_id_limit explicitly.
+default_server_cid_limit(#{active_connection_id_limit := Limit}) ->
+    Limit;
+default_server_cid_limit(#{preferred_ipv4 := V4}) when V4 =/= undefined ->
+    ?MAX_PROBED_PATHS + 2;
+default_server_cid_limit(#{preferred_ipv6 := V6}) when V6 =/= undefined ->
+    ?MAX_PROBED_PATHS + 2;
+default_server_cid_limit(_Opts) ->
+    2.
 
 %% The preferred_address transport parameter from the listener options
 %% (RFC 9000 Section 9.6). Its CID is sequence 1 (Section 5.1.1), so it is
@@ -4497,7 +4517,97 @@ send_handshake_packet(
     #state{cfg = #conn_cfg{role = client}, hs = #hs{initial_keys = InitialKeys}} = State
 ) when InitialKeys =/= undefined ->
     send_handshake_packet(Payload, Frames, discard_initial(State));
+send_handshake_packet(Payload, [{crypto, Offset, Data}] = Frames, State) when
+    byte_size(Data) > ?MIN_CRYPTO_SPLIT_BYTES
+->
+    case split_handshake_crypto_for_amp(Offset, Data, State) of
+        {split, Head, Tail} ->
+            HeadFrame = {crypto, Offset, Head},
+            TailFrame = {crypto, Offset + byte_size(Head), Tail},
+            State1 = send_handshake_packet_fit(
+                quic_frame:encode(HeadFrame), [HeadFrame], State
+            ),
+            case State1#state.close_reason of
+                undefined ->
+                    enqueue_hs(handshake, quic_frame:encode(TailFrame), [TailFrame], State1);
+                _ ->
+                    State1
+            end;
+        fit ->
+            send_handshake_packet_fit(Payload, Frames, State)
+    end;
 send_handshake_packet(Payload, Frames, State) ->
+    send_handshake_packet_fit(Payload, Frames, State).
+
+%% When an unvalidated server's anti-amplification budget (RFC 9000 §8.1)
+%% leaves less room than a queued or outgoing Handshake CRYPTO chunk,
+%% split out the prefix that fits so small Handshake packets from the
+%% client keep a long certificate chain moving instead of stalling.
+split_handshake_crypto_for_amp(
+    Offset,
+    Data,
+    #state{
+        dcid = DCID,
+        cfg = #conn_cfg{role = server, scid = SCID},
+        hs = #hs{pn_handshake = PNSpace, dgram = Dgram, pending_hs = Pending}
+    } = State
+) ->
+    case {amp_room(State), queue:is_empty(maps:get(handshake, Pending, queue:new()))} of
+        {Room, true} when is_integer(Room) ->
+            PNLen = send_pn_length(handshake, PNSpace#pn_space.next_pn, State),
+            DataLen = byte_size(Data),
+            OffLen = byte_size(quic_varint:encode(Offset)),
+            FrameLen = 1 + OffLen + byte_size(quic_varint:encode(DataLen)) + DataLen,
+            PaddedLen = max(4, FrameLen),
+            HeaderBase = 7 + byte_size(DCID) + byte_size(SCID),
+            FullSize =
+                HeaderBase + byte_size(quic_varint:encode(PaddedLen + PNLen + 16)) +
+                    PNLen + PaddedLen + 16,
+            FullCost = handshake_dgram_cost(FullSize, Dgram),
+            case FullCost =< Room of
+                true ->
+                    fit;
+                false ->
+                    FreeInOpen =
+                        case Dgram of
+                            {_, _, Size, true} when Size > 0, Size < 1200 -> 1200 - Size;
+                            _ -> 0
+                        end,
+                    PeerMax = maps:get(
+                        max_udp_payload_size,
+                        State#state.transport_params,
+                        ?DEFAULT_MAX_UDP_PAYLOAD_SIZE
+                    ),
+                    Avail = min(max(Room, FreeInOpen), min(PeerMax, ?DEFAULT_MAX_UDP_PAYLOAD_SIZE)),
+                    %% Worst-case overhead for a split chunk <= 1200 bytes
+                    %% (2-byte packet length varint, 2-byte CRYPTO length varint).
+                    Overhead = HeaderBase + 2 + PNLen + 16 + 1 + OffLen + 2,
+                    Take = min(DataLen - 1, Avail - Overhead),
+                    case Take >= ?MIN_CRYPTO_SPLIT_BYTES of
+                        true ->
+                            <<Head:Take/binary, Tail/binary>> = Data,
+                            {split, Head, Tail};
+                        false ->
+                            fit
+                    end
+            end;
+        _ ->
+            fit
+    end;
+split_handshake_crypto_for_amp(_Offset, _Data, _State) ->
+    fit.
+
+handshake_dgram_cost(Size, undefined) ->
+    Size;
+handshake_dgram_cost(New, {_, _, Size, Pad0}) when Size =:= 0; Size + New > 1200 ->
+    _ = Pad0,
+    New;
+handshake_dgram_cost(_New, {_, _, _Size, true}) ->
+    0;
+handshake_dgram_cost(New, {_, _, _Size, false}) ->
+    New.
+
+send_handshake_packet_fit(Payload, Frames, State) ->
     #state{
         dcid = DCID,
         version = Version,
@@ -6071,9 +6181,13 @@ decide_path(First, RemoteAddr, Via, SamePath, TotalSize, State0) ->
 %% to another address and came there first.
 probed_at(undefined, _State) ->
     true;
-probed_at(Via, #state{mig = #mig{pending_peer_validation = Pending, alt_paths = Paths}} = State) ->
+probed_at(
+    Via,
+    #state{mig = #mig{pending_peer_validation = Pending, alt_paths = Paths, homes = Homes}} = State
+) ->
     Via =:= current_via(State) orelse
-        lists:any(fun(P) -> P =/= undefined andalso P#path_state.via =:= Via end, [Pending | Paths]).
+        lists:any(fun(P) -> P =/= undefined andalso P#path_state.via =:= Via end, [Pending | Paths]) orelse
+        lists:any(fun({Home, _}) -> Home =:= Via end, maps:values(Homes)).
 
 %% A client sends to another CID of ours at each address of ours (RFC 9000
 %% Section 9.5). So a packet can have been sent to another one than it came to,
@@ -15782,20 +15896,24 @@ send_pending_hs_probe(
             Held = max(0, maps:get(Space, Bytes, 0) - iolist_size(Payload)),
             State1 = State#state{
                 hs = (State#state.hs)#hs{
-                    pending_hs = Pending#{Space => Rest},
+                    pending_hs = Pending#{Space => queue:new()},
                     pending_hs_bytes = Bytes#{Space => Held}
                 }
             },
             State2 = send_at_level(Space, Payload, Frames, State1),
-            {sent, keep_unsent_probe(Space, next_hs_pn(Space, State), State, State2)}
+            {sent, restore_pending_hs_probe(Space, next_hs_pn(Space, State), Rest, State, State2)}
     end.
 
 %% A refused probe from the queue was never sent, so nothing else would
 %% resend it: it goes back to the head of the queue (RFC 9000 Section 13.3).
-keep_unsent_probe(Space, PN, #state{hs = #hs{pending_hs = Pending, pending_hs_bytes = Bytes}}, S) ->
+%% When the probe sent a split prefix and queued the tail, keep that tail
+%% ahead of the untouched rest of the queue.
+restore_pending_hs_probe(
+    Space, PN, Rest, #state{hs = #hs{pending_hs = Pending, pending_hs_bytes = Bytes}}, S
+) ->
+    #state{hs = #hs{pending_hs = Pending1, pending_hs_bytes = Bytes1} = HS} = S,
     case next_hs_pn(Space, S) of
         PN ->
-            #state{hs = #hs{pending_hs = Pending1, pending_hs_bytes = Bytes1} = HS} = S,
             S#state{
                 hs = HS#hs{
                     pending_hs = Pending1#{Space => maps:get(Space, Pending)},
@@ -15803,7 +15921,12 @@ keep_unsent_probe(Space, PN, #state{hs = #hs{pending_hs = Pending, pending_hs_by
                 }
             };
         _ ->
-            S
+            Requeued = maps:get(Space, Pending1, queue:new()),
+            S#state{
+                hs = HS#hs{
+                    pending_hs = Pending1#{Space => queue:join(Requeued, Rest)}
+                }
+            }
     end.
 
 next_hs_pn(initial, #state{hs = #hs{pn_initial = #pn_space{next_pn = PN}}}) -> PN;
@@ -17057,12 +17180,52 @@ answer_probe_on_new_path(
                 has_usable_cid(DCID0, State0)
             ]
         of
-            [#path_state{dcid = D, dcid_seq = Q} | _] -> {ok, D, Q, State0};
-            [] -> path_cid_for(Addr, Via, false, State0)
+            [#path_state{dcid = D, dcid_seq = Q} | _] ->
+                {ok, D, Q, State0};
+            [] ->
+                path_cid_for(Addr, Via, same_ip_probed_on_via(Addr, Via, State0), State0)
         end,
     case Probed of
         {ok, DCID, Seq, State1} -> answer_probe_on_new_path(Addr, Via, Datas, State1, DCID, Seq);
-        none -> State0
+        none -> evict_oldest_probed_path(State0)
+    end.
+
+%% A probe from another port at the same IP carrying the same CID of ours as
+%% an earlier probe on the same local socket may continue using that path's
+%% peer CID (RFC 9000 Section 9.5), rather than consuming a fresh CID per port.
+same_ip_probed_on_via(
+    {IP, _Port}, Via, #state{mig = #mig{alt_paths = Paths, pass_dcid = Pass}}
+) when Pass =/= undefined ->
+    lists:any(
+        fun(#path_state{remote_addr = {A, _}, via = V, peer_dcid = U}) ->
+            A =:= IP andalso V =:= Via andalso U =:= Pass
+        end,
+        Paths
+    );
+same_ip_probed_on_via(_Addr, _Via, _State) ->
+    false.
+
+%% When a new probe or migration needs a peer CID and none is spare, drop
+%% the oldest non-failed probed path (never the path in use) and retire its
+%% CID so the peer can replenish the pool instead of waiting forever.
+evict_oldest_probed_path(#state{mig = #mig{alt_paths = Paths} = Mig} = State) ->
+    case
+        lists:partition(
+            fun(#path_state{remote_addr = A, via = V, dcid = D, status = St}) ->
+                St =/= failed andalso not on_path(A, V, State) andalso
+                    D =/= undefined andalso D =/= <<>>
+            end,
+            Paths
+        )
+    of
+        {[], _} ->
+            State;
+        {Probed, Keep} ->
+            {Newer, [Oldest]} = lists:split(length(Probed) - 1, Probed),
+            retire_abandoned_path_cid(
+                cancel_probe_timer(Oldest),
+                State#state{mig = Mig#mig{alt_paths = Newer ++ Keep}}
+            )
     end.
 
 answer_probe_on_new_path(Addr, Via, Datas, #state{mig = Mig} = State, DCID, Seq) ->
@@ -18106,7 +18269,7 @@ initiate_peer_path_validation(NewAddr, Via, IsNATRebinding, DataSize, State) ->
     {Probed, Others} = lists:partition(fun(P) -> is_path(NewAddr, Via, P) end, alt_paths(State)),
     case cid_to_follow_with(Probed, Others, NewAddr, Via, IsNATRebinding, State) of
         none ->
-            State;
+            evict_oldest_probed_path(State);
         {ok, DCID, Seq, State0} ->
             %% The entry of the new path goes first: it can share its CID with the
             %% path that is replaced, which is then the last to have it.

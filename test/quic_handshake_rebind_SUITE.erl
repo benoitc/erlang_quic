@@ -23,7 +23,8 @@
     the_challenge_comes_first_when_there_is_room/1,
     owner_is_told_before_the_handshake_ends/1,
     closes_when_no_address_validates/1,
-    a_lossy_handshake_leaves_time_to_validate/1
+    a_lossy_handshake_leaves_time_to_validate/1,
+    long_certificate_chain_completes_after_rebind/1
 ]).
 
 -define(CONNECT_MS, 15000).
@@ -39,7 +40,8 @@ all() ->
         the_challenge_comes_first_when_there_is_room,
         owner_is_told_before_the_handshake_ends,
         closes_when_no_address_validates,
-        a_lossy_handshake_leaves_time_to_validate
+        a_lossy_handshake_leaves_time_to_validate,
+        long_certificate_chain_completes_after_rebind
     ].
 
 init_per_suite(Config) ->
@@ -217,6 +219,25 @@ a_lossy_handshake_leaves_time_to_validate(_Config) ->
         echo_roundtrip(Conn),
         quic:close(Conn, normal)
     end).
+
+%% A server with a long certificate chain (> 4 KB) exceeds the 3x budget
+%% of one client Initial. Splitting queued Handshake CRYPTO to fit small
+%% Handshake packets from the new port lets the handshake complete instead
+%% of stalling.
+long_certificate_chain_completes_after_rebind(_Config) ->
+    {Cert, Key} = quic_test_echo_server:cert_and_key(),
+    Chain = lists:duplicate(8, Cert),
+    ?assert(byte_size(Cert) + lists:sum([byte_size(C) || C <- Chain]) > 5000),
+    {ok, #{port := Port} = Server} =
+        quic_test_echo_server:start(#{cert => Cert, key => Key, cert_chain => Chain}),
+    try
+        Conn = connect_through_bridge(Port, #{rebind_at => 2}),
+        connected_within(Conn, ?CONNECT_MS),
+        echo_roundtrip(Conn),
+        quic:close(Conn, normal)
+    after
+        quic_test_echo_server:stop(Server)
+    end.
 
 %%====================================================================
 %% Harness

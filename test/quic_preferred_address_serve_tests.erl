@@ -89,6 +89,28 @@ zero_length_cid_move_is_validated_test() ->
         )
     end).
 
+%% A server advertising a preferred address allows enough peer CIDs by
+%% default (?MAX_PROBED_PATHS + 2 = 6) for multi-port probing and migration,
+%% while a plain server keeps the RFC 9000 Section 18.2 default of 2 and an
+%% explicit active_connection_id_limit is respected.
+preferred_address_default_cid_limit_test() ->
+    ?assertEqual(2, quic_connection:default_server_cid_limit(#{})),
+    ?assertEqual(
+        6, quic_connection:default_server_cid_limit(#{preferred_ipv4 => {{127, 0, 0, 1}, 4444}})
+    ),
+    ?assertEqual(
+        6,
+        quic_connection:default_server_cid_limit(#{
+            preferred_ipv6 => {{0, 0, 0, 0, 0, 0, 0, 1}, 4444}
+        })
+    ),
+    ?assertEqual(
+        3,
+        quic_connection:default_server_cid_limit(#{
+            preferred_ipv4 => {{127, 0, 0, 1}, 4444}, active_connection_id_limit => 3
+        })
+    ).
+
 %% The client moves to the preferred address, which it sends to another ID of
 %% ours (Section 9.5).
 to_preferred(Pref, Peer, #state{mig = Mig} = S) ->
