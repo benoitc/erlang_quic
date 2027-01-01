@@ -145,6 +145,7 @@ ERL_ARGS=(
     -setcookie "$COOKIE"
     -hidden
     -kernel net_setuptime 10
+    -kernel logger '[{handler,default,logger_std_h,#{config=>#{type=>standard_error}}}]'
     -proto_dist quic
     -epmd_module quic_epmd
     -start_epmd false

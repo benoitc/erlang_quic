@@ -779,10 +779,11 @@ setup_streams(#state{role = server} = State) ->
 
 handshaking(enter, _OldState, _State) ->
     keep_state_and_data;
-%% Handle tick during handshake - send empty frame to keep connection alive
-handshaking(cast, tick, State) ->
-    State1 = do_send_tick_frame(State),
-    {keep_state, State1};
+%% Handle tick during handshake - keep transport alive without writing
+%% raw 4-byte ticks onto the {packet, 2} framed control stream
+handshaking(cast, tick, #state{conn = Conn} = State) ->
+    _ = quic:send_ping(Conn),
+    {keep_state, State};
 %% Handle send during handshake
 handshaking({call, From}, {send, Data}, State) ->
     case do_send_control(Data, State) of
@@ -1247,10 +1248,13 @@ handle_common_event(
         ?QUIC_LOG_META
     ),
     {keep_state, State};
-%% Handle tick in any state (fallback)
-handle_common_event(cast, tick, _StateName, State) ->
+%% Handle tick in any non-connected state (fallback)
+handle_common_event(cast, tick, connected, State) ->
     State1 = do_send_tick_frame(State),
     {keep_state, State1};
+handle_common_event(cast, tick, _StateName, #state{conn = Conn} = State) ->
+    _ = quic:send_ping(Conn),
+    {keep_state, State};
 %% Handle pending tick retry timer
 handle_common_event(info, pending_tick_retry, _StateName, State) ->
     State1 = State#state{pending_tick_timer = undefined},
@@ -1393,8 +1397,10 @@ forward_pending_data(State) ->
 %%====================================================================
 
 %% @private
-%% Send data on control stream (handshake messages).
-%% Note: No framing needed - dist_util handles its own protocol framing.
+%% Send a single handshake message on the control stream with a 2-byte
+%% big-endian length prefix, matching OTP's `{packet, 2}' framing during
+%% the distribution handshake so back-to-back sends (such as `send_status'
+%% followed immediately by `send_challenge') never coalesce into one read.
 do_send_control(
     Data,
     #state{
@@ -1406,17 +1412,22 @@ do_send_control(
 ) ->
     DataBin = iolist_to_binary(Data),
     Len = byte_size(DataBin),
-
-    case quic:send_data(Conn, StreamId, DataBin, false) of
-        ok ->
-            Now = erlang:monotonic_time(millisecond),
-            {ok, State#state{
-                send_cnt = SendCnt + 1,
-                last_send_time = Now,
-                send_oct = SendOct + Len
-            }};
-        Error ->
-            Error
+    case Len > 16#FFFF of
+        true ->
+            {error, message_too_large};
+        false ->
+            Framed = <<Len:16/big-unsigned, DataBin/binary>>,
+            case quic:send_data(Conn, StreamId, Framed, false) of
+                ok ->
+                    Now = erlang:monotonic_time(millisecond),
+                    {ok, State#state{
+                        send_cnt = SendCnt + 1,
+                        last_send_time = Now,
+                        send_oct = SendOct + Len + 2
+                    }};
+                Error ->
+                    Error
+            end
     end.
 
 %% @private
@@ -1870,15 +1881,20 @@ deliver_complete_messages(DHandle, Buffer, Remaining, Deliver, Sid) ->
 %%====================================================================
 
 %% @private
-%% Try to receive data from buffer.
-%% When Length = 0, return all available data (like gen_tcp:recv/3).
-try_recv(0, #state{recv_buffer = <<>>} = State) ->
-    %% No data available, need more
+%% Try to receive data from the control-stream buffer.
+%% When Length = 0 (OTP `dist_util' handshake reads), decode one 2-byte
+%% length-prefixed message (`{packet, 2}'). When Length > 0, return that
+%% many raw bytes.
+try_recv(0, #state{recv_buffer = <<0:16, Rest/binary>>} = State) ->
+    %% Ignore empty keep-alive frames at a message boundary.
+    try_recv(0, State#state{recv_buffer = Rest});
+try_recv(0, #state{recv_buffer = <<Len:16/big-unsigned, Data:Len/binary, Rest/binary>>} = State) ->
+    {ok, Data, State#state{recv_buffer = Rest}};
+try_recv(0, State) ->
     {need_more, State};
-try_recv(0, #state{recv_buffer = Buffer} = State) ->
-    %% Return all available data
-    {ok, Buffer, State#state{recv_buffer = <<>>}};
-try_recv(Length, #state{recv_buffer = Buffer} = State) when byte_size(Buffer) >= Length ->
+try_recv(Length, #state{recv_buffer = Buffer} = State) when
+    Length > 0, byte_size(Buffer) >= Length
+->
     <<Data:Length/binary, Rest/binary>> = Buffer,
     {ok, Data, State#state{recv_buffer = Rest}};
 try_recv(_Length, State) ->
@@ -1917,9 +1933,6 @@ handle_control_data(
                 State
         end,
     handle_control_data(Rest, connected, State1);
-handle_control_data(<<0:32/big-unsigned, Rest/binary>>, StateName, State) ->
-    %% Tick frame during handshake - just consume, don't respond
-    handle_control_data(Rest, StateName, State);
 handle_control_data(
     Data,
     StateName,
