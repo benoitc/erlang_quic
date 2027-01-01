@@ -43,19 +43,19 @@ validated_probe_leaves_no_timer_test() ->
     ?assert(is_reference(Ref)),
     S1 = quic_connection:handle_path_response(Data, S0),
     ?assertEqual([], timers(S1)),
-    ?assertEqual(none, probe_timeout(3 * quic_loss:base_pto(S1#state.loss_state) + 300)).
+    ?assertEqual(none, probe_timeout(Data, 3 * quic_loss:base_pto(S1#state.loss_state) + 300)).
 
 %% Closing the connection takes the probe timers with it.
 close_cancels_probe_timers_test() ->
     S0 = probing_client(),
+    [#path_state{challenge_data = Data}] = quic_connection_test_support:alt_paths(S0),
     S1 = quic_connection:initiate_close(normal, S0),
     ?assertMatch([_], quic_connection_test_support:alt_paths(S1)),
     ?assertEqual([], timers(S1)),
-    ?assertEqual(none, probe_timeout(3 * quic_loss:base_pto(S1#state.loss_state) + 300)).
+    ?assertEqual(none, probe_timeout(Data, 3 * quic_loss:base_pto(S1#state.loss_state) + 300)).
 
 %% A client probing the server's preferred address on a fast path.
 probing_client() ->
-    flush_probe_timeouts(),
     S0 = quic_connection_test_support:client_with_preferred_address(true),
     LS = lists:foldl(
         fun(_, L) -> quic_loss:update_rtt(L, 2, 0) end, S0#state.loss_state, lists:seq(1, 20)
@@ -70,16 +70,12 @@ timers(S) ->
      || #path_state{probe_timer = T} <- quic_connection_test_support:alt_paths(S), T =/= undefined
     ].
 
-probe_timeout(Wait) ->
+%% The timeout of this challenge: those of other tests' connections can reach
+%% the same process.
+probe_timeout(Data, Wait) ->
     receive
-        {path_probe_timeout, _, _} = M -> M
+        {path_probe_timeout, _, Data} = M -> M
     after Wait -> none
-    end.
-
-flush_probe_timeouts() ->
-    case probe_timeout(0) of
-        none -> ok;
-        _ -> flush_probe_timeouts()
     end.
 
 timeouts(0, S) ->

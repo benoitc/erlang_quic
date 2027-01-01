@@ -453,7 +453,9 @@
     %% Migration state machine (RFC 9000 Section 9)
     %% idle: no migration in progress
     %% validating_peer: server validating client's new address
-    migration_state = idle :: idle | validating_peer,
+    %% no_dcid: the server is back at the last validated address, and the
+    %% client left it no connection ID to send there with
+    migration_state = idle :: idle | validating_peer | no_dcid,
     %% Path being validated when client sends from new address
     pending_peer_validation :: #path_state{} | undefined,
     %% Old path validation for anti-spoofing defense (RFC 9000 Section 9.3.2)
@@ -461,10 +463,13 @@
     old_path_validation :: #path_state{} | undefined,
     %% The last challenge sent to an old path and when (monotonic ms)
     old_path_probe :: {integer(), #path_state{}} | undefined,
-    %% The last validated peer address, while sending to an unvalidated one
-    validated_addr :: {inet:ip_address(), inet:port_number()} | undefined,
+    %% The last validated peer address, while sending to an unvalidated one;
+    %% `none' when the peer moved before any address was validated
+    validated_addr :: {inet:ip_address(), inet:port_number()} | none | undefined,
     %% and the CID sent to it
     validated_dcid :: binary() | undefined,
+    %% and the one of ours it used there
+    validated_peer_dcid :: binary() | undefined,
     %% 1-RTT datagrams held back by the amplification limit, newest first,
     %% at most ?MAX_HELD_DATAGRAMS
     held = [] :: [binary()],
@@ -479,10 +484,14 @@
     %% the receive pass being handled
     peer_dcid :: binary() | undefined,
     pass_dcid :: binary() | undefined,
+    %% Server side: for each of our CIDs, the address of ours (`via' of a path)
+    %% the client uses it at, and how many newest packets in a row came to
+    %% another one, or `probe' when it was only probed with
+    homes = #{} :: #{binary() => {term(), non_neg_integer() | probe}},
     %% Bytes of the receive pass from a peer address on no path yet
     pass_rx = 0 :: non_neg_integer(),
     %% While the current path is on a preferred-address socket, the
-    %% listening socket and its sender, sent through again on return
+    %% listening socket and its sender
     main_sock :: {term(), term()} | undefined,
     %% Option notify_peer_address: the address the owner knows, while the
     %% notice of a newer one waits for it to catch up on its mailbox

@@ -6,6 +6,38 @@ Scope: `main` at `5963c736`. This plan gates the release that follows
 3.4.0. It updates the review of 2026-12-12 (`DOCS_REVIEW_2026-12-12.md`);
 the next review should update this file instead of starting over.
 
+## Update of 2026-12-31, for 3.6.2
+
+Scope: the `fix/address-changes` branch (#725), which follows RFC 9000 when a
+client changes address and includes #723. It adds no option. The rest of this
+page still holds.
+
+**Fixed with this release, docs only:**
+
+1. `docs/SERVER_GUIDE.md`: the option table had neither `socket_backend` nor
+   `reset_secret`, and the CHANGELOG of this release asks you to look at both.
+   It now also names the close reason `path_validation_failed`.
+2. `docs/DESIGN.md`, "Migration Process": when a move during the handshake is
+   challenged, and what happens when no address validates.
+3. `docs/features.md`: the gaps listed for 3.6.1 are closed. The page lists
+   what is not followed on purpose.
+4. `src/quic_connection.erl`: two comments still called the address tokens
+   signed. They are encrypted.
+
+**Can wait:**
+
+- `quic_connection` is 19,607 lines and 932 functions (18,951 lines before). The
+  code that follows a client's address is about 1,900 lines with one purpose
+  and its own state (`#mig{}`). It is the clearest candidate for a module of
+  its own. Primary problem: **module organisation**.
+- The handshake stalls listed under Known issues: the server could split its
+  CRYPTO data into packets that fit the room an address has left.
+
+**Specifications:** no RFC in the tables is newly obsoleted or updated, and
+every draft is at the revision the code follows.
+
+**Version: 3.6.2** (the maintainer's choice).
+
 ## Update of 2026-12-30, for the release after 3.6.0
 
 Scope: `main` at `36567006` with the `feature/notify-peer-address` branch.

@@ -372,7 +372,26 @@ stream_large_data_chacha(Config) ->
 %% transfer. When the drain requeued a remainder behind the entries it was
 %% ahead of, the stream interleaved permanently and this buffer grew to
 %% hold almost the entire transfer.
+%%
+%% A datagram the host drops leaves a hole that fills the buffer for a round
+%% trip, which a busy machine can do to one transfer. The bug does it to
+%% every one, so the lowest peak of a few tells them apart.
 stream_many_writes_stay_in_order(Config) ->
+    Limit = 128 * 1024,
+    Peaks = peaks_until(Limit, 4, Config),
+    ct:pal("peak server reassembly buffers: ~p", [Peaks]),
+    ?assert(lists:min(Peaks) < Limit).
+
+peaks_until(_Limit, 0, _Config) ->
+    [];
+peaks_until(Limit, Tries, Config) ->
+    case many_writes_peak(Config) of
+        Peak when Peak < Limit -> [Peak];
+        Peak -> [Peak | peaks_until(Limit, Tries - 1, Config)]
+    end.
+
+%% One transfer: its data arrives intact, whatever was lost.
+many_writes_peak(Config) ->
     Host = ?config(host, Config),
     Port = ?config(port, Config),
     #{name := ServerName} = ?config(echo_server, Config),
@@ -398,15 +417,10 @@ stream_many_writes_stay_in_order(Config) ->
                 after 5000 -> ct:fail("poller did not report")
                 end,
 
-            ct:pal("~p writes, peak server reassembly buffer ~p bytes", [Writes, MaxBuffered]),
             ?assertEqual(byte_size(Data), byte_size(Echoed)),
             ?assertEqual(Data, Echoed),
-            %% A stray reordered packet would be a couple of kB; the bug
-            %% buffered megabytes.
-            ?assert(MaxBuffered < 128 * 1024),
-
             quic:close(ConnRef, normal),
-            ok
+            MaxBuffered
     after 60000 ->
         quic:close(ConnRef, timeout),
         ct:fail("Connection timeout")
@@ -426,17 +440,18 @@ poll_recv_buffer(ServerName, Parent, Max) ->
         poll_recv_buffer(ServerName, Parent, max(Max, server_recv_buffered(ServerName)))
     end.
 
+%% The most any connection of the server holds: one of an earlier transfer can
+%% still be closing.
 server_recv_buffered(ServerName) ->
-    case quic:get_server_connections(ServerName) of
-        {ok, [Conn | _]} ->
-            try quic_connection:get_state(Conn) of
-                {_StateName, #{recv_buffer_bytes := Bytes}} -> Bytes;
-                _ -> 0
-            catch
-                _:_ -> 0
-            end;
-        _ ->
-            0
+    {ok, Conns} = quic:get_server_connections(ServerName),
+    lists:max([0 | [recv_buffered(Conn) || Conn <- Conns]]).
+
+recv_buffered(Conn) ->
+    try quic_connection:get_state(Conn) of
+        {_StateName, #{recv_buffer_bytes := Bytes}} -> Bytes;
+        _ -> 0
+    catch
+        _:_ -> 0
     end.
 
 %%====================================================================

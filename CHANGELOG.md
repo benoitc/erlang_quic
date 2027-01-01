@@ -2,6 +2,132 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.6.2] - 2027-01-01
+
+### Fixed
+- A client that changed address during the handshake, before its first
+  address was validated, and did not validate the new one, was sent data at
+  the first address without a limit. The server now closes the connection
+  silently, since it has no validated address to go back to (RFC 9000
+  Section 9.3.2). The owner gets `{closed, path_validation_failed}`.
+- A client that changed address before its hello had fully arrived was not
+  asked whether it was still at the first one. It is now, once the handshake
+  is complete (RFC 9000 Section 9.3.3).
+- The address a client leaves is now asked whether it still works in three
+  more cases: after a move during the handshake, a move to the preferred
+  address, and a move there after probing it (RFC 9000 Section 9.3.3).
+  If it answers, that is the address to go back to.
+- A probe from an address the client chose was answered under the connection
+  ID in use when the client had given no spare one. It now goes unanswered
+  until there is one (RFC 9000 Section 9.5).
+- A client that changed its port and its own connection ID at the same time,
+  without giving a spare one, was answered at the new port under the ID used
+  at the old one. The server now follows it once it gives another ID (RFC 9000
+  Section 9.5). A client that a NAT moves keeps its ID, and is followed at
+  once as before.
+- When a client had retired its connection IDs and left a single one, the
+  server used it for two addresses: it went back to an earlier address with
+  it, or on to its preferred address, and so did a client that moved there.
+  Nothing is now sent to such an address until the peer gives an ID for it (RFC
+  9000 Section 9.5).
+- A client that a NAT moved again before its last address was validated, or
+  after it had only probed from there, cost the server another connection ID or
+  was not followed. It now goes on under the ID it has (RFC 9000 Section 9.5).
+- When packets that a client sent to two connection IDs of the server were read
+  together, the server could take a migration for a NAT rebinding, or the other
+  way round (RFC 9000 Section 9.5).
+- A client that called `quic:migrate/1,2` while it was probing the server's
+  preferred address went on probing under the same connection ID from its new
+  port (RFC 9000 Section 9.5). It now starts again under another one, as soon as
+  it has one.
+- A client read packets from the server's preferred address before it had
+  probed that address. It now discards them (RFC 9000 Section 9.6).
+- A client that moved to another IP address during the handshake, or again
+  before its first move was validated, kept the congestion window and
+  round-trip time of the earlier address (RFC 9000 Section 9.4). The owner
+  now gets `path_changed` for such a move.
+- A server that followed a client to its preferred address could send
+  packets from there under the connection ID of the path the client had
+  left (RFC 9000 Section 9.5). They are now sent again as new packets.
+- A server sends a new address validation token once a client's new address
+  is validated (RFC 9000 Section 9.3).
+- The limit on what a server sends to an address that is not validated yet
+  was lifted when the client moved on to the server's preferred address
+  before answering (RFC 9000 Sections 8 and 9.6.2).
+- That limit was also too high in other cases: during the handshake,
+  datagrams from any address raised it for the address in use, a client that
+  moved to an address it had probed was given it a second time, and the rest
+  of a long certificate chain went to the address the client had just left.
+  It now counts only what each address sent (RFC 9000 Section 8).
+- An acknowledgement of 0-RTT data did not count for that limit. Everything
+  sent to the address now does, and what is over the limit waits (RFC 9000
+  Section 8.1).
+- During the handshake, a server used part of what it may send to a client's
+  new address for a path challenge the client could not read yet. When there
+  is no room for both, the handshake now goes first and the challenge follows,
+  so more handshakes during which the client's port changes complete.
+- A client on its way to the preferred address that changed its port before
+  it answered there cost the server a connection ID each time, until none was
+  left for another move.
+- Address validation tokens could be read by anyone on the network, and two
+  made at the same moment for the same client were equal, so a token could
+  link the connections of a client. They are now encrypted and each one is
+  different (RFC 9000 Section 8.1.3). Tokens made by an earlier version are
+  no longer accepted: a returning client is treated as one without a token.
+  Upgrade servers that share a `reset_secret` together.
+- When the peer replaced a connection ID, packets that validate or probe
+  another address could still go out under the old one, and so could data:
+  after going back to the earlier address, after following the client to one
+  it had probed or answered from late, or when it had waited for the limit on
+  a new address. The old ID could even come back after the peer acknowledged
+  that it was retired. They now take a new one, or wait until the peer gives
+  one (RFC 9000 Section 5.1.2).
+- A late copy of the frame that gave a connection ID made the ID usable again
+  after it was retired, or closed the connection when there was no room for
+  one more. It is now ignored (RFC 9000 Section 19.15).
+- A client moved to the server's preferred address under the connection ID
+  that came with it, even if the server had retired that ID since (RFC 9000
+  Section 5.1.2).
+- A path challenge from a client at the preferred address was not answered
+  while the server was validating that address and had no spare connection ID
+  (RFC 9000 Sections 8.2.2 and 9.6.2). What a server sent on one of its
+  sockets also counted for the same client address on the other.
+- After a client had moved to the server's preferred address, a newer packet
+  at the address it left was read, and could move the connection back. It is
+  now dropped, while delayed packets are still read (RFC 9000 Section 9.6.2).
+- A packet that came to the server's preferred address could move the connection
+  there although the client had not moved. The server now follows only a client
+  that answers from there, under a connection ID that it does not use at the
+  original address (RFC 9000 Sections 9.5 and 9.6.2).
+- Packets in one datagram that were sent to different connection IDs were all
+  read. Those with another ID than the first are now ignored (RFC 9000 Section
+  12.2).
+- A server kept every path challenge of a packet before it answered the first
+  64. It now drops the excess as it reads (RFC 9000 Section 21.9).
+- The answer to a path challenge was not padded during the handshake, and
+  went to the current address instead of the one that asked (RFC 9000 Section
+  8.2.2).
+- With `socket_backend => socket`, a listener on all the addresses of a
+  host now answers from the address the client sent to, connections and
+  the listener's own answers (Version Negotiation, Retry, refusals and
+  stateless resets) alike. The kernel used to pick the source address, and
+  a client drops packets from another address than the one it dialed (RFC
+  9000 Section 9), so it could not connect on a secondary address. A
+  `gen_udp` listener cannot do this and still has to be bound to its
+  address. A warning is logged when the system does not tell the address.
+  Contributed by Johan Bevemyr (#723).
+- With `socket_backend => socket` on macOS and FreeBSD, the server started
+  but no client could connect. It now uses `gen_udp` there and logs a
+  warning.
+
+### Known issues
+- When a server's certificate chain is about 3 KB or longer and the
+  client's port changes during the handshake, the handshake can time out. The
+  server may send the new address only three times the little the client sends
+  from there (RFC 9000 Section 8). With a very long chain this happens more
+  often than in 3.6.1, which sent more than that limit. The client can
+  connect again.
+
 ## [3.6.1] - 2026-12-31
 
 ### Added

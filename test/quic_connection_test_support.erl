@@ -33,6 +33,7 @@
     state_with_keys/1,
     with_keys_and_socket/1,
     server_with_peer_cid/1,
+    confirmed/1,
     pending_peer_path/1,
     old_path/1,
     waited_for/1,
@@ -43,6 +44,8 @@
     after_own_key_update/1,
     key_phase/1,
     client_with_preferred_address/1,
+    datagrams/1,
+    idle_owner/0,
     alt_paths/1,
     state_with_send_stream/3,
     state_with_send_streams/1,
@@ -308,6 +311,7 @@ state_with_keys(Role) ->
     Keys = quic_connection:derive_initial_keys(<<"discard-cid">>, ?QUIC_VERSION_1),
     #state{
         dcid = <<"peer-cid">>,
+        cid_pool_state = peer_pool(<<"peer-cid">>),
         coalesce = true,
         app_keys = Keys,
         loss_state = quic_loss:new(),
@@ -339,6 +343,7 @@ empty_pn_space() ->
 with_keys_and_socket(State) ->
     #state{
         dcid = DCID,
+        cid_pool_state = Pool,
         app_keys = AK,
         loss_state = LS,
         cc_state = CC,
@@ -353,6 +358,7 @@ with_keys_and_socket(State) ->
     } = state_with_keys((State#state.cfg)#conn_cfg.role),
     state_sending(State#state{
         dcid = DCID,
+        cid_pool_state = Pool,
         app_keys = AK,
         pn_app = PNH,
         loss_state = LS,
@@ -364,22 +370,82 @@ with_keys_and_socket(State) ->
             initial_keys = IK,
             handshake_keys = HK,
             pn_initial = PNH,
-            pn_handshake = PNH
+            pn_handshake = PNH,
+            address_validated = true
         }
     }).
+
+%% The handshake is confirmed, so the client's address is validated.
+-spec confirmed(#state{}) -> #state{}.
+confirmed(#state{hs = HS, loss_state = Loss} = S) ->
+    S#state{
+        hs = HS#hs{address_validated = true},
+        loss_state = quic_loss:on_handshake_confirmed(Loss)
+    }.
 
 %% A sending server whose client uses DCID, with no spare CIDs from it.
 -spec server_with_peer_cid(binary()) -> #state{}.
 server_with_peer_cid(DCID) ->
     S0 = with_keys_and_socket(state_for_role(server)),
-    Pool = quic_cid:set_initial_peer_cid(quic_cid:new(<<"own-cid0">>, 2), DCID, undefined),
-    S0#state{dcid = DCID, cid_pool_state = Pool}.
+    S0#state{
+        dcid = DCID,
+        cid_pool_state = peer_pool(DCID),
+        %% The client sends to one ID of ours, and what is read now goes to it.
+        mig = #mig{peer_dcid = <<"own-cid0">>, pass_dcid = <<"own-cid0">>}
+    }.
+
+%% The IDs of a connection whose peer uses DCID, as its first Initial leaves
+%% them (adopt_peer_scid/2).
+peer_pool(DCID) ->
+    quic_cid:set_initial_peer_cid(quic_cid:new(<<"own-cid0">>, 2), DCID, undefined).
 
 -spec pending_peer_path(#state{}) -> #path_state{} | undefined.
 pending_peer_path(#state{mig = #mig{pending_peer_validation = Path}}) -> Path.
 
 -spec old_path(#state{}) -> #path_state{} | undefined.
 old_path(#state{mig = #mig{old_path_validation = Path}}) -> Path.
+
+%% An owner that takes what it is told and does nothing, for as long as the
+%% calling test runs.
+-spec idle_owner() -> pid().
+idle_owner() ->
+    Test = self(),
+    spawn(fun() ->
+        Ref = monitor(process, Test),
+        receive
+            {'DOWN', Ref, process, _, _} -> ok
+        end
+    end).
+
+%% The datagrams Sock was sent before this call. A marker sent behind them
+%% tells when all are in, however long the host holds loopback UDP.
+-spec datagrams(gen_udp:socket()) -> [binary()].
+datagrams(Sock) ->
+    Marker = crypto:strong_rand_bytes(16),
+    {ok, {IP, Port}} = inet:sockname(Sock),
+    {ok, Sender} = gen_udp:open(0, [binary, {ip, IP}]),
+    ok = gen_udp:send(Sender, IP, Port, Marker),
+    {ok, [{active, Active}]} = inet:getopts(Sock, [active]),
+    Received = datagrams(Sock, Marker, Active),
+    gen_udp:close(Sender),
+    Received.
+
+datagrams(Sock, Marker, Active) ->
+    Datagram =
+        case Active of
+            false ->
+                {ok, {_, _, D}} = gen_udp:recv(Sock, 0, 10000),
+                D;
+            true ->
+                receive
+                    {udp, Sock, _, _, D} -> D
+                after 10000 -> error(marker_lost)
+                end
+        end,
+    case Datagram of
+        Marker -> [];
+        _ -> [Datagram | datagrams(Sock, Marker, Active)]
+    end.
 
 %% The process a connection waits for before it grants streams: of a live
 %% one, or of a server with Listener once quic_h3 has named App.
@@ -429,7 +495,8 @@ key_phase(#state{key_state = #key_update_state{current_phase = P}}) -> P.
 %% with the handshake confirmed or not.
 -spec client_with_preferred_address(boolean()) -> #state{}.
 client_with_preferred_address(Confirmed) ->
-    S0 = with_keys_and_socket(state_for_role(client)),
+    %% The server's address, not the preferred one it gives below.
+    S0 = (with_keys_and_socket(state_for_role(client)))#state{remote_addr = {{127, 0, 0, 2}, 9}},
     Pool0 = quic_cid:new(<<"own-cid0">>, 2),
     Pool = quic_cid:set_initial_peer_cid(Pool0, S0#state.dcid, undefined),
     Loss =
@@ -540,7 +607,11 @@ handshake_with_timeouts(Role, Idle, Disconnect) ->
     }.
 
 state_for_client(RemoteAddr) ->
-    #state{app_keys = undefined, remote_addr = RemoteAddr, cfg = #conn_cfg{role = client}}.
+    #state{
+        app_keys = undefined,
+        remote_addr = RemoteAddr,
+        cfg = #conn_cfg{role = client, scid = <<"own-cid0">>}
+    }.
 
 -spec state_for_server(
     {inet:ip_address(), inet:port_number()},
@@ -553,6 +624,7 @@ state_for_server(RemoteAddr, Secret, ODCID) ->
         remote_addr = RemoteAddr,
         cfg = #conn_cfg{
             role = server,
+            scid = <<"own-cid0">>,
             stateless_reset_secret = Secret,
             original_dcid = ODCID
         }
@@ -718,9 +790,16 @@ complete_migration(Owner, OldPath, NewPath) ->
     },
     %% Call complete_migration - it will send message to Owner if active migration
     _ = quic_connection:complete_migration(NewPath, State),
-    %% Check if owner received the notification
+    %% Check if owner received the notification, of these addresses: other
+    %% tests can leave theirs in the same mailbox.
+    Old =
+        case OldPath of
+            undefined -> undefined;
+            #path_state{remote_addr = Addr} -> Addr
+        end,
+    New = NewPath#path_state.remote_addr,
     receive
-        {quic, _, {path_changed, _, _}} -> {ok, notified}
+        {quic, _, {path_changed, Old, New}} -> {ok, notified}
     after 0 ->
         {ok, not_notified}
     end.

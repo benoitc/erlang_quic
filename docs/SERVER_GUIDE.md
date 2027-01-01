@@ -78,9 +78,12 @@ quic:start_server(my_server, 4433,
     Opts#{extra_socket_opts => [{ip, {16#2001, 16#db8, 0, 0, 0, 0, 0, 1}}]}).
 ```
 
-Bind to a specific address when the host has several. A server that listens
-on all of them may answer from another address than the one the client used,
-and clients drop those packets (RFC 9000 Section 9).
+On a host with several addresses, a `gen_udp` server that listens on all of
+them may answer from another address than the one the client used, and
+clients drop those packets (RFC 9000 Section 9). Bind it to one address, or
+use `socket_backend => socket` on Linux, which answers from the address the
+client sent to. On macOS and FreeBSD that option gives you a `gen_udp` server
+and a `socket_backend_unavailable` warning.
 
 Use `quic:get_server_sockname/1` to read the resolved `{IP, Port}` the listener
 actually bound to, which is the reliable way to learn the address when it depends
@@ -172,6 +175,8 @@ It runs in the listener process, once per datagram, so it has to return quickly 
 | `preferred_ipv4` | tuple | - | Preferred IPv4 address for migration |
 | `preferred_ipv6` | tuple | - | Preferred IPv6 address for migration |
 | `lb_config` | map | - | QUIC-LB configuration (draft-ietf-quic-load-balancers-22) |
+| `socket_backend` | `gen_udp` or `socket` | `gen_udp` | How the listener reads and sends datagrams. `socket` is for Linux: it receives and sends in batches, and a server on all the addresses of a host answers from the one the client used. If the system does not tell that address, a `local_address_unavailable` warning is logged. On macOS and FreeBSD you get `gen_udp` and a `socket_backend_unavailable` warning |
+| `reset_secret` | binary of 32 bytes or more | random | Key of the stateless reset tokens and of the address validation tokens. Give servers behind one address the same value, so that each accepts the tokens of the others, and keep it across restarts |
 | `server_send_batching` | boolean | true | Per-connection send batching over the shared listener socket. On Linux + `socket_backend => socket` with UDP_SEGMENT, coalesces outgoing packets into GSO super-datagrams; no-op on macOS / gen_udp. Set to `false` to fall back to direct `gen_udp:send/4`. |
 
 ## Observability
@@ -418,7 +423,8 @@ receive
     {quic, ConnRef, {datagram, Data}} ->
         handle_datagram(ConnRef, Data);
 
-    %% Connection closed
+    %% Connection closed. `path_validation_failed' when the client changed
+    %% address during the handshake and answered from none
     {quic, ConnRef, {closed, Reason}} ->
         handle_closed(ConnRef, Reason)
 end.
@@ -509,12 +515,12 @@ Server state machine:
     │ PATH_RESPONSE received          │ timeout (3*PTO)     │
     │ (matching challenge)            │ retry up to 3x      │
     ▼                                 ▼                      │
-  complete_migration()            stay on current path ──────┘
+  complete_migration()            back to the last address ──┘
     │
     │ - Reset congestion control
     │ - Reset loss detection
     │ - Reset PMTU to 1200
-    │ - Switch to fresh CID
+    │ - Retire the old path's CID
     ▼
   idle (new path active)
 ```
@@ -523,7 +529,8 @@ Server state machine:
    - Updates `remote_addr` to the new address
    - Resets congestion control (new path may have different RTT/bandwidth)
    - Resets PMTU discovery (new path may have different MTU)
-   - Switches to a fresh Connection ID (prevents path linkability)
+   - Retires the connection ID of the old path. The new path has its own since
+     its first packet, unless a NAT moved the client
 
 ### Preferred Address
 
@@ -535,13 +542,18 @@ Servers can advertise a preferred address for clients to migrate to:
     cert => Cert,
     key => Key,
     %% Client will validate and migrate to this address
-    preferred_ipv4 => {{203, 0, 113, 10}, 4433},
-    preferred_ipv6 => {{16#2001, 16#db8, 0, 0, 0, 0, 0, 1}, 4433}
+    preferred_ipv4 => {{203, 0, 113, 10}, 4434},
+    preferred_ipv6 => {{16#2001, 16#db8, 0, 0, 0, 0, 0, 1}, 4434}
 }).
 
 %% Client automatically validates and migrates to preferred address
 %% after receiving server's transport parameters
 ```
+
+Use another port than the listener's, as above, or bind the listener to one
+address. A listener on all addresses that shares its port with the preferred
+address cannot tell the two apart, so the server does not notice that the client
+moved.
 
 ### Disabling Migration
 
@@ -565,7 +577,7 @@ The server tracks migration state in the connection record:
 
 | Field | Description |
 |-------|-------------|
-| `migration_state` | `idle` or `validating_peer` |
+| `migration_state` | `idle`, `validating_peer`, or `no_dcid`: back at the last validated address, and waiting for the client to give a connection ID to send there with |
 | `pending_peer_validation` | Path being validated |
 | `path_validation_timer` | Timer reference (3 * PTO timeout) |
 | `peer_disable_migration` | Peer's transport param setting |

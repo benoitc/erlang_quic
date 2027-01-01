@@ -16,7 +16,7 @@
 - [x] Latency spin bit (RFC 9000 §17.4) with `spin_bit => true | false`
 - [x] NEW_TOKEN frame dispatch (server rejects peer-received tokens per §8.1.3); client caches received tokens keyed by `{Host, Port}` and reuses them in the Initial of the next connect to the same endpoint
 - [x] Stateless reset (RFC 9000 §10.3): listener emits resets for orphan packets; per-connection `NEW_CONNECTION_ID` tokens share the listener's HMAC secret so they match orphan-path tokens
-- [x] Server-side address validation (RFC 9000 §8.1) with the `address_validation` option of `quic:start_server/3`. With `always`, the listener answers a client Initial without a token with a Retry packet carrying an HMAC-signed retry token; an Initial carrying a valid token skips the Retry and spawns a connection that echoes `retry_source_connection_id`. With `never`, the default, a busy server still sends a Retry to a client without a token: past `max_unvalidated_connections` (default 1024), or at `max_connections` while a client with a validated address would still fit. A function of the client's `{IP, Port}` returning a boolean lets the server decide per Initial without a valid token. The server issues a NEW_TOKEN after the handshake so the next reconnect skips the Retry
+- [x] Server-side address validation (RFC 9000 §8.1) with the `address_validation` option of `quic:start_server/3`. With `always`, the listener answers a client Initial without a token with a Retry packet carrying an encrypted retry token; an Initial carrying a valid token skips the Retry and spawns a connection that echoes `retry_source_connection_id`. With `never`, the default, a busy server still sends a Retry to a client without a token: past `max_unvalidated_connections` (default 1024), or at `max_connections` while a client with a validated address would still fit. A function of the client's `{IP, Port}` returning a boolean lets the server decide per Initial without a valid token. The server issues a NEW_TOKEN after the handshake so the next reconnect skips the Retry
 
 ### Streams
 - [x] Bidirectional streams (client and server initiated)
@@ -60,36 +60,60 @@
   (RFC 9000 Section 5.1.2)
 - [x] `disable_active_migration` transport parameter support
 - [x] Path validation timeout with retry (3 * PTO, up to 3 attempts)
-- [x] At most three times the bytes received sent to a new address that is not
-  validated yet (Section 9.3.1), with the exceptions below
+- [x] At most three times the bytes received sent to an address that is not
+  validated yet (Section 9.3.1)
 - [x] Packets sent on the old path do not count for the new path's congestion
   control and RTT (Section 9.4)
+- [x] A new address validation token once a new address is validated (Section 9.3)
 
-Known gaps, on a server:
+How the rules on connection IDs apply (Section 9.5):
 
-- When a client changes address during the handshake and the new address does
-  not validate, the server goes back to the first one even if that was not
-  validated, and without the limit of Section 8. The limit is also lifted when
-  the client moves on to the preferred address before its current one is
-  validated.
-- When the client retires a connection ID, a path that is being validated or
-  probed can keep using it, and so does all data once that path is validated or
-  the server goes back to it (Section 5.1.2).
-- Without a spare connection ID, one can be used at a second address. Data that
-  waited for an address to be validated can also leave from the preferred
-  address under the ID of the path the client left (Section 9.5).
-- A move to another IP address during the handshake keeps the congestion
-  window and RTT of the first one (Section 9.4).
-- The address a client left is not always challenged (Section 9.3.3), and a
-  PATH_RESPONSE sent before the handshake ends is not padded to 1200 bytes
-  (Section 8.2.2). At most 64 PATH_CHALLENGE frames of a packet are answered.
-- Address validation tokens are signed, not encrypted, so they show the
-  client's address, and two made for one address in the same millisecond are
-  the same (Section 8.1.3). None is sent after a migration, which Section 9.3
-  recommends.
-- After a client moved to the preferred address, a newer packet at the old
-  server address is still read, and validated as a move back (Section 9.6.2
-  says it SHOULD be dropped).
+- A client that a NAT moves keeps sending to the same connection ID of the
+  server. It is then followed under the ID it had, whether it gave spare ones
+  or not. The address it left is challenged under that ID as well (Section
+  9.3.3).
+- A client that also changed its own connection ID is followed only under one
+  the server has not used at another address. If it gave none, the server stays
+  at the old address until it does (Section 9.3).
+- The same holds when the server goes back to an earlier address or on to its
+  preferred one, and when a client moves to that one: with no ID for it, nothing
+  is sent there until the peer gives one.
+- An address that did not answer in time keeps its ID, for a client that is
+  there after all, until the client is heard at the address the server went back
+  to. The ID is retired then.
+- `quic:migrate/1,2` ends the probes sent from the port the client leaves, and
+  retires their IDs. The preferred address is probed again from the new port, once
+  the server has given an ID for it.
+- An ID is never used from two addresses of the server.
+
+A packet can hold any number of PATH_CHALLENGE frames, though a peer has no
+reason to send more than one (Section 8.2.1). The first 64 are answered, in one
+packet, and while the congestion window is full only the two latest answers
+wait. The excess is dropped, which Section 21.9 allows (erratum 8875).
+
+Where a server differs from RFC 9000:
+
+- **A NAT moves the client just as it takes up the server's connection ID.** In
+  the handshake a client goes from the ID it made up to the one the server chose
+  (Section 7.2). If its address changes with that same packet, the server follows
+  it under the client ID in use. Section 9.5 allows that only for packets that
+  carry the same ID as before. The client cannot give another ID before the
+  handshake is complete, so the handshake would time out otherwise. Any other
+  change of ID in the handshake is not followed.
+- **The server waits for the client's own answer before it moves to the
+  preferred address.** Section 9.6.2 has it move once the path is validated and a
+  newer packet has come there. There is no way back after that, so the server
+  moves only when the client answered from there, under the connection ID it
+  moved with. An answer that comes in elsewhere validates the path (Section
+  8.2.3), and the next packet to the preferred address is challenged again. A
+  client that answers where it was asked, as Section 8.2.2 requires, sees no
+  difference; one that changes its ID in between moves about a round trip later.
+- **The preferred address is on the port of a listener bound to all
+  addresses.** Such a socket does not tell which address a packet was sent to.
+  The server then does not see the client move to the preferred address: it does
+  not validate that path or answer from there, and does not drop newer packets
+  at the old address (Section 9.6.2). Give the preferred address a port of its
+  own, or bind the listener to its address.
 
 ### Connection ID Management
 - [x] Multiple connection IDs

@@ -51,6 +51,10 @@
     fresh_dcid/2,
     bind_peer_cid/3,
     replacement_for_retired_dcid/2,
+    dcid_to_go_back_to/3,
+    reserve/3,
+    bind_replacement/3,
+    usable/2,
 
     %% Stateless reset
     generate_reset_token/2,
@@ -58,6 +62,10 @@
 ]).
 
 -export_type([pool/0]).
+
+%% Ranges of retired sequence numbers remembered for a peer: a few, and some
+%% for each CID it may hold, as those it retires out of order leave gaps.
+-define(MAX_GONE_RANGES(Limit), (64 + 8 * Limit)).
 
 -opaque pool() :: #cid_pool_state{}.
 
@@ -196,17 +204,20 @@ add_peer_cid(
             {duplicate, Pool};
         #cid_entry{} ->
             {error, {reuse, SeqNum}};
-        false when SeqNum < RetirePrior ->
-            %% RFC 9000 Section 19.15: retired on arrival.
-            Entry = #cid_entry{
-                seq_num = SeqNum, cid = CID, stateless_reset_token = Token, status = retired
-            },
-            within_retire_limit(Pool#cid_pool_state{peer = [Entry | Peer]}, [SeqNum]);
         false ->
-            Entry = #cid_entry{
-                seq_num = SeqNum, cid = CID, stateless_reset_token = Token, status = active
-            },
-            add_active_peer_cid(Pool, Entry, RetirePrior, Limit)
+            Entry = #cid_entry{seq_num = SeqNum, cid = CID, stateless_reset_token = Token},
+            case quic_interval:member(SeqNum, Pool#cid_pool_state.peer_gone) of
+                true ->
+                    %% RFC 9000 Section 19.15: a late copy of the frame. Its CID
+                    %% was retired, and the peer knows.
+                    {duplicate, Pool};
+                false when SeqNum < RetirePrior ->
+                    %% RFC 9000 Section 19.15: retired on arrival.
+                    Retired = Entry#cid_entry{status = retired},
+                    within_retire_limit(Pool#cid_pool_state{peer = [Retired | Peer]}, [SeqNum]);
+                false ->
+                    add_active_peer_cid(Pool, Entry, RetirePrior, Limit)
+            end
     end.
 
 %% Retire what RetirePrior covers, then add Entry within the limit.
@@ -224,8 +235,11 @@ add_active_peer_cid(#cid_pool_state{peer = Peer} = Pool, Entry, RetirePrior, Lim
 
 within_retire_limit(Pool, []) ->
     {ok, Pool, []};
-within_retire_limit(#cid_pool_state{local_active_limit = Limit} = Pool, ToRetire) ->
-    case retired_count(Pool) > 2 * Limit of
+within_retire_limit(Pool, ToRetire) ->
+    within_retire_limit(Pool, ToRetire, 2).
+
+within_retire_limit(#cid_pool_state{local_active_limit = Limit} = Pool, ToRetire, Times) ->
+    case retired_count(Pool) > Times * Limit of
         true -> {error, retire_limit_exceeded};
         false -> {ok, Pool, ToRetire}
     end.
@@ -288,14 +302,30 @@ record_initial_reset_token(Pool, _Token) ->
 -spec prune_retired_peer(pool(), [non_neg_integer()]) -> pool().
 prune_retired_peer(Pool, []) ->
     Pool;
-prune_retired_peer(#cid_pool_state{peer = Peer} = Pool, AckedSeqs) ->
+prune_retired_peer(#cid_pool_state{peer = Peer, peer_gone = Gone} = Pool, AckedSeqs) ->
+    Most = ?MAX_GONE_RANGES(Pool#cid_pool_state.local_active_limit),
+    {Pruned, Kept} = lists:partition(
+        fun(#cid_entry{seq_num = S, status = St}) ->
+            St =:= retired andalso lists:member(S, AckedSeqs)
+        end,
+        Peer
+    ),
     Pool#cid_pool_state{
-        peer = [
-            E
-         || #cid_entry{seq_num = S, status = St} = E <- Peer,
-            St =/= retired orelse not lists:member(S, AckedSeqs)
-        ]
+        peer = Kept,
+        peer_gone = lists:foldl(
+            fun(#cid_entry{seq_num = S}, Acc) -> remember_gone(S, Acc, Most) end, Gone, Pruned
+        )
     }.
+
+%% A peer numbers its CIDs one by one, so they make few ranges. One that
+%% leaves gaps loses the oldest: what it skipped there counts as retired.
+remember_gone(SeqNum, Gone, Most) ->
+    case quic_interval:add(SeqNum, Gone) of
+        [{From, _}, {_, To} | Rest] = Ranges when length(Ranges) > Most ->
+            [{From, To} | Rest];
+        Ranges ->
+            Ranges
+    end.
 
 %% @doc Retire one peer CID by value, reporting its sequence number so the
 %% caller can announce it. Used when a path stops using a CID, which
@@ -303,11 +333,20 @@ prune_retired_peer(#cid_pool_state{peer = Peer} = Pool, AckedSeqs) ->
 %%
 %% Total by design: an unknown CID and an already-retired one both answer
 %% not_found, so a caller abandoning a CID never has to guard first.
--spec retire_peer(pool(), binary()) -> {ok, pool(), non_neg_integer()} | not_found.
+%%
+%% A peer that moves decides how many are retired this way. New paths get
+%% none past twice our limit (spare_for_path/2); four times is a peer that
+%% does not acknowledge them.
+-spec retire_peer(pool(), binary()) ->
+    {ok, pool(), non_neg_integer()} | not_found | {error, retire_limit_exceeded}.
 retire_peer(#cid_pool_state{peer = Peer} = Pool, CID) ->
     case lists:keyfind(CID, #cid_entry.cid, Peer) of
         #cid_entry{seq_num = SeqNum, status = active} ->
-            {ok, Pool#cid_pool_state{peer = [retire_matching(SeqNum, E) || E <- Peer]}, SeqNum};
+            Retired = Pool#cid_pool_state{peer = [retire_matching(SeqNum, E) || E <- Peer]},
+            case within_retire_limit(Retired, [SeqNum], 4) of
+                {ok, Retired, _} -> {ok, Retired, SeqNum};
+                {error, _} = Error -> Error
+            end;
         _ ->
             not_found
     end.
@@ -339,13 +378,49 @@ fresh_dcid(Pool, CurrentDCID) ->
 %% again, and `none' is what stops a path being probed at all.
 -spec bind_peer_cid(pool(), term(), binary()) ->
     {ok, pool(), binary(), non_neg_integer()} | none.
-bind_peer_cid(#cid_pool_state{peer = Peer} = Pool, PathRef, CurrentDCID) ->
-    case spare_for_path(Pool, CurrentDCID) of
-        {ok, #cid_entry{seq_num = SeqNum, cid = CID}} ->
-            Bound = [bind_matching(SeqNum, PathRef, E) || E <- Peer],
-            {ok, Pool#cid_pool_state{peer = Bound}, CID, SeqNum};
-        not_found ->
-            none
+bind_peer_cid(Pool, PathRef, CurrentDCID) ->
+    bind_found(spare_for_path(Pool, CurrentDCID), PathRef, Pool).
+
+%% @doc Keep the CID of a path the peer left for that path: no other takes
+%% it while the server may still go back.
+-spec reserve(pool(), term(), binary()) -> pool().
+reserve(#cid_pool_state{peer = Peer} = Pool, PathRef, CID) ->
+    Reserved = [
+        case E of
+            #cid_entry{cid = CID, bound_to = undefined} -> E#cid_entry{bound_to = PathRef};
+            _ -> E
+        end
+     || E <- Peer
+    ],
+    Pool#cid_pool_state{peer = Reserved}.
+
+%% @doc As bind_peer_cid/3, for a path whose CID the peer retired: that is
+%% the peer's doing, so the limit on new paths does not apply.
+-spec bind_replacement(pool(), term(), binary()) ->
+    {ok, pool(), binary(), non_neg_integer()} | none.
+bind_replacement(#cid_pool_state{peer = Peer} = Pool, PathRef, CurrentDCID) ->
+    bind_found(first_available(Peer, CurrentDCID), PathRef, Pool).
+
+bind_found(not_found, _PathRef, _Pool) ->
+    none;
+bind_found(
+    {ok, #cid_entry{seq_num = SeqNum, cid = CID}}, PathRef, #cid_pool_state{peer = Peer} = Pool
+) ->
+    Bound = [bind_matching(SeqNum, PathRef, E) || E <- Peer],
+    {ok, Pool#cid_pool_state{peer = Bound}, CID, SeqNum}.
+
+%% @doc Whether packets may go out under a CID: one the peer gave and has
+%% not retired (RFC 9000 Section 5.1.2). The entry of a retired one goes
+%% once its retirement is acknowledged, so a CID that is not in the pool is
+%% not usable either. A peer with a zero-length CID gives no other and
+%% cannot retire it (Section 5.1.1).
+-spec usable(pool(), binary()) -> boolean().
+usable(_Pool, <<>>) ->
+    true;
+usable(#cid_pool_state{peer = Peer}, CID) ->
+    case lists:keyfind(CID, #cid_entry.cid, Peer) of
+        #cid_entry{status = active} -> true;
+        _ -> false
     end.
 
 %% @doc A replacement when the CID we send with has just been retired.
@@ -355,15 +430,30 @@ bind_peer_cid(#cid_pool_state{peer = Peer} = Pool, PathRef, CurrentDCID) ->
 %% announced. `keep' means the current DCID is still usable, or the peer
 %% retired everything without providing a replacement.
 -spec replacement_for_retired_dcid(pool(), binary()) -> {ok, binary()} | keep.
-replacement_for_retired_dcid(#cid_pool_state{peer = Peer}, CurrentDCID) ->
-    case lists:keyfind(CurrentDCID, #cid_entry.cid, Peer) of
-        #cid_entry{status = retired} ->
+replacement_for_retired_dcid(#cid_pool_state{peer = Peer} = Pool, CurrentDCID) ->
+    case usable(Pool, CurrentDCID) of
+        true ->
+            keep;
+        false ->
             case first_available(Peer, CurrentDCID) of
                 {ok, #cid_entry{cid = CID}} -> {ok, CID};
                 not_found -> keep
-            end;
-        _ ->
-            keep
+            end
+    end.
+
+%% @doc The CID to go back to a path with: the one it had, or one that is on
+%% no path if the peer retired that meanwhile. The one in use is on another
+%% path, so it does not serve here (RFC 9000 Section 9.5).
+-spec dcid_to_go_back_to(pool(), binary(), binary()) -> {ok, binary()} | none.
+dcid_to_go_back_to(#cid_pool_state{peer = Peer} = Pool, Had, InUse) ->
+    case usable(Pool, Had) of
+        true ->
+            {ok, Had};
+        false ->
+            case first_available(Peer, InUse) of
+                {ok, #cid_entry{cid = CID}} -> {ok, CID};
+                not_found -> none
+            end
     end.
 
 %%====================================================================

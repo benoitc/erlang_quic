@@ -573,8 +573,12 @@ pacing_rate_has_one_percent_margin_test() ->
     ?assertEqual(trunc(info(Sim, bw) * 0.99), info(Sim, pacing_rate)).
 
 %% The send quantum is a millisecond of pacing, between two packets
-%% and 64 KB.
-send_quantum_test() ->
+%% and 64 KB. Three simulations take 5 s on a slow core, where EUnit stops a
+%% test and the rest of the run with it.
+send_quantum_test_() ->
+    {timeout, 60, fun send_quantum/0}.
+
+send_quantum() ->
     Mid = run(to_probe_bw(sim(bulk_path())), ?SEC),
     ?assertEqual(info(Mid, pacing_rate) div 1000, info(Mid, send_quantum)),
     Fast = run(to_probe_bw(sim(#{bw => 125000000, rtt => 10 * ?MS, buf => 2500000})), ?SEC),

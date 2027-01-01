@@ -133,6 +133,99 @@ repeated_retired_on_arrival_is_a_duplicate_test() ->
     ).
 
 %% Only acknowledged retirements leave the pool.
+%% RFC 9000 Section 5.1.2: a retired CID stays unusable once its entry is
+%% gone, and is neither kept nor gone back to.
+a_pruned_cid_is_not_usable_test() ->
+    Pool0 = quic_cid:set_initial_peer_cid(quic_cid:new(<<"own">>, 2), <<"first">>, undefined),
+    {ok, Pool1, [0]} = quic_cid:add_peer_cid(Pool0, 1, 1, <<"second">>, <<1:128>>),
+    lists:foreach(
+        fun(Pool) ->
+            ?assertNot(quic_cid:usable(Pool, <<"first">>)),
+            ?assert(quic_cid:usable(Pool, <<"second">>)),
+            ?assertEqual(
+                {ok, <<"second">>}, quic_cid:replacement_for_retired_dcid(Pool, <<"first">>)
+            ),
+            ?assertEqual(keep, quic_cid:replacement_for_retired_dcid(Pool, <<"second">>)),
+            ?assertEqual(
+                {ok, <<"second">>}, quic_cid:dcid_to_go_back_to(Pool, <<"first">>, <<"other">>)
+            ),
+            ?assertEqual(
+                {ok, <<"second">>}, quic_cid:dcid_to_go_back_to(Pool, <<"second">>, <<"first">>)
+            )
+        end,
+        [Pool1, quic_cid:prune_retired_peer(Pool1, [0])]
+    ).
+
+%% RFC 9000 Section 19.15: a late copy of the frame that gave a retired CID
+%% neither brings it back nor is an error, with or without room for it.
+a_late_copy_does_not_revive_a_retired_cid_test() ->
+    Pool0 = quic_cid:set_initial_peer_cid(quic_cid:new(<<"own">>, 2), <<"first">>, undefined),
+    {ok, Pool1, []} = quic_cid:add_peer_cid(Pool0, 1, 0, <<"second">>, <<1:128>>),
+    {ok, Pool2, 1} = quic_cid:retire_peer(Pool1, <<"second">>),
+    Room = quic_cid:prune_retired_peer(Pool2, [1]),
+    {ok, Full, []} = quic_cid:add_peer_cid(Room, 2, 0, <<"third">>, <<2:128>>),
+    lists:foreach(
+        fun(Pool) ->
+            ?assertEqual(
+                {duplicate, Pool}, quic_cid:add_peer_cid(Pool, 1, 0, <<"second">>, <<1:128>>)
+            ),
+            ?assertNot(quic_cid:usable(Pool, <<"second">>))
+        end,
+        [Pool2, Room, Full]
+    ),
+    %% One that is only late, not repeated, is still taken.
+    {ok, Skipped, []} = quic_cid:add_peer_cid(Room, 3, 0, <<"fourth">>, <<3:128>>),
+    {ok, Gap, 3} = quic_cid:retire_peer(Skipped, <<"fourth">>),
+    ?assertMatch(
+        {ok, _, []},
+        quic_cid:add_peer_cid(quic_cid:prune_retired_peer(Gap, [3]), 2, 0, <<"third">>, <<2:128>>)
+    ).
+
+%% What is remembered of retired CIDs stays small, also for a peer that
+%% skips numbers.
+retired_sequence_numbers_take_little_room_test() ->
+    Give = fun(Step) ->
+        lists:foldl(
+            fun(N, P0) ->
+                CID = <<N:64>>,
+                {ok, P1, []} = quic_cid:add_peer_cid(P0, N * Step, 0, CID, <<N:128>>),
+                {ok, P2, Seq} = quic_cid:retire_peer(P1, CID),
+                quic_cid:prune_retired_peer(P2, [Seq])
+            end,
+            quic_cid:set_initial_peer_cid(quic_cid:new(<<"own">>, 2), <<"first">>, undefined),
+            lists:seq(1, 1000)
+        )
+    end,
+    ?assertEqual([{1, 1000}], (Give(1))#cid_pool_state.peer_gone),
+    Gaps = (Give(3))#cid_pool_state.peer_gone,
+    ?assertEqual(64 + 8 * 2, length(Gaps)),
+    ?assertEqual({3, 3000}, {element(1, hd(Gaps)), element(2, lists:last(Gaps))}).
+
+%% With no spare there is none to go back with: the one in use is on another
+%% path, given to it or taken when the peer retired the one before (RFC 9000
+%% Section 9.5).
+the_cid_in_use_is_not_one_to_go_back_with_test() ->
+    Pool0 = quic_cid:set_initial_peer_cid(quic_cid:new(<<"own">>, 2), <<"first">>, undefined),
+    {ok, Pool1, [0]} = quic_cid:add_peer_cid(Pool0, 1, 1, <<"second">>, <<1:128>>),
+    ?assertEqual(none, quic_cid:dcid_to_go_back_to(Pool1, <<"first">>, <<"second">>)),
+    {ok, Pool2, <<"second">>, 1} = quic_cid:bind_replacement(Pool1, path, <<"first">>),
+    Pool = quic_cid:prune_retired_peer(Pool2, [0]),
+    ?assertEqual(keep, quic_cid:replacement_for_retired_dcid(Pool, <<"first">>)),
+    ?assertEqual(none, quic_cid:dcid_to_go_back_to(Pool, <<"first">>, <<"second">>)).
+
+%% A peer with a zero-length CID gives no other and retires none (Section
+%% 5.1.1).
+a_zero_length_cid_is_always_usable_test() ->
+    Empty = quic_cid:new(<<"own">>, 2),
+    lists:foreach(
+        fun(Pool) ->
+            ?assert(quic_cid:usable(Pool, <<>>)),
+            ?assertEqual(keep, quic_cid:replacement_for_retired_dcid(Pool, <<>>)),
+            ?assertEqual({ok, <<>>}, quic_cid:dcid_to_go_back_to(Pool, <<>>, <<>>))
+        end,
+        [Empty, quic_cid:set_initial_peer_cid(Empty, <<>>, undefined)]
+    ).
+
 prune_keeps_unacknowledged_retirements_test() ->
     {ok, Pool1, []} = quic_cid:add_peer_cid(peer_pool(), 1, 0, <<1:64>>, undefined),
     {ok, Pool2, _} = quic_cid:add_peer_cid(Pool1, 2, 2, <<2:64>>, undefined),

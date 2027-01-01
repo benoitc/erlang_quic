@@ -1,16 +1,18 @@
 %%% -*- erlang -*-
 %%%
-%%% Opaque, HMAC-signed address validation tokens for RFC 9000 §8.1.
+%%% Encrypted address validation tokens for RFC 9000 Section 8.1.
 %%%
-%%% Two shapes share the same wire format so the server can
-%%% distinguish them from a single Token field in the client's
-%%% Initial packet:
+%%% A NEW_TOKEN token travels in the clear in a later Initial, so it must
+%%% show nothing that links the two connections, and each must be unique
+%%% (Section 8.1.3). Both kinds are:
 %%%
-%%%   retry:     <<1, IPTag, IP, Port:16, Ts:64, ODCIDLen, ODCID, HMAC:16>>
-%%%   new_token: <<2, IPTag, IP, Port:16, Ts:64,                  HMAC:16>>
+%%%   <<Nonce:12/binary, Sealed/binary, Tag:16/binary>>
 %%%
-%%% The HMAC is SHA-256 over all preceding bytes, keyed by the
-%%% server-wide token secret, truncated to 16 bytes.
+%%% sealed with AES-256-GCM under a key made from the server-wide token
+%%% secret, with a random nonce. Two bodies, told apart by the first byte:
+%%%
+%%%   retry:     <<1, IPTag, IP, Port:16, Ts:64, ODCIDLen, ODCID>>
+%%%   new_token: <<2, IPTag, IP, Port:16, Ts:64>>
 
 -module(quic_address_token).
 
@@ -29,7 +31,8 @@
 
 -define(KIND_RETRY, 1).
 -define(KIND_NEW_TOKEN, 2).
--define(HMAC_LEN, 16).
+-define(NONCE_LEN, 12).
+-define(TAG_LEN, 16).
 -define(DEFAULT_MAX_AGE_MS, 600000).
 %% Used tokens a server remembers, about 1.8 MB.
 -define(MAX_USED, 16384).
@@ -47,17 +50,17 @@ encode_retry(Secret, Addr, ODCID, Ts) ->
         (byte_size(ODCID)):8,
         ODCID/binary
     >>,
-    <<Body/binary, (sign(Secret, Body))/binary>>.
+    seal(Secret, Body).
 
 %% @doc Encode a NEW_TOKEN for a client address.
 -spec encode_new_token(binary(), addr(), non_neg_integer()) -> binary().
 encode_new_token(Secret, Addr, Ts) ->
     Body = <<?KIND_NEW_TOKEN, (encode_addr(Addr))/binary, Ts:64>>,
-    <<Body/binary, (sign(Secret, Body))/binary>>.
+    seal(Secret, Body).
 
-%% @doc Decode a token envelope. Returns the kind, bound address,
-%% timestamp, and (for retries) the original DCID. Signature is NOT
-%% verified here; callers pass the result through validate/3.
+%% @doc Open a token. Returns the kind, bound address, timestamp, and (for
+%% retries) the original DCID. One that this server did not make, or that
+%% was changed, is `signature_mismatch'.
 -spec decode(binary(), binary()) ->
     {ok, #{
         kind := kind(),
@@ -73,16 +76,18 @@ decode(Secret, Token) ->
         _:_ -> {error, malformed_token}
     end.
 
-do_decode(_Secret, Token) when byte_size(Token) < ?HMAC_LEN + 12 ->
+do_decode(_Secret, Token) when byte_size(Token) < ?NONCE_LEN + ?TAG_LEN + 12 ->
     {error, too_short};
 do_decode(Secret, Token) ->
-    BodyLen = byte_size(Token) - ?HMAC_LEN,
-    <<Body:BodyLen/binary, Sig:?HMAC_LEN/binary>> = Token,
-    %% Constant-time compare: the HMAC is the only thing preventing token
-    %% forgery, so don't leak a byte-position oracle.
-    case crypto:hash_equals(sign(Secret, Body), Sig) of
-        true -> parse_body(Body);
-        false -> {error, signature_mismatch}
+    Len = byte_size(Token) - ?NONCE_LEN - ?TAG_LEN,
+    <<Nonce:?NONCE_LEN/binary, Sealed:Len/binary, Tag:?TAG_LEN/binary>> = Token,
+    case
+        crypto:crypto_one_time_aead(
+            aes_256_gcm, token_key(Secret), Nonce, Sealed, <<>>, Tag, false
+        )
+    of
+        error -> {error, signature_mismatch};
+        Body -> parse_body(Body)
     end.
 
 parse_body(<<?KIND_RETRY, Rest/binary>>) ->
@@ -130,7 +135,7 @@ first_use(Used, Token, #{ts := Ts}, MaxAgeMs) ->
     %% Two for each one added, so the expired ones do not pile up.
     drop_expired(Used, erlang:system_time(millisecond) - MaxAgeMs, 2),
     ets:info(Used, size) < ?MAX_USED andalso
-        ets:insert_new(Used, {{Ts, binary:part(Token, byte_size(Token), -?HMAC_LEN)}}).
+        ets:insert_new(Used, {{Ts, binary:part(Token, byte_size(Token), -?TAG_LEN)}}).
 
 drop_expired(_Used, _Oldest, 0) ->
     ok;
@@ -151,15 +156,18 @@ check_age(_, _) -> ok.
 %% Internal
 %%====================================================================
 
-sign(Secret, Body) ->
-    <<Sig:?HMAC_LEN/binary, _/binary>> = crypto:mac(hmac, sha256, token_key(Secret), Body),
-    Sig.
+seal(Secret, Body) ->
+    Nonce = crypto:strong_rand_bytes(?NONCE_LEN),
+    {Sealed, Tag} = crypto:crypto_one_time_aead(
+        aes_256_gcm, token_key(Secret), Nonce, Body, <<>>, ?TAG_LEN, true
+    ),
+    <<Nonce/binary, Sealed/binary, Tag/binary>>.
 
 %% Domain-separate the address-token key from the stateless-reset-token
 %% key, which share the same server secret. Derived internally so all
 %% encode/decode paths stay consistent without changing callers.
 token_key(Secret) ->
-    crypto:mac(hmac, sha256, Secret, <<"quic address validation token v1">>).
+    crypto:mac(hmac, sha256, Secret, <<"quic address validation token v2">>).
 
 encode_addr({{A, B, C, D}, Port}) ->
     <<4:8, A:8, B:8, C:8, D:8, Port:16>>;

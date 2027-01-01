@@ -22,7 +22,7 @@ drains_gen_udp_messages_in_order_test() ->
     self() ! {udp, Sock, element(1, ?B), element(2, ?B), <<"b1">>},
     self() ! {udp_passive, Sock},
     self() ! {udp, Sock, element(1, ?A), element(2, ?A), <<"a3">>},
-    Items = quic_listener:drain_recv_sweep(Sock, gen_udp, 255, [{?A, [<<"a1">>]}]),
+    Items = quic_listener:drain_recv_sweep(Sock, 255, [{?A, [<<"a1">>]}]),
     ?assertEqual([{?A, [<<"a1">>]}, {?A, [<<"a2">>]}, {?B, [<<"b1">>]}, {?A, [<<"a3">>]}], Items),
     %% Non-datagram messages stay where they are.
     receive
@@ -32,22 +32,35 @@ drains_gen_udp_messages_in_order_test() ->
 
 drains_gro_trains_within_budget_test() ->
     flush(),
-    self() ! {gro_packets, element(1, ?B), element(2, ?B), [<<"b1">>, <<"b2">>, <<"b3">>]},
-    self() ! {gro_packets, element(1, ?A), element(2, ?A), [<<"a4">>]},
+    self() ! {gro_packets, element(1, ?B), element(2, ?B), [], [<<"b1">>, <<"b2">>, <<"b3">>]},
+    self() ! {gro_packets, element(1, ?A), element(2, ?A), [], [<<"a4">>]},
     %% Budget 3 admits the first train (which overshoots) and stops.
-    Items = quic_listener:drain_recv_sweep(undefined, socket, 3, [{?A, [<<"a1">>]}]),
-    ?assertEqual([{?A, [<<"a1">>]}, {?B, [<<"b1">>, <<"b2">>, <<"b3">>]}], Items),
+    Items = quic_listener:drain_gro_sweep(3, [{[], {?A, [<<"a1">>]}}]),
+    ?assertEqual(
+        [{[], {?A, [<<"a1">>]}}, {[], {?B, [<<"b1">>, <<"b2">>, <<"b3">>]}}], Items
+    ),
     receive
-        {gro_packets, _, _, [<<"a4">>]} -> ok
+        {gro_packets, _, _, _, [<<"a4">>]} -> ok
     after 0 -> ?assert(false)
     end.
 
+%% Packets to several local addresses go in one sweep, each with its own.
+%% Waiting for one address would read the whole mailbox for each packet.
+a_sweep_takes_every_local_address_in_order_test() ->
+    flush(),
+    self() ! {gro_packets, element(1, ?B), element(2, ?B), other, [<<"b1">>]},
+    self() ! {gro_packets, element(1, ?A), element(2, ?A), local, [<<"a2">>]},
+    ?assertEqual(
+        [{local, {?A, [<<"a1">>]}}, {other, {?B, [<<"b1">>]}}, {local, {?A, [<<"a2">>]}}],
+        quic_listener:drain_gro_sweep(10, [{local, {?A, [<<"a1">>]}}])
+    ).
+
 backend_mismatch_is_left_alone_test() ->
     flush(),
-    self() ! {gro_packets, element(1, ?A), element(2, ?A), [<<"x">>]},
-    ?assertEqual([], quic_listener:drain_recv_sweep(sock, gen_udp, 10, [])),
+    self() ! {gro_packets, element(1, ?A), element(2, ?A), [], [<<"x">>]},
+    ?assertEqual([], quic_listener:drain_recv_sweep(sock, 10, [])),
     receive
-        {gro_packets, _, _, _} -> ok
+        {gro_packets, _, _, _, _} -> ok
     after 0 -> ?assert(false)
     end.
 

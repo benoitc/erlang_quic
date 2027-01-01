@@ -542,6 +542,8 @@
     %% when the path is abandoned (RFC 9000 Section 9.5)
     dcid :: binary() | undefined,
     dcid_seq :: non_neg_integer() | undefined,
+    %% Server side: the CID of ours the peer sent to on this path
+    peer_dcid :: binary() | undefined,
 
     %% NAT rebinding vs active migration (RFC 9000 Section 9.3)
     %% NAT rebinding: only port changed, same IP
@@ -674,7 +676,11 @@
     peer_active_limit = 2 :: non_neg_integer(),
 
     %% The largest retire_prior_to the peer has sent
-    peer_retire_prior_to = 0 :: non_neg_integer()
+    peer_retire_prior_to = 0 :: non_neg_integer(),
+
+    %% Sequence numbers of the peer's CIDs whose retirement it acknowledged,
+    %% which are not in `peer' any more, as sorted ranges
+    peer_gone = [] :: [{non_neg_integer(), non_neg_integer()}]
 }).
 
 %% Stream state

@@ -60,6 +60,8 @@
     reuseaddr_for_port/1,
     gso_supported/1,
     info/1,
+    recv_from/2,
+    set_source/2,
     recv_queue_max/1,
     start_client_receiver/3,
     stop_client_receiver/1,
@@ -146,8 +148,15 @@
     %% GSO flushes performed by the shared sender on behalf of every
     %% connection of the listener, so a connection's gso_flushes stays
     %% meaningful (listener-wide) once the syscall has moved out of it.
-    gso_counter = undefined :: undefined | atomics:atomics_ref()
+    gso_counter = undefined :: undefined | atomics:atomics_ref(),
+    %% The local address to send from. Only a `socket' backend socket
+    %% bound to all addresses has one.
+    source = [] :: source()
 }).
+
+%% The control message that makes a datagram leave from a given local
+%% address, or [] to let the kernel choose.
+-type source() :: [#{level := ip | ipv6, type := pktinfo, data := binary()}].
 
 %% Packet can be:
 %%   - binary() - already flat
@@ -156,7 +165,7 @@
 -type packet_view() :: binary() | {iov, [binary()]} | iodata().
 
 -opaque socket_state() :: #socket_state{}.
--export_type([socket_state/0, packet_view/0]).
+-export_type([socket_state/0, packet_view/0, source/0]).
 
 -ifdef(TEST).
 -compile([export_all, nowarn_export_all]).
@@ -254,6 +263,12 @@ get_socket(#socket_state{socket = Socket}) ->
 set_socket(#socket_state{} = State, NewSocket) ->
     State#socket_state{socket = NewSocket}.
 
+%% @doc Send from the local address a datagram was sent to, as
+%% recv_from/2 returned it.
+-spec set_source(socket_state(), source()) -> socket_state().
+set_source(#socket_state{} = State, Source) ->
+    State#socket_state{source = Source}.
+
 %% @doc Check if GSO is supported for this socket_state.
 -spec gso_supported(socket_state()) -> boolean().
 gso_supported(#socket_state{gso_supported = Supported}) ->
@@ -273,41 +288,32 @@ gso_supported(#socket_state{gso_supported = Supported}) ->
         batch_pending := non_neg_integer(),
         batch_flushes := non_neg_integer(),
         packets_coalesced := non_neg_integer(),
-        gso_flushes := non_neg_integer()
+        gso_flushes := non_neg_integer(),
+        source := source()
     }.
-info(#socket_state{
-    backend = Backend,
-    gso_supported = GSO,
-    gso_size = GSOSize,
-    gro_enabled = GRO,
-    batching_enabled = Batching,
-    max_batch_packets = MaxBatch,
-    batch_flushes = Flushes,
-    packets_coalesced = Coalesced,
-    gso_flushes = OwnGSOFlushes,
-    batch_count = Pending,
-    sender_pid = Sender,
-    gso_counter = Counter
-}) ->
-    %% With a shared sender the segmented flushes happen there; report
-    %% the listener-wide count in that case.
-    GSOFlushes =
-        case {Sender, Counter} of
-            {P, C} when is_pid(P), C =/= undefined -> atomics:get(C, 1);
-            _ -> OwnGSOFlushes
-        end,
+info(#socket_state{} = State) ->
     #{
-        backend => Backend,
-        batch_pending => Pending,
-        gso_supported => GSO,
-        gso_size => GSOSize,
-        gro_enabled => GRO,
-        batching_enabled => Batching,
-        max_batch_packets => MaxBatch,
-        batch_flushes => Flushes,
-        packets_coalesced => Coalesced,
-        gso_flushes => GSOFlushes
+        backend => State#socket_state.backend,
+        batch_pending => State#socket_state.batch_count,
+        gso_supported => State#socket_state.gso_supported,
+        gso_size => State#socket_state.gso_size,
+        gro_enabled => State#socket_state.gro_enabled,
+        batching_enabled => State#socket_state.batching_enabled,
+        max_batch_packets => State#socket_state.max_batch_packets,
+        batch_flushes => State#socket_state.batch_flushes,
+        packets_coalesced => State#socket_state.packets_coalesced,
+        gso_flushes => gso_flushes(State),
+        source => State#socket_state.source
     }.
+
+%% With a shared sender the segmented flushes happen there; report the
+%% listener-wide count in that case.
+gso_flushes(#socket_state{sender_pid = Sender, gso_counter = Counter}) when
+    is_pid(Sender), Counter =/= undefined
+->
+    atomics:get(Counter, 1);
+gso_flushes(#socket_state{gso_flushes = Flushes}) ->
+    Flushes.
 
 %% @doc Build a socket_state backed by caller-supplied callbacks instead
 %% of a real UDP socket. Useful for tunnelling QUIC packets over an
@@ -396,7 +402,8 @@ new_sender(Socket, Opts) ->
         max_batch_packets = MaxBatch,
         sender_pid = maps:get(sender_pid, Opts, undefined),
         sender_mon = monitor_sender(maps:get(sender_pid, Opts, undefined)),
-        gso_counter = maps:get(gso_counter, Opts, undefined)
+        gso_counter = maps:get(gso_counter, Opts, undefined),
+        source = maps:get(source, Opts, [])
     },
     {ok, State}.
 
@@ -433,11 +440,12 @@ start_shared_sender(#socket_state{} = SS) ->
 
 shared_sender_loop(SS) ->
     receive
-        {send_batch, Addr, Buffer, Count} ->
+        {send_batch, Addr, Source, Buffer, Count} ->
             Loaded = SS#socket_state{
                 batch_buffer = Buffer,
                 batch_count = Count,
-                batch_addr = Addr
+                batch_addr = Addr,
+                source = Source
             },
             SS2 =
                 case flush(Loaded) of
@@ -586,7 +594,8 @@ flush(
         sender_pid = Sender,
         batch_count = Count,
         batch_addr = Addr,
-        batch_buffer = Buffer
+        batch_buffer = Buffer,
+        source = Source
     } = State
 ) when is_pid(Sender) ->
     %% Hand the whole batch to the shared sender (see the sender_pid
@@ -595,7 +604,7 @@ flush(
     %% path. A dead sender is noticed through its monitor (sender_down/2);
     %% a batch sent in the window before that is covered by loss recovery
     %% too, which is cheaper than an is_process_alive per flush.
-    Sender ! {send_batch, Addr, Buffer, Count},
+    Sender ! {send_batch, Addr, Source, Buffer, Count},
     {ok, bump_batch_counters(clear_batch(State), Count)};
 flush(#socket_state{gso_supported = true, batch_count = 1} = State) ->
     %% Single-packet batch has no segmentation work; direct send.
@@ -618,16 +627,10 @@ flush(#socket_state{} = State) ->
 %% On Linux with GRO, may return multiple coalesced packets.
 -spec recv(socket_state(), timeout()) ->
     {ok, {inet:ip_address(), inet:port_number()}, [binary()]} | {error, term()}.
-recv(#socket_state{socket = Socket, backend = socket, gro_enabled = true}, Timeout) ->
-    %% GRO path - receive potentially coalesced packets
-    recv_gro(Socket, Timeout);
-recv(#socket_state{socket = Socket, backend = socket}, Timeout) ->
-    %% Socket backend without GRO
-    case socket:recvfrom(Socket, 0, [], Timeout) of
-        {ok, {#{addr := IP, port := Port}, Data}} ->
-            {ok, {IP, Port}, [Data]};
-        {error, _} = Error ->
-            Error
+recv(#socket_state{backend = socket} = State, Timeout) ->
+    case recv_from(State, Timeout) of
+        {ok, Addr, _Source, Packets} -> {ok, Addr, Packets};
+        {error, _} = Error -> Error
     end;
 recv(#socket_state{socket = Socket, backend = gen_udp}, Timeout) ->
     %% gen_udp backend
@@ -645,6 +648,14 @@ recv(#socket_state{socket = Socket, backend = adapter}, Timeout) ->
     after Timeout ->
         {error, timeout}
     end.
+
+%% @doc As recv/2 on the `socket' backend, with the local address the
+%% packets were sent to, for set_source/2. It is [] unless the socket is
+%% bound to all addresses.
+-spec recv_from(socket_state(), timeout()) ->
+    {ok, {inet:ip_address(), inet:port_number()}, source(), [binary()]} | {error, term()}.
+recv_from(#socket_state{socket = Socket, backend = socket}, Timeout) ->
+    recv_gro(Socket, Timeout).
 
 %% @doc Get the local address and port.
 -spec sockname(socket_state()) ->
@@ -771,7 +782,7 @@ client_recv_loop(#socket_state{socket = Socket} = SocketState, Owner, QueueMax, 
     %% trains, not packets, and the whole train is processed in one
     %% receive pass.
     case recv_gro(Socket, infinity) of
-        {ok, {IP, Port}, Packets} ->
+        {ok, {IP, Port}, _Source, Packets} ->
             Unchecked1 = forward_to_owner(Owner, Socket, IP, Port, Packets, QueueMax, Unchecked),
             client_recv_loop(SocketState, Owner, QueueMax, Unchecked1);
         {error, closed} ->
@@ -920,11 +931,31 @@ bind_and_finalize_socket(Socket, Port, Family, BindAddr, BatchConfig) ->
     Addr = #{family => Family, addr => BindAddr, port => Port},
     case socket:bind(Socket, Addr) of
         ok ->
+            maybe_enable_pktinfo(Socket, Family, BindAddr),
             build_socket_state(Socket, BatchConfig);
         {error, _} = Error ->
             socket:close(Socket),
             Error
     end.
+
+%% A socket bound to all addresses learns which one each datagram was sent
+%% to, so the answer can leave from there: a client drops packets from an
+%% address it did not send to (RFC 9000 Section 9).
+maybe_enable_pktinfo(Socket, inet, Any) when Any =:= any; Any =:= {0, 0, 0, 0} ->
+    pktinfo_enabled(socket:setopt(Socket, {ip, pktinfo}, true));
+maybe_enable_pktinfo(Socket, inet6, Any) when Any =:= any; Any =:= {0, 0, 0, 0, 0, 0, 0, 0} ->
+    pktinfo_enabled(socket:setopt(Socket, {ipv6, recvpktinfo}, true)),
+    %% For IPv4 clients of this socket, see extract_source/1.
+    pktinfo_enabled(socket:setopt(Socket, {ip, pktinfo}, true));
+maybe_enable_pktinfo(_Socket, _Family, _BindAddr) ->
+    ok.
+
+%% Without it the kernel picks the address to answer from, so only a client
+%% of the main address can connect.
+pktinfo_enabled(ok) ->
+    ok;
+pktinfo_enabled({error, Reason}) ->
+    ?LOG_WARNING(#{what => local_address_unavailable, reason => Reason}).
 
 build_socket_state(Socket, BatchConfig) ->
     %% GSO is applied per-message via the UDP_SEGMENT cmsg in
@@ -1128,9 +1159,8 @@ flush_gso_runs(
     } = State
 ) ->
     Packets = lists:reverse(Buffer),
-    Dest = #{family => family(IP), addr => IP, port => Port},
     Runs = split_uniform_runs(Packets),
-    case send_runs(Socket, Dest, Runs) of
+    case send_runs(Socket, msg_head(State, IP, Port), Runs) of
         ok ->
             {ok, record_run_flush(State, Runs)};
         {gso_refused, Reason} ->
@@ -1194,59 +1224,55 @@ chunk_list(Packets, Size) ->
 %% `ok' when every run went out as given, `{gso_refused, Reason}' when
 %% the kernel refused a segmented send and its packets went out one by
 %% one instead.
-send_runs(Socket, Dest, Runs) ->
-    send_runs(Socket, Dest, Runs, ok).
+send_runs(Socket, Head, Runs) ->
+    send_runs(Socket, Head, Runs, ok).
 
-send_runs(_Socket, _Dest, [], Result) ->
+send_runs(_Socket, _Head, [], Result) ->
     Result;
-send_runs(Socket, Dest, [{single, Packet} | Rest], Result) ->
-    Msg = #{addr => Dest, iov => [normalize_packet(Packet)]},
-    case socket:sendmsg(Socket, Msg) of
-        ok -> send_runs(Socket, Dest, Rest, Result);
-        {ok, _RestData} -> send_runs(Socket, Dest, Rest, Result);
-        {error, emsgsize} -> send_runs(Socket, Dest, Rest, Result);
+send_runs(Socket, Head, [{single, Packet} | Rest], Result) ->
+    case socket:sendmsg(Socket, Head#{iov => [normalize_packet(Packet)]}) of
+        ok -> send_runs(Socket, Head, Rest, Result);
+        {ok, _RestData} -> send_runs(Socket, Head, Rest, Result);
+        {error, emsgsize} -> send_runs(Socket, Head, Rest, Result);
         {error, _} = Error -> Error
     end;
-send_runs(Socket, Dest, [{gso, _SegmentSize, Packets} | Rest], {gso_refused, _} = Result) ->
-    send_segments_then_runs(Socket, Dest, [normalize_packet(P) || P <- Packets], Rest, Result);
-send_runs(Socket, Dest, [{gso, SegmentSize, Packets} | Rest], ok) ->
+send_runs(Socket, Head, [{gso, _SegmentSize, Packets} | Rest], {gso_refused, _} = Result) ->
+    send_segments_then_runs(Socket, Head, [normalize_packet(P) || P <- Packets], Rest, Result);
+send_runs(Socket, Head, [{gso, SegmentSize, Packets} | Rest], ok) ->
     PacketIov = [normalize_packet(P) || P <- Packets],
-    case sendmsg_segmented(Socket, Dest, SegmentSize, PacketIov) of
+    case sendmsg_segmented(Socket, Head, SegmentSize, PacketIov) of
         ok ->
-            send_runs(Socket, Dest, Rest, ok);
+            send_runs(Socket, Head, Rest, ok);
         {ok, RestData} ->
             %% Kernel refused part of the segmented write: send the
             %% remainder segment-by-segment, then continue with the
             %% remaining runs (mirrors flush_gso_partial).
             Data = iolist_to_binary(RestData),
             send_segments_then_runs(
-                Socket, Dest, split_into_segments(Data, SegmentSize), Rest, ok
+                Socket, Head, split_into_segments(Data, SegmentSize), Rest, ok
             );
         {error, emsgsize} ->
-            send_segments_then_runs(Socket, Dest, PacketIov, Rest, ok);
+            send_segments_then_runs(Socket, Head, PacketIov, Rest, ok);
         {error, Reason} ->
-            send_segments_then_runs(Socket, Dest, PacketIov, Rest, {gso_refused, Reason})
+            send_segments_then_runs(Socket, Head, PacketIov, Rest, {gso_refused, Reason})
     end.
 
-sendmsg_segmented(Socket, Dest, SegmentSize, Iov) ->
-    socket:sendmsg(Socket, #{
-        addr => Dest,
-        iov => Iov,
-        ctrl => [#{level => udp, type => ?UDP_SEGMENT, data => <<SegmentSize:16/native>>}]
-    }).
+sendmsg_segmented(Socket, Head, SegmentSize, Iov) ->
+    Segment = #{level => udp, type => ?UDP_SEGMENT, data => <<SegmentSize:16/native>>},
+    socket:sendmsg(Socket, Head#{iov => Iov, ctrl => [Segment | maps:get(ctrl, Head, [])]}).
 
-send_segments_then_runs(Socket, Dest, Segments, Runs, Result) ->
-    case send_run_segments(Socket, Dest, Segments) of
-        ok -> send_runs(Socket, Dest, Runs, Result);
+send_segments_then_runs(Socket, Head, Segments, Runs, Result) ->
+    case send_run_segments(Socket, Head, Segments) of
+        ok -> send_runs(Socket, Head, Runs, Result);
         {error, _} = Error -> Error
     end.
 
-send_run_segments(_Socket, _Dest, []) ->
+send_run_segments(_Socket, _Head, []) ->
     ok;
-send_run_segments(Socket, Dest, [Packet | Rest]) ->
-    case socket:sendto(Socket, Packet, Dest) of
-        ok -> send_run_segments(Socket, Dest, Rest);
-        {error, emsgsize} -> send_run_segments(Socket, Dest, Rest);
+send_run_segments(Socket, Head, [Packet | Rest]) ->
+    case socket:sendmsg(Socket, Head#{iov => [Packet]}) of
+        ok -> send_run_segments(Socket, Head, Rest);
+        {error, emsgsize} -> send_run_segments(Socket, Head, Rest);
         {error, _} = Error -> Error
     end.
 
@@ -1259,8 +1285,7 @@ flush_individual_socket(
 ) ->
     %% Send each packet using sendmsg with iov (no flattening)
     Packets = lists:reverse(Buffer),
-    Dest = #{family => family(IP), addr => IP, port => Port},
-    case send_packets_socket(Socket, Dest, Packets, 0) of
+    case send_packets_socket(Socket, msg_head(State, IP, Port), Packets, 0) of
         {ok, _Sent} ->
             {ok, record_flush(State)};
         {error, Reason, _Sent} ->
@@ -1286,20 +1311,16 @@ flush_individual_genudp(
 %% Send packets using socket:sendmsg with iov (no flattening for socket backend).
 %% A datagram too large for the interface is lost alone, like a PMTU probe
 %% past the path MTU, not with the rest of the batch.
-send_packets_socket(_Socket, _Dest, [], Sent) ->
+send_packets_socket(_Socket, _Head, [], Sent) ->
     {ok, Sent};
-send_packets_socket(Socket, Dest, [Packet | Rest], Sent) ->
-    Msg = #{
-        addr => Dest,
-        iov => packet_iov(Packet)
-    },
-    case socket:sendmsg(Socket, Msg) of
+send_packets_socket(Socket, Head, [Packet | Rest], Sent) ->
+    case socket:sendmsg(Socket, Head#{iov => packet_iov(Packet)}) of
         ok ->
-            send_packets_socket(Socket, Dest, Rest, Sent + 1);
+            send_packets_socket(Socket, Head, Rest, Sent + 1);
         {ok, _Remaining} ->
             {error, partial_send, Sent};
         {error, emsgsize} ->
-            send_packets_socket(Socket, Dest, Rest, Sent);
+            send_packets_socket(Socket, Head, Rest, Sent);
         {error, Reason} ->
             {error, Reason, Sent}
     end.
@@ -1340,11 +1361,7 @@ do_send_immediate(
     end;
 do_send_immediate(#socket_state{socket = Socket, backend = socket} = State, IP, Port, Packet) ->
     %% Use sendmsg with iov - no flattening needed
-    Msg = #{
-        addr => #{family => family(IP), addr => IP, port => Port},
-        iov => packet_iov(Packet)
-    },
-    case socket:sendmsg(Socket, Msg) of
+    case socket:sendmsg(Socket, (msg_head(State, IP, Port))#{iov => packet_iov(Packet)}) of
         ok -> {ok, State};
         {ok, _Remaining} -> {error, partial_send};
         {error, Reason} -> {error, Reason}
@@ -1451,6 +1468,14 @@ record_run_flush(State, Runs) ->
             }
     end.
 
+%% What every sendmsg to a destination has in common.
+msg_head(#socket_state{source = Source}, IP, Port) ->
+    Head = #{addr => #{family => family(IP), addr => IP, port => Port}},
+    case Source of
+        [] -> Head;
+        _ -> Head#{ctrl => Source}
+    end.
+
 %% Get address family
 family({_, _, _, _}) -> inet;
 family({_, _, _, _, _, _, _, _}) -> inet6.
@@ -1483,18 +1508,44 @@ recv_gro(Socket, Timeout) ->
             case extract_gro_segment_size(Ctrl) of
                 undefined ->
                     %% No GRO - single packet
-                    {ok, {IP, Port}, [Data]};
+                    {ok, {IP, Port}, extract_source(Ctrl), [Data]};
                 SegmentSize ->
                     %% Split coalesced data into individual packets
                     Packets = split_gro_packets(Data, SegmentSize),
-                    {ok, {IP, Port}, Packets}
+                    {ok, {IP, Port}, extract_source(Ctrl), Packets}
             end;
         {ok, #{addr := #{addr := IP, port := Port}, iov := [Data]}} ->
             %% No control messages
-            {ok, {IP, Port}, [Data]};
+            {ok, {IP, Port}, [], [Data]};
         {error, _} = Error ->
             Error
     end.
+
+%% The control message to answer with. The interface index is left out, so
+%% that the answer is routed as before; only a link-local address needs it.
+%% A datagram from an IPv4 client of an IPv6 socket has both messages: the
+%% IPv4 one names a local address where the other can name a broadcast one,
+%% which nothing can be sent from.
+extract_source([]) ->
+    [];
+extract_source([#{level := ip, type := pktinfo, data := <<_:32, Local:4/binary, _/binary>>} | _]) ->
+    [#{level => ip, type => pktinfo, data => <<0:32, Local/binary, 0:32>>}];
+extract_source([
+    #{level := ipv6, type := pktinfo, data := <<Local:16/binary, Index:32, _/binary>>} | Rest
+]) ->
+    case extract_source(Rest) of
+        [] -> ipv6_source(Local, Index);
+        IPv4 -> IPv4
+    end;
+extract_source([_ | Rest]) ->
+    extract_source(Rest).
+
+ipv6_source(<<16#ff, _/binary>>, _Index) ->
+    [];
+ipv6_source(<<16#fe, 2#10:2, _/bitstring>> = Local, Index) ->
+    [#{level => ipv6, type => pktinfo, data => <<Local/binary, Index:32>>}];
+ipv6_source(Local, _Index) ->
+    [#{level => ipv6, type => pktinfo, data => <<Local/binary, 0:32>>}].
 
 extract_gro_segment_size([]) ->
     undefined;

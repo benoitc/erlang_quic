@@ -34,13 +34,24 @@ stays_for_a_migration_it_cannot_probe_test() ->
     S = quic_connection:maybe_handle_address_change(?NEW, 100, state(<<"own-cid1">>)),
     ?assertEqual(?OLD, S#state.remote_addr).
 
-pass_dcid_is_the_first_short_header_dcid_test() ->
+%% The ID a datagram was sent to, whatever its header; none in one that is too
+%% short to hold it.
+datagram_dcid_test() ->
     S = state(undefined),
-    ?assertEqual(
-        <<"own-cid0">>,
-        quic_connection:pass_dcid([<<16#c0, "long">>, <<16#41, "own-cid0", "rest">>], S)
-    ),
-    ?assertEqual(undefined, quic_connection:pass_dcid([<<16#c0, "long">>], S)).
+    ?assertEqual(<<"own-cid0">>, quic_connection:datagram_dcid(<<16#41, "own-cid0", "rest">>, S)),
+    ?assertEqual(<<"other">>, quic_connection:datagram_dcid(<<16#c0, 1:32, 5, "other", 0>>, S)),
+    [
+        ?assertEqual(undefined, quic_connection:datagram_dcid(D, S))
+     || D <- [<<>>, <<16#41, "own">>, <<16#c0, "long">>, <<16#c0, 1:32, 9, "other">>]
+    ].
+
+%% A batch is read in runs that were sent to one ID each, in the order they came.
+a_batch_is_split_where_the_id_changes_test() ->
+    S = state(undefined),
+    [A, B, C, D] = [<<16#41, "own-cid", N, I>> || {N, I} <- [{$0, 1}, {$0, 2}, {$1, 3}, {$0, 4}]],
+    ?assertEqual([[A, B], [C], [D]], quic_connection:by_dcid([A, B, C, D], S)),
+    ?assertEqual([[A, B]], quic_connection:by_dcid([A, B], S)),
+    ?assertEqual([], quic_connection:by_dcid([], S)).
 
 state(PassDCID) ->
     S0 = quic_connection_test_support:with_keys_and_socket(

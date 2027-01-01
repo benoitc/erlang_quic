@@ -56,8 +56,8 @@ send_runs(Runs) ->
     {ok, Port} = inet:port(Recv),
     {ok, S} = socket:open(inet, dgram, udp),
     try
-        Dest = #{family => inet, addr => ?LOCALHOST, port => Port},
-        Result = quic_socket:send_runs(S, Dest, Runs),
+        Head = #{addr => #{family => inet, addr => ?LOCALHOST, port => Port}},
+        Result = quic_socket:send_runs(S, Head, Runs),
         {Result, recv_all(Recv)}
     after
         socket:close(S),

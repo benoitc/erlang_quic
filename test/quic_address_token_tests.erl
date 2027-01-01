@@ -27,6 +27,23 @@ new_token_roundtrip_test() ->
     ?assertEqual(new_token, maps:get(kind, Decoded)),
     ?assertEqual(ok, quic_address_token:validate(Decoded, #{})).
 
+%% RFC 9000 Section 8.1.3: a token shows nothing of the client, and two are
+%% never the same.
+token_is_opaque_and_unique_test() ->
+    Addr = {{203, 0, 113, 77}, 51234},
+    Ts = now_ms(),
+    Tokens = [quic_address_token:encode_new_token(secret(), Addr, Ts) || _ <- lists:seq(1, 100)],
+    ?assertEqual(100, length(lists:usort(Tokens))),
+    [
+        ?assertEqual(nomatch, binary:match(T, [<<203, 0, 113, 77>>, <<51234:16>>, <<Ts:64>>]))
+     || T <- lists:sublist(Tokens, 1)
+    ],
+    <<First, Rest/binary>> = hd(Tokens),
+    ?assertEqual(
+        {error, signature_mismatch},
+        quic_address_token:decode(secret(), <<(First bxor 1), Rest/binary>>)
+    ).
+
 ipv6_roundtrip_test() ->
     Addr = {{0, 0, 0, 0, 0, 0, 0, 1}, 4433},
     Token = quic_address_token:encode_new_token(secret(), Addr, now_ms()),

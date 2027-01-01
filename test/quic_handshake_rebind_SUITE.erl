@@ -20,7 +20,10 @@
     control_plain_handshake/1,
     completes_after_a_rebind_before_the_first_reply/1,
     challenges_the_new_path/1,
-    owner_is_told_before_the_handshake_ends/1
+    the_challenge_comes_first_when_there_is_room/1,
+    owner_is_told_before_the_handshake_ends/1,
+    closes_when_no_address_validates/1,
+    a_lossy_handshake_leaves_time_to_validate/1
 ]).
 
 -define(CONNECT_MS, 15000).
@@ -33,7 +36,10 @@ all() ->
         control_plain_handshake,
         completes_after_a_rebind_before_the_first_reply,
         challenges_the_new_path,
-        owner_is_told_before_the_handshake_ends
+        the_challenge_comes_first_when_there_is_room,
+        owner_is_told_before_the_handshake_ends,
+        closes_when_no_address_validates,
+        a_lossy_handshake_leaves_time_to_validate
     ].
 
 init_per_suite(Config) ->
@@ -65,8 +71,8 @@ completes_after_a_rebind_before_the_first_reply(_Config) ->
     end).
 
 %% RFC 9000 Section 9: a peer that moves before the handshake is
-%% confirmed is either dropped or validated. The server follows it, so the
-%% first thing it sends to the new address is a PATH_CHALLENGE.
+%% confirmed is either dropped or validated. The server follows it, and
+%% challenges the new address.
 challenges_the_new_path(_Config) ->
     with_server(fun(Port) ->
         Self = self(),
@@ -77,16 +83,16 @@ challenges_the_new_path(_Config) ->
         Conn = connect_through_bridge(Port, #{rebind_at => 2, drop_in => Record}, Self),
         connected_within(Conn, ?CONNECT_MS),
         echo_roundtrip(Conn),
-        First =
-            receive
-                {new_path_datagram, D} -> D
-            after 0 -> ct:fail("nothing on the new path")
-            end,
-        ?assertMatch(<<0:1, 1:1, _/bitstring>>, First),
         {_, #state{app_keys = {ClientKeys, ServerKeys}, dcid = DCID, cfg = #conn_cfg{scid = SCID}}} =
             sys:get_state(Conn),
-        {path_challenge, Challenge} =
-            lists:keyfind(path_challenge, 1, short_frames(ServerKeys, SCID, First)),
+        %% Before or after the handshake packets: that depends on the room
+        %% they leave.
+        NewPath = recorded(new_path_datagram),
+        [Challenge | _] = [
+            C
+         || <<0:1, 1:1, _/bitstring>> = D <- NewPath,
+            {path_challenge, C} <- short_frames(ServerKeys, SCID, D)
+        ],
         Responses = [
             R
          || D <- recorded(client_datagram),
@@ -95,6 +101,46 @@ challenges_the_new_path(_Config) ->
         ?assert(lists:member(Challenge, Responses)),
         quic:close(Conn, normal)
     end).
+
+%% The client repeats its hello from a new port, as nothing came back to the
+%% old one. The flight of a server with a small certificate leaves room for a
+%% challenge, and the QUIC Interop Runner wants one in the first packet to a
+%% new address.
+the_challenge_comes_first_when_there_is_room(Config) ->
+    {ok, #{port := Port}} =
+        Server = quic_test_echo_server:start(ec_certificate(?config(priv_dir, Config))),
+    try
+        Test = self(),
+        Record = fun(Pkt, _N) ->
+            Test ! {new_path_datagram, Pkt},
+            false
+        end,
+        Conn = connect_through_bridge(Port, #{rebind_at => 2, drop_in => Record}, Test),
+        connected_within(Conn, ?CONNECT_MS),
+        echo_roundtrip(Conn),
+        {_, #state{app_keys = {_, ServerKeys}, cfg = #conn_cfg{scid = SCID}}} = sys:get_state(Conn),
+        [First | _] = recorded(new_path_datagram),
+        ?assertMatch(<<0:1, 1:1, _/bitstring>>, First),
+        ?assertMatch(
+            {path_challenge, _},
+            lists:keyfind(path_challenge, 1, short_frames(ServerKeys, SCID, First))
+        ),
+        quic:close(Conn, normal)
+    after
+        quic_test_echo_server:stop(element(2, Server))
+    end.
+
+ec_certificate(Dir) ->
+    [Cert, Key] = [filename:join(Dir, F) || F <- ["ec_cert.pem", "ec_key.pem"]],
+    Out = os:cmd(
+        "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 "
+        "-subj /CN=localhost -keyout " ++ Key ++ " -out " ++ Cert
+    ),
+    {ok, CertPem} = file:read_file(Cert),
+    {ok, KeyPem} = file:read_file(Key),
+    [{'Certificate', Der, _}] = public_key:pem_decode(CertPem),
+    ct:pal("~s", [Out]),
+    #{cert => Der, key => quic_test_echo_server:decode_key(KeyPem)}.
 
 %% With notify_peer_address the server's owner hears of the new port, and
 %% what it hears agrees with quic:peername/1.
@@ -129,6 +175,48 @@ owner_is_told_before_the_handshake_ends(_Config) ->
     after
         quic_test_echo_server:stop(Server)
     end.
+
+%% RFC 9000 Section 9.3.2: the client moved before its first address was
+%% validated and never answers the PATH_CHALLENGE at the second. The server
+%% has no validated address to go back to, so it closes, silently.
+closes_when_no_address_validates(_Config) ->
+    Test = self(),
+    {ok, Server} = quic_test_echo_server:start(#{
+        connection_handler => fun(ConnPid, _ConnRef) ->
+            ok = quic:set_owner_sync(ConnPid, Test),
+            {ok, Test}
+        end
+    }),
+    try
+        ShortHeader = fun
+            (<<0:1, _/bitstring>>, _N) -> true;
+            (_, _N) -> false
+        end,
+        Conn = connect_through_bridge(maps:get(port, Server), #{
+            rebind_at => 2, drop_in => ShortHeader
+        }),
+        receive
+            {quic, ServerConn, {closed, Reason}} when ServerConn =/= Conn ->
+                ?assertEqual(path_validation_failed, Reason)
+        after 20000 -> ct:fail("still open")
+        end,
+        quic:close(Conn, normal)
+    after
+        quic_test_echo_server:stop(Server)
+    end.
+
+%% The server's replies are lost for longer than a validation may take. The
+%% client can only answer the challenge once its handshake is over, and
+%% gets the whole time from there.
+a_lossy_handshake_leaves_time_to_validate(_Config) ->
+    with_server(fun(Port) ->
+        Until = erlang:monotonic_time(millisecond) + 4000,
+        Lossy = fun(_, _N) -> erlang:monotonic_time(millisecond) < Until end,
+        Conn = connect_through_bridge(Port, #{rebind_at => 2, drop_in => Lossy}),
+        connected_within(Conn, 2 * ?CONNECT_MS),
+        echo_roundtrip(Conn),
+        quic:close(Conn, normal)
+    end).
 
 %%====================================================================
 %% Harness

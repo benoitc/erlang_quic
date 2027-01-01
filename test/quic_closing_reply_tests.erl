@@ -100,7 +100,7 @@ state(Peer) ->
             quic_connection_test_support:state_with_keys(server), 10
         )
     ),
-    S0#state{coalesce = false, remote_addr = Peer}.
+    quic_connection_test_support:confirmed(S0#state{coalesce = false, remote_addr = Peer}).
 
 with_peer(Fun) ->
     {ok, Sock} = gen_udp:open(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}]),

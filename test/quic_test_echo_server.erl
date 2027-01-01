@@ -10,7 +10,7 @@
 
 -module(quic_test_echo_server).
 
--export([start/0, start/1, stop/1, client_opts/0, cert_and_key/0]).
+-export([start/0, start/1, stop/1, client_opts/0, cert_and_key/0, decode_key/1]).
 
 -type handle() :: #{name := atom(), port := inet:port_number()}.
 
@@ -144,6 +144,7 @@ generate_self_signed() ->
     os:cmd(Cmd),
     {ok, CertPem} = file:read_file(Cert),
     {ok, KeyPem} = file:read_file(Key),
+    ok = file:del_dir_r(Tmp),
     [{'Certificate', CertDer, _}] = public_key:pem_decode(CertPem),
     {ok, CertDer, decode_key(KeyPem)}.
 
@@ -160,4 +161,4 @@ decode_key(KeyPem) ->
     end.
 
 random_suffix() ->
-    integer_to_list(erlang:unique_integer([positive, monotonic])).
+    binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(8), lowercase)).
