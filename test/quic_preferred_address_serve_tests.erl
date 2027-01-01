@@ -17,7 +17,7 @@
 stays_on_the_original_address_until_validated_test() ->
     with_sockets(fun(Pref, Peer) ->
         S0 = server(true),
-        S1 = quic_connection:maybe_handle_address_change({path, Pref, Peer}, 1200, S0),
+        S1 = to_preferred(Pref, Peer, S0),
         ?assertEqual(?OLD, S1#state.remote_addr),
         ?assertEqual(S0#state.socket, S1#state.socket),
         ?assertMatch(
@@ -29,11 +29,20 @@ stays_on_the_original_address_until_validated_test() ->
 moves_at_once_to_a_path_it_already_validated_test() ->
     with_sockets(fun(Pref, Peer) ->
         Validated = #path_state{
-            remote_addr = Peer, via = Pref, status = validated, dcid = <<"spare-ci">>, dcid_seq = 1
+            remote_addr = Peer,
+            via = Pref,
+            status = validated,
+            dcid = <<"spare-ci">>,
+            dcid_seq = 1,
+            peer_dcid = <<"own-cid1">>
         },
         S0 = server(true),
-        S1 = S0#state{mig = (S0#state.mig)#mig{alt_paths = [Validated]}},
-        S2 = quic_connection:maybe_handle_address_change({path, Pref, Peer}, 1200, S1),
+        S1 = S0#state{
+            mig = (S0#state.mig)#mig{
+                alt_paths = [Validated]
+            }
+        },
+        S2 = to_preferred(Pref, Peer, S1),
         ?assertEqual(Peer, S2#state.remote_addr),
         ?assertEqual(Pref, S2#state.socket),
         ?assertEqual(undefined, quic_connection_test_support:pending_peer_path(S2))
@@ -54,7 +63,10 @@ zero_length_cid_probe_is_answered_test() ->
     with_peer_socket(fun(Pref, Peer, PeerSock) ->
         %% The probe brought 1232 bytes, room for a full-size answer.
         S = zero_length_server(Peer),
-        S0 = S#state{current_packet_via = Pref, mig = (S#state.mig)#mig{pass_rx = 1232}},
+        S0 = S#state{
+            current_packet_via = Pref,
+            mig = (S#state.mig)#mig{pass_rx = 1232, pass_dcid = <<"own-cid1">>}
+        },
         S1 = quic_connection:answer_probe_on_new_path(Peer, [<<"challeng">>], S0),
         ?assertMatch(
             [#path_state{remote_addr = Peer, via = Pref, dcid = <<>>, status = validating}],
@@ -69,13 +81,20 @@ zero_length_cid_probe_is_answered_test() ->
 zero_length_cid_move_is_validated_test() ->
     with_peer_socket(fun(Pref, Peer, _PeerSock) ->
         S0 = zero_length_server(Peer),
-        S1 = quic_connection:maybe_handle_address_change({path, Pref, Peer}, 1200, S0),
+        S1 = to_preferred(Pref, Peer, S0),
         ?assertEqual(S0#state.socket, S1#state.socket),
         ?assertMatch(
             #path_state{remote_addr = Peer, via = Pref, dcid = <<>>, status = validating},
             quic_connection_test_support:pending_peer_path(S1)
         )
     end).
+
+%% The client moves to the preferred address, which it sends to another ID of
+%% ours (Section 9.5).
+to_preferred(Pref, Peer, #state{mig = Mig} = S) ->
+    quic_connection:maybe_handle_address_change(
+        {path, Pref, Peer}, 1200, S#state{mig = Mig#mig{pass_dcid = <<"own-cid1">>}}
+    ).
 
 %% A connected server whose client uses a zero-length CID from Peer.
 zero_length_server(Peer) ->

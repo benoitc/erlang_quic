@@ -470,7 +470,16 @@ use.
 A client moving to the preferred address is the exception to step 1: the server
 answers from the original one until the new path is validated (Section 9.6.2). A
 challenge from the client there is answered as part of that path, under its
-connection ID and within its limit. Once the server has moved, a newer packet at
+connection ID and within its limit. There is no way back, so the server makes sure
+first. The client has to answer the challenge there under the ID of ours that told
+of its move (`answered_under/3`). It uses each of our IDs at one of our addresses
+only (Section 9.5), so a packet that comes to another one moves nothing
+(`belongs_elsewhere/3`). `homes` in `#mig{}` holds that address: where the ID was
+seen first, at the preferred address only if the client has probed there. A few
+newest packets in a row that come to another one change it, or the next probe while
+the client has only probed, so a copied packet can mislead the server for as long
+as packets are copied, and no longer. Once the
+server has moved, a newer packet at
 the original address is dropped after it is decrypted (`drop_unwanted/2`), and a
 delayed one is read.
 

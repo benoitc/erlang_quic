@@ -264,18 +264,24 @@ a_client_heard_again_on_the_listening_socket_keeps_its_id_test() ->
             Mig = S1#state.mig,
             S2 = S1#state{mig = Mig#mig{validated_addr = Validated}},
             S3 = quic_connection:server_recv_pass(
-                [packet(2, [ping], <<"own-cid2">>, S2)], ?OTHER_IP, Via, S2
+                [
+                    packet(PN, F, <<"own-cid2">>, S2)
+                 || {PN, F} <- [{2, [{path_challenge, <<2:64>>}]}, {3, [ping]}]
+                ],
+                ?OTHER_IP,
+                Via,
+                S2
             ),
             ?assertMatch(
                 #path_state{via = Via, dcid = <<"spare-c1">>},
                 quic_connection_test_support:pending_peer_path(S3)
             ),
-            S4 = arrives(3, [ping], ?THIRD_IP, S3),
+            S4 = arrives(4, [ping], ?THIRD_IP, S3),
             ?assertEqual({?THIRD_IP, <<"spare-c2">>}, {S4#state.remote_addr, S4#state.dcid}),
             ?assertEqual([<<"spare-c1">>], retired(S4)),
             ?assertEqual(Validated, (S4#state.mig)#mig.validated_addr),
             %% With another ID of ours it needs one for that.
-            S5 = arrives(3, [ping], <<"own-cid3">>, ?THIRD_IP, S3),
+            S5 = arrives(4, [ping], <<"own-cid3">>, ?THIRD_IP, S3),
             ?assertNotEqual(?THIRD_IP, S5#state.remote_addr)
         end,
         [?FIRST, none]
@@ -289,7 +295,11 @@ the_id_of_a_replaced_path_does_not_stay_behind_test() ->
     Pass = fun(PN, OwnCID, Addr, S) ->
         quic_connection:server_recv_pass([packet(PN, [ping], OwnCID, S)], Addr, Via, S)
     end,
-    S1 = Pass(1, <<"own-cid1">>, ?OTHER_IP, connected(server(3, 1))),
+    S0 = connected(server(3, 1)),
+    Probe = packet(0, [{path_challenge, <<1:64>>}], <<"own-cid1">>, S0),
+    S1 = Pass(
+        1, <<"own-cid1">>, ?OTHER_IP, quic_connection:server_recv_pass([Probe], ?OTHER_IP, Via, S0)
+    ),
     S2 = quic_connection:abandon_peer_validation(S1),
     S3 = Pass(2, <<"own-cid1">>, ?THIRD_IP, S2),
     S4 = Pass(3, <<"own-cid2">>, ?OTHER_IP, new_id(2, 0, S3)),
@@ -299,6 +309,269 @@ the_id_of_a_replaced_path_does_not_stay_behind_test() ->
         quic_connection_test_support:pending_peer_path(S4)
     ),
     ?assertEqual([<<"spare-c1">>], retired(S4)).
+
+%% A packet that was sent to the ID the client uses on the path in use does not
+%% move it to the preferred address, where it has to use another: someone copied
+%% it. The server goes on where it is, also when the client has probed there,
+%% and reads what the client sends next.
+a_packet_copied_to_the_preferred_address_moves_nothing_test() ->
+    {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
+    Read = fun(PN, Frames, OwnCID, Addr, To, S) ->
+        quic_connection:server_recv_pass([packet(PN, Frames, OwnCID, S)], Addr, To, S)
+    end,
+    S1 = connected(server(4, 2)),
+    S2 = Read(1, [{path_challenge, <<1:64>>}], <<"own-cid1">>, ?FIRST, Via, S1),
+    [#path_state{challenge_data = Data}] = quic_connection_test_support:alt_paths(S2),
+    Probed = Read(2, [{path_response, Data}], <<"own-cid1">>, ?FIRST, Via, S2),
+    ?assertMatch([#path_state{status = validated}], quic_connection_test_support:alt_paths(Probed)),
+    [
+        begin
+            Copied = Read(3, [ping], <<"own-cid0">>, From, Via, Before),
+            ?assertEqual({?FIRST, S1#state.socket}, {Copied#state.remote_addr, Copied#state.socket}),
+            ?assertEqual(undefined, quic_connection_test_support:pending_peer_path(Copied)),
+            Next = Read(4, [ping], <<"own-cid0">>, ?FIRST, undefined, Copied),
+            ?assertEqual(4, (Next#state.pn_app)#pn_space.largest_recv)
+        end
+     || Before <- [S1, Probed], From <- [?FIRST, ?OTHER_IP]
+    ],
+    %% The client's own packet does move it.
+    Moved = Read(3, [ping], <<"own-cid1">>, ?FIRST, Via, Probed),
+    ?assertEqual(Via, Moved#state.socket),
+    %% On its way there, a copy does not change the ID of that path.
+    Going = Read(2, [ping], <<"own-cid1">>, ?FIRST, Via, S2),
+    ?assertMatch(
+        #path_state{peer_dcid = <<"own-cid1">>},
+        quic_connection_test_support:pending_peer_path(
+            Read(3, [ping], <<"own-cid0">>, ?FIRST, Via, Going)
+        )
+    ),
+    gen_udp:close(Via).
+
+%% The ID the client uses at the preferred address belongs there once it has
+%% answered from there. A copy that comes to the listening socket, from any
+%% address, neither moves the client nor makes that ID one of the original
+%% address, so the client is followed when it goes on.
+a_packet_copied_to_the_original_address_moves_nothing_test() ->
+    {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
+    Read = fun(PN, Frames, Addr, To, S) ->
+        quic_connection:server_recv_pass(
+            [packet(PN, Frames, <<"own-cid1">>, S)], Addr, To, S
+        )
+    end,
+    S1 = Read(1, [{path_challenge, <<1:64>>}], ?FIRST, Via, connected(server(4, 2))),
+    [#path_state{challenge_data = Data}] = quic_connection_test_support:alt_paths(S1),
+    S2 = Read(2, [{path_response, Data}], ?FIRST, Via, S1),
+    lists:foreach(
+        fun({Before, From}) ->
+            Copied = Read(3, [ping], From, undefined, Before),
+            ?assertEqual(?FIRST, Copied#state.remote_addr),
+            ?assertEqual(undefined, quic_connection_test_support:pending_peer_path(Copied)),
+            Next = Read(4, [ping], ?FIRST, Via, Copied),
+            case quic_connection_test_support:pending_peer_path(Next) of
+                undefined ->
+                    ?assertEqual(Via, Next#state.socket);
+                #path_state{via = Via, challenge_data = Again} ->
+                    Moved = Read(5, [{path_response, Again}], ?FIRST, Via, Next),
+                    ?assertEqual(Via, Moved#state.socket)
+            end
+        end,
+        [{S, From} || S <- [S1, S2], From <- [?FIRST, ?THIRD_IP]]
+    ),
+    gen_udp:close(Via).
+
+%% The client starts to use another ID where it is, and the first packet under
+%% it is copied to the preferred address. The challenge from there is answered
+%% by a client that stays: where it is, or from there under yet another ID. The
+%% server stays too, and goes on reading what the client sends.
+a_client_that_stays_is_not_moved_by_its_answer_test() ->
+    {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
+    Read = fun(PN, Frames, OwnCID, To, S) ->
+        quic_connection:server_recv_pass([packet(PN, Frames, OwnCID, S)], ?FIRST, To, S)
+    end,
+    S0 = connected(server(4, 2)),
+    %% The client has to have probed there (Section 9.6.2).
+    Early = Read(1, [ping], <<"own-cid1">>, Via, S0),
+    ?assertEqual(
+        {undefined, []}, {
+            quic_connection_test_support:pending_peer_path(Early),
+            quic_connection_test_support:alt_paths(Early)
+        }
+    ),
+    Probed = Read(0, [{path_challenge, <<1:64>>}], <<"own-cid2">>, Via, S0),
+    Copied = Read(1, [ping], <<"own-cid1">>, Via, Probed),
+    #path_state{challenge_data = Data, dcid = There} =
+        quic_connection_test_support:pending_peer_path(Copied),
+    lists:foreach(
+        fun({OwnCID, To}) ->
+            S1 = Read(2, [{path_response, Data}], OwnCID, To, Copied),
+            ?assertEqual({S0#state.socket, <<"peer-cid">>}, {S1#state.socket, S1#state.dcid}),
+            ?assertEqual(undefined, quic_connection_test_support:pending_peer_path(S1)),
+            ?assertEqual(idle, (S1#state.mig)#mig.migration_state),
+            ?assertMatch(
+                [#path_state{status = validated, dcid = There}],
+                quic_connection_test_support:alt_paths(S1)
+            ),
+            S2 = Read(3, [ping], <<"own-cid1">>, undefined, S1),
+            Again = Read(4, [ping], <<"own-cid1">>, Via, S2),
+            ?assertEqual(S0#state.socket, Again#state.socket),
+            S3 = lists:foldl(
+                fun(PN, S) -> Read(PN, [ping], <<"own-cid1">>, undefined, S) end,
+                Again,
+                [5, 6, 7, 8]
+            ),
+            ?assertEqual(8, (S3#state.pn_app)#pn_space.largest_recv),
+            %% A NAT can still move it.
+            S4 = arrives(9, [ping], ?OTHER_PORT, S3),
+            ?assertEqual(?OTHER_PORT, S4#state.remote_addr)
+        end,
+        [{<<"own-cid1">>, undefined}, {<<"own-cid2">>, Via}]
+    ),
+    %% The client that did move answers from there under the same ID.
+    Moved = Read(2, [{path_response, Data}], <<"own-cid1">>, Via, Copied),
+    ?assertEqual({Via, There}, {Moved#state.socket, Moved#state.dcid}),
+    ?assertMatch({Via, _}, quic_connection:home_of(<<"own-cid1">>, Moved)),
+    gen_udp:close(Via).
+
+%% Someone who copies the client's packets ahead of them, answers and all, can
+%% make the server take an ID for one of another address. That lasts no longer
+%% than the copying: a few packets of the client put it right, and it is
+%% followed to the preferred address.
+the_address_of_an_id_follows_the_client_test() ->
+    {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
+    Read = fun(PN, Frames, Addr, To, S) ->
+        quic_connection:server_recv_pass(
+            [packet(PN, Frames, <<"own-cid1">>, S)], Addr, To, S
+        )
+    end,
+    Home = fun(S) -> element(1, quic_connection:home_of(<<"own-cid1">>, S)) end,
+    Probed = Read(1, [{path_challenge, <<1:64>>}], ?FIRST, Via, connected(server(6, 4))),
+    ?assertEqual(Via, Home(Probed)),
+    Copied = lists:foldl(
+        fun(PN, S) -> Read(PN, [ping], ?THIRD_IP, undefined, S) end, Probed, [2, 3, 4]
+    ),
+    ?assertEqual({Via, ?FIRST}, {Home(Copied), Copied#state.remote_addr}),
+    %% One of the client's own starts the count again.
+    ?assertEqual(
+        Via, Home(Read(6, [ping], ?THIRD_IP, undefined, Read(5, [ping], ?FIRST, Via, Copied)))
+    ),
+    Taken = Read(5, [ping], ?THIRD_IP, undefined, Copied),
+    ?assertEqual({undefined, ?THIRD_IP}, {Home(Taken), Taken#state.remote_addr}),
+    %% The copying stops.
+    Back = lists:foldl(
+        fun(PN, S) -> Read(PN, [ping], ?FIRST, Via, S) end, Taken, [6, 7, 8, 9]
+    ),
+    #path_state{via = Via, challenge_data = Data} =
+        quic_connection_test_support:pending_peer_path(Back),
+    Moved = Read(10, [{path_response, Data}], ?FIRST, Via, Back),
+    ?assertEqual({Via, ?FIRST}, {Moved#state.socket, Moved#state.remote_addr}),
+    gen_udp:close(Via).
+
+%% The same when the client's probe was copied and the server never saw it come
+%% to the preferred address (Section 9.6.2).
+a_client_whose_probe_was_copied_is_followed_test() ->
+    {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
+    Send = fun(PN, S) ->
+        quic_connection:server_recv_pass(
+            [packet(PN, [ping], <<"own-cid1">>, S)], ?FIRST, Via, S
+        )
+    end,
+    S3 = lists:foldl(Send, connected(server(4, 2)), [1, 2, 3]),
+    ?assertEqual(undefined, quic_connection_test_support:pending_peer_path(S3)),
+    ?assertMatch(
+        #path_state{via = Via}, quic_connection_test_support:pending_peer_path(Send(4, S3))
+    ),
+    %% The ID of the handshake stays with the address the client connected to.
+    Copies = lists:foldl(
+        fun(PN, S) ->
+            quic_connection:server_recv_pass(
+                [packet(PN, [ping], <<"own-cid0">>, S)], ?FIRST, Via, S
+            )
+        end,
+        connected(server(4, 2)),
+        lists:seq(1, 20)
+    ),
+    ?assertEqual(undefined, quic_connection_test_support:pending_peer_path(Copies)),
+    gen_udp:close(Via).
+
+%% A copy of the client's first probe came to the original address ahead of it.
+%% The client gets no answer and probes again, and is answered where it probes.
+a_probe_repeated_after_a_copy_is_answered_test() ->
+    with_socket(fun(Addr, Sock) ->
+        {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
+        Probe = fun(PN, From, To, S) ->
+            quic_connection:server_recv_pass(
+                [packet(PN, [{path_challenge, <<PN:64>>}], <<"own-cid1">>, S)], From, To, S
+            )
+        end,
+        S0 = (connected(server(4, 3)))#state{remote_addr = Addr},
+        S1 = Probe(1, ?THIRD_IP, undefined, S0),
+        ?assertEqual([], received(Sock)),
+        S2 = Probe(2, Addr, Via, S1),
+        ?assertMatch([_], received(Sock)),
+        %% Once the client sends data there, a probe copied elsewhere says
+        %% nothing of it.
+        S3 = quic_connection:server_recv_pass(
+            [packet(3, [ping], <<"own-cid1">>, S2)], Addr, Via, S2
+        ),
+        ?assertEqual({Via, 0}, quic_connection:home_of(<<"own-cid1">>, S3)),
+        S4 = Probe(4, ?THIRD_IP, undefined, S3),
+        ?assertEqual({Via, 0}, quic_connection:home_of(<<"own-cid1">>, S4)),
+        gen_udp:close(Via)
+    end).
+
+%% Only packets in a row count: one where the client is starts over.
+copies_between_packets_of_the_client_do_not_add_up_test() ->
+    {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
+    #state{mig = Mig} = S = connected(server(4, 2)),
+    Read = fun(PN, To, S0) ->
+        quic_connection:server_recv_pass(
+            [packet(PN, [ping], <<"own-cid1">>, S0)], ?FIRST, To, S0
+        )
+    end,
+    Last = lists:foldl(
+        fun(PN, S0) -> Read(2 * PN + 1, undefined, Read(2 * PN, Via, S0)) end,
+        S#state{mig = Mig#mig{peer_dcid = <<"own-cid1">>}},
+        lists:seq(1, 10)
+    ),
+    gen_udp:close(Via),
+    ?assertEqual({undefined, 0}, quic_connection:home_of(<<"own-cid1">>, Last)).
+
+%% An answer that comes in at another address validates the path in use all the
+%% same (Section 8.2.3), and does not change which ID the client has there.
+an_answer_from_elsewhere_keeps_the_id_of_the_path_test() ->
+    {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
+    S1 = move(?OTHER_PORT, connected(server(4, 2))),
+    #path_state{challenge_data = Data} = quic_connection_test_support:pending_peer_path(S1),
+    S2 = quic_connection:server_recv_pass(
+        [packet(1, [{path_response, Data}], <<"own-cid0">>, S1)], ?OTHER_PORT, Via, S1
+    ),
+    ?assertEqual(undefined, quic_connection_test_support:pending_peer_path(S2)),
+    S3 = arrives(2, [ping], <<"own-cid0">>, {{127, 0, 0, 1}, 40010}, S2),
+    ?assertEqual({{127, 0, 0, 1}, 40010}, S3#state.remote_addr),
+    gen_udp:close(Via).
+
+%% However many IDs the client goes through, few are kept: those it retired go.
+few_homes_are_kept_test() ->
+    Seen = fun(N, S) -> quic_connection:seen_at(undefined, <<N:64>>, 1, S) end,
+    Most = lists:foldl(
+        fun(N, S) ->
+            Next = Seen(N, S),
+            ?assert(map_size((Next#state.mig)#mig.homes) =< 17),
+            Next
+        end,
+        server(2, 0),
+        lists:seq(1, 2000)
+    ),
+    ?assertMatch({undefined, 0}, quic_connection:home_of(<<2000:64>>, Most)).
+
+%% What is known of an ID goes with it.
+a_retired_id_belongs_nowhere_test() ->
+    #state{mig = Mig, cid_pool_state = Pool} = S0 = server(2, 0),
+    {Pool1, Seq, _} = quic_cid:issue_cid(Pool, <<"own-cid1">>, undefined),
+    S1 = quic_connection:handle_retire_connection_id(Seq, S0#state{
+        cid_pool_state = Pool1, mig = Mig#mig{homes = #{<<"own-cid1">> => {undefined, 0}}}
+    }),
+    ?assertEqual(#{}, (S1#state.mig)#mig.homes).
 
 %% In the handshake the client can give no spare ID. It goes from the ID it
 %% made up to the one it was told to use (Section 7.2), and may be moved by a
@@ -387,11 +660,11 @@ turn(probed_path, Ack) ->
     {Moved, given(), <<"spare-c2">>};
 turn(late_answer, Ack) ->
     {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
-    S0 = quic_connection:maybe_handle_address_change({path, Via, ?FIRST}, 1200, server(2, 1)),
+    S0 = to_preferred(Via, ?FIRST, server(2, 1)),
     #path_state{challenge_data = Data} = quic_connection_test_support:pending_peer_path(S0),
     %% The one that is left is in use on the other socket (Section 9.5): the
     %% path that answered is taken with the next.
-    Waits = quic_connection:handle_path_response(Data, all_retired(Ack, S0)),
+    Waits = answered_at(Via, Data, all_retired(Ack, S0)),
     ?assertEqual({S0#state.socket, <<"spare-c2">>}, {Waits#state.socket, Waits#state.dcid}),
     {keep_state, Later} = quic_connection:handle_path_validation_timeout(Waits),
     ?assertEqual(
@@ -744,15 +1017,20 @@ the_path_in_use_is_challenged_test() ->
     with_socket(fun(Addr, Sock) ->
         {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
         #state{mig = Mig} = S0 = (server(4, 2))#state{remote_addr = Addr},
-        S1 = quic_connection:maybe_handle_address_change({path, Via, Addr}, 1200, S0),
+        S1 = to_preferred(Via, Addr, S0),
         ?assertEqual(Addr, (quic_connection_test_support:old_path(S1))#path_state.remote_addr),
         ?assertEqual(2, length(received(Sock))),
         Probed = #path_state{
-            remote_addr = Addr, via = Via, status = validated, dcid = <<"spare-c1">>, dcid_seq = 1
+            remote_addr = Addr,
+            via = Via,
+            status = validated,
+            dcid = <<"spare-c1">>,
+            dcid_seq = 1,
+            peer_dcid = <<"own-cid1">>
         },
-        S2 = quic_connection:maybe_handle_address_change(
-            {path, Via, Addr}, 1200, S0#state{mig = Mig#mig{alt_paths = [Probed]}}
-        ),
+        S2 = to_preferred(Via, Addr, S0#state{
+            mig = Mig#mig{alt_paths = [Probed]}
+        }),
         ?assertEqual(Via, S2#state.socket),
         ?assertMatch([_ | _], [D || D <- received(Sock), byte_size(D) >= 1200]),
         gen_udp:close(Via)
@@ -1092,7 +1370,7 @@ going_back_leaves_no_limit_on_the_validated_address_test() ->
 a_probe_counts_its_own_size_test() ->
     {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
     #state{mig = Mig} =
-        S1 = quic_connection:maybe_handle_address_change({path, Via, ?FIRST}, 1200, server(4, 3)),
+        S1 = to_preferred(Via, ?FIRST, server(4, 3)),
     #state{mig = Counted} = quic_connection:account_path_recv(
         ?FIRST, Via, 60, S1#state{mig = Mig#mig{pass_rx = 9000}}
     ),
@@ -1150,7 +1428,7 @@ a_kept_probe_counts_its_own_id_test() ->
 a_validation_under_way_is_not_restarted_test() ->
     {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
     Send = fun(S) ->
-        quic_connection:maybe_handle_address_change({path, Via, ?FIRST}, 1200, S)
+        to_preferred(Via, ?FIRST, S)
     end,
     S1 = Send(server(4, 3)),
     #path_state{challenge_data = Data, dcid = DCID} =
@@ -1161,7 +1439,7 @@ a_validation_under_way_is_not_restarted_test() ->
         quic_connection_test_support:pending_peer_path(S2)
     ),
     ?assertEqual([], retired(S2)),
-    ?assertEqual(Via, (quic_connection:handle_path_response(Data, S2))#state.socket),
+    ?assertEqual(Via, (answered_at(Via, Data, S2))#state.socket),
     gen_udp:close(Via).
 
 %% A client on its way to the preferred address moves again before it
@@ -1169,9 +1447,7 @@ a_validation_under_way_is_not_restarted_test() ->
 the_id_of_a_replaced_path_is_retired_test() ->
     {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
     To = fun(Port, S) ->
-        quic_connection:maybe_handle_address_change(
-            {path, Via, {{127, 0, 0, 1}, Port}}, 1200, S
-        )
+        to_preferred(Via, {{127, 0, 0, 1}, Port}, S)
     end,
     ID = fun(S) -> (quic_connection_test_support:pending_peer_path(S))#path_state.dcid end,
     S1 = To(40011, server(4, 3)),
@@ -1191,7 +1467,7 @@ another_ip_validated_behind_a_pending_move_starts_anew_test() ->
             S1 = move(Addr, grown(server(6, 3))),
             #path_state{challenge_data = Data} = quic_connection_test_support:pending_peer_path(S1),
             {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
-            S2 = quic_connection:maybe_handle_address_change({path, Via, Addr}, 1200, S1),
+            S2 = to_preferred(Via, Addr, S1),
             S3 = quic_connection:handle_path_response(Data, S2),
             ?assertEqual(undefined, (S3#state.mig)#mig.validated_addr),
             ?assertEqual(Fresh, cwnd(S3) =:= cwnd(server(1, 0))),
@@ -1245,6 +1521,19 @@ arrives(PN, Frames, OwnCID, Addr, State) ->
     quic_connection:server_recv_pass(
         [packet(PN, Frames, OwnCID, State)], Addr, undefined, State
     ).
+
+%% The client moves to the preferred address, which it sends to another ID of
+%% ours (Section 9.5).
+to_preferred(Via, Addr, #state{mig = Mig} = State) ->
+    quic_connection:maybe_handle_address_change(
+        {path, Via, Addr}, 1200, State#state{mig = Mig#mig{pass_dcid = <<"own-cid1">>}}
+    ).
+
+%% The client answers from there, under that ID.
+answered_at(Via, Data, #state{mig = Mig} = State) ->
+    quic_connection:handle_path_response(Data, State#state{
+        current_packet_via = Via, mig = Mig#mig{pass_dcid = <<"own-cid1">>}
+    }).
 
 %% The client is heard at the address in use.
 heard(State) -> quic_connection:forget_failed_paths(State).

@@ -484,6 +484,10 @@
     %% the receive pass being handled
     peer_dcid :: binary() | undefined,
     pass_dcid :: binary() | undefined,
+    %% Server side: for each of our CIDs, the address of ours (`via' of a path)
+    %% the client uses it at, and how many newest packets in a row came to
+    %% another one, or `probe' when it was only probed with
+    homes = #{} :: #{binary() => {term(), non_neg_integer() | probe}},
     %% Bytes of the receive pass from a peer address on no path yet
     pass_rx = 0 :: non_neg_integer(),
     %% While the current path is on a preferred-address socket, the

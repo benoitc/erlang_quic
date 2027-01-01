@@ -271,7 +271,7 @@ limit_outlasts_a_move_to_the_preferred_address_test() ->
         S1 = recv(1, 100, Peer, S0#state{cid_pool_state = Pool}),
         #path_state{challenge_data = Challenge} = pending(S1),
         _ = recv_all(Sock),
-        S2 = quic_connection:maybe_handle_address_change({path, Via, ?SPOOFED}, 1200, S1),
+        S2 = to_preferred(Via, ?SPOOFED, S1),
         ?assertEqual({Peer, Via}, {S2#state.remote_addr, (pending(S2))#path_state.via}),
         Room = quic_connection:amp_room(S2),
         ?assert(is_integer(Room) andalso Room =< 300),
@@ -320,9 +320,9 @@ held_datagrams_do_not_follow_to_the_preferred_address_test() ->
         S2 = quic_connection:send_frame({stream, 1, 0, binary:copy(<<"x">>, 1000), false}, S1),
         ?assertMatch([_], (S2#state.mig)#mig.held),
         _ = recv_all(Sock),
-        S3 = quic_connection:maybe_handle_address_change({path, Via, Peer}, 1200, S2),
+        S3 = to_preferred(Via, Peer, S2),
         #path_state{challenge_data = Challenge} = pending(S3),
-        S4 = quic_connection:handle_path_response(Challenge, S3),
+        S4 = answered_at(Via, Challenge, S3),
         ?assertEqual({<<"spare-ci">>, Via}, {S4#state.dcid, S4#state.socket}),
         ?assertEqual([], (S4#state.mig)#mig.held),
         Old = S2#state.dcid,
@@ -459,12 +459,10 @@ preferred_probe_while_pending_test() ->
     with_peer(fun(Peer, Sock) ->
         {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
         S0 = with_spare_cid((state())#state{remote_addr = Peer}),
-        S1 = quic_connection:server_recv_pass([packet(1, ping, 1200, S0)], Peer, Via, S0),
+        S1 = moves_to(Via, Peer, S0),
         ?assertEqual(<<1:64>>, (pending(S1))#path_state.dcid),
-        ?assertMatch([_], [D || <<_, 1:64, _/binary>> = D <- recv_all(Sock)]),
-        S2 = quic_connection:server_recv_pass(
-            [packet(2, {path_challenge, <<2:64>>}, 1200, S1)], Peer, Via, S1
-        ),
+        ?assertMatch([_ | _], [D || <<_, 1:64, _/binary>> = D <- recv_all(Sock)]),
+        S2 = arrives_at(Via, 2, {path_challenge, <<2:64>>}, 1200, Peer, S1),
         ?assertEqual(<<1:64>>, (pending(S2))#path_state.dcid),
         Replies = [D || <<_, 1:64, _/binary>> = D <- recv_all(Sock)],
         gen_udp:close(Via),
@@ -484,7 +482,7 @@ a_probe_does_not_disturb_the_pending_validation_test() ->
         ?assertEqual(Same(pending(S1)), Same(pending(S2))),
         ?assertEqual(Mig1#mig.path_validation_token, Mig2#mig.path_validation_token),
         ?assertEqual({[], Pool}, {Mig2#mig.alt_paths, S2#state.cid_pool_state}),
-        S3 = quic_connection:handle_path_response((pending(S2))#path_state.challenge_data, S2),
+        S3 = answered_at(Via, (pending(S2))#path_state.challenge_data, S2),
         ?assertEqual({Via, <<1:64>>}, {S3#state.socket, S3#state.dcid})
     end).
 
@@ -610,9 +608,9 @@ a_packet_dropped_at_the_address_left_is_not_a_duplicate_test() ->
 %% As on_preferred/1, once the path there is validated and packet 5 has come.
 moved_to_preferred(Fun) ->
     on_preferred(fun(Peer, Via, Sock, S1) ->
-        S2 = quic_connection:handle_path_response((pending(S1))#path_state.challenge_data, S1),
+        S2 = answered_at(Via, (pending(S1))#path_state.challenge_data, S1),
         ?assertEqual(Via, S2#state.socket),
-        S3 = quic_connection:server_recv_pass([packet(5, ping, 100, S2)], Peer, Via, S2),
+        S3 = arrives_at(Via, 5, ping, 100, Peer, S2),
         _ = recv_all(Sock),
         Fun(Peer, Via, Sock, S3)
     end).
@@ -631,7 +629,7 @@ on_preferred(Fun) ->
     with_peer(fun(Peer, Sock) ->
         {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
         S0 = with_spare_cid((state())#state{remote_addr = Peer}),
-        S1 = quic_connection:server_recv_pass([packet(1, ping, 1200, S0)], Peer, Via, S0),
+        S1 = moves_to(Via, Peer, S0),
         ?assertMatch(#path_state{via = Via, dcid = <<1:64>>}, pending(S1)),
         _ = recv_all(Sock),
         Fun(Peer, Via, Sock, S1),
@@ -639,8 +637,32 @@ on_preferred(Fun) ->
     end).
 
 probe_via(PN, Size, Peer, Via, S) ->
-    Packet = packet(PN, {path_challenge, <<PN:64>>}, Size, S),
-    quic_connection:server_recv_pass([Packet], Peer, Via, S).
+    arrives_at(Via, PN, {path_challenge, <<PN:64>>}, Size, Peer, S).
+
+%% The client probes the preferred address, then moves there (Section 9.6.2).
+moves_to(Via, Peer, S) ->
+    arrives_at(Via, 1, ping, 1200, Peer, probe_via(0, 1200, Peer, Via, S)).
+
+%% The client sends to another ID of ours at the preferred address (Section
+%% 9.5).
+arrives_at(Via, PN, Frame, Size, Peer, #state{cfg = #conn_cfg{scid = SCID}} = S) ->
+    OwnCID =
+        case Via of
+            undefined -> SCID;
+            _ -> <<"own-cid1">>
+        end,
+    quic_connection:server_recv_pass([packet(PN, Frame, Size, OwnCID, S)], Peer, Via, S).
+
+%% The client answers from there, under that ID.
+answered_at(Via, Data, #state{mig = Mig} = S) ->
+    quic_connection:handle_path_response(Data, S#state{
+        current_packet_via = Via, mig = Mig#mig{pass_dcid = <<"own-cid1">>}
+    }).
+
+to_preferred(Via, Addr, #state{mig = Mig} = S) ->
+    quic_connection:maybe_handle_address_change(
+        {path, Via, Addr}, 1200, S#state{mig = Mig#mig{pass_dcid = <<"own-cid1">>}}
+    ).
 
 reply_frames(Packet, #state{dcid = DCID, app_keys = {_, ServerKeys}}) ->
     #crypto_keys{key = Key, iv = IV, hp = HP, cipher = Cipher} = ServerKeys,
@@ -677,7 +699,10 @@ probe(PN, Size, From, State) ->
     quic_connection:server_recv_pass([Packet], From, undefined, State).
 
 %% Frame padded to Size bytes on the wire.
-packet(PN, Frame, Size, #state{app_keys = {ClientKeys, _}, cfg = #conn_cfg{scid = SCID}}) ->
+packet(PN, Frame, Size, #state{cfg = #conn_cfg{scid = SCID}} = State) ->
+    packet(PN, Frame, Size, SCID, State).
+
+packet(PN, Frame, Size, SCID, #state{app_keys = {ClientKeys, _}}) ->
     #crypto_keys{key = Key, iv = IV, hp = HP, cipher = Cipher} = ClientKeys,
     Encoded = quic_frame:encode(Frame),
     Pad = Size - (1 + byte_size(SCID) + 1 + byte_size(Encoded) + 16),
