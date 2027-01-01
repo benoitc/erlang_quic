@@ -17048,7 +17048,6 @@ answer_probe_on_new_path(
     Addr, Datas, #state{current_packet_via = Via, mig = #mig{pass_dcid = PassDCID}} = State
 ) ->
     State0 = seen_at(Via, PassDCID, 0, State),
-    Brought = belongs_elsewhere(PassDCID, Via, State0),
     Probed =
         case
             [
@@ -17058,7 +17057,6 @@ answer_probe_on_new_path(
                 has_usable_cid(DCID0, State0)
             ]
         of
-            _ when Brought -> none;
             [#path_state{dcid = D, dcid_seq = Q} | _] -> {ok, D, Q, State0};
             [] -> path_cid_for(Addr, Via, false, State0)
         end,

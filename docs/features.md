@@ -100,6 +100,14 @@ Where a server differs from RFC 9000:
   carry the same ID as before. The client cannot give another ID before the
   handshake is complete, so the handshake would time out otherwise. Any other
   change of ID in the handshake is not followed.
+- **The server waits for the client's own answer before it moves to the
+  preferred address.** Section 9.6.2 has it move once the path is validated and a
+  newer packet has come there. There is no way back after that, so the server
+  moves only when the client answered from there, under the connection ID it
+  moved with. An answer that comes in elsewhere validates the path (Section
+  8.2.3), and the next packet to the preferred address is challenged again. A
+  client that answers where it was asked, as Section 8.2.2 requires, sees no
+  difference; one that changes its ID in between moves about a round trip later.
 - **The preferred address is on the port of a listener bound to all
   addresses.** Such a socket does not tell which address a packet was sent to.
   The server then does not see the client move to the preferred address: it does
