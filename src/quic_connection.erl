@@ -939,7 +939,7 @@ init({server, Opts}) ->
     %% work out how many more to issue. Its reset token travels in our
     %% transport parameters, not in a NEW_CONNECTION_ID frame.
     {CIDPool, PreferredAddress} = server_preferred_address(
-        Opts, quic_cid:new(SCID, maps:get(active_connection_id_limit, Opts, 2))
+        Opts, quic_cid:new(SCID, default_server_cid_limit(Opts))
     ),
 
     %% Initialize state
@@ -1120,6 +1120,20 @@ init_pmtu_state(Opts) ->
         pmtu_max_mtu => maps:get(pmtu_max_mtu, Opts, 1500)
     },
     quic_pmtu:new(PMTUOpts).
+
+%% RFC 9000 Section 18.2 sets 2 as the minimum. A server advertising a
+%% preferred address may see a client probe from several ports while
+%% holding up to ?MAX_PROBED_PATHS probed paths alongside the current and
+%% migrating paths, so allow ?MAX_PROBED_PATHS + 2 (6) peer CIDs by default
+%% unless the caller set active_connection_id_limit explicitly.
+default_server_cid_limit(#{active_connection_id_limit := Limit}) ->
+    Limit;
+default_server_cid_limit(#{preferred_ipv4 := V4}) when V4 =/= undefined ->
+    ?MAX_PROBED_PATHS + 2;
+default_server_cid_limit(#{preferred_ipv6 := V6}) when V6 =/= undefined ->
+    ?MAX_PROBED_PATHS + 2;
+default_server_cid_limit(_Opts) ->
+    2.
 
 %% The preferred_address transport parameter from the listener options
 %% (RFC 9000 Section 9.6). Its CID is sequence 1 (Section 5.1.1), so it is
@@ -6167,9 +6181,13 @@ decide_path(First, RemoteAddr, Via, SamePath, TotalSize, State0) ->
 %% to another address and came there first.
 probed_at(undefined, _State) ->
     true;
-probed_at(Via, #state{mig = #mig{pending_peer_validation = Pending, alt_paths = Paths}} = State) ->
+probed_at(
+    Via,
+    #state{mig = #mig{pending_peer_validation = Pending, alt_paths = Paths, homes = Homes}} = State
+) ->
     Via =:= current_via(State) orelse
-        lists:any(fun(P) -> P =/= undefined andalso P#path_state.via =:= Via end, [Pending | Paths]).
+        lists:any(fun(P) -> P =/= undefined andalso P#path_state.via =:= Via end, [Pending | Paths]) orelse
+        lists:any(fun({Home, _}) -> Home =:= Via end, maps:values(Homes)).
 
 %% A client sends to another CID of ours at each address of ours (RFC 9000
 %% Section 9.5). So a packet can have been sent to another one than it came to,
@@ -17162,12 +17180,52 @@ answer_probe_on_new_path(
                 has_usable_cid(DCID0, State0)
             ]
         of
-            [#path_state{dcid = D, dcid_seq = Q} | _] -> {ok, D, Q, State0};
-            [] -> path_cid_for(Addr, Via, false, State0)
+            [#path_state{dcid = D, dcid_seq = Q} | _] ->
+                {ok, D, Q, State0};
+            [] ->
+                path_cid_for(Addr, Via, same_ip_probed_on_via(Addr, Via, State0), State0)
         end,
     case Probed of
         {ok, DCID, Seq, State1} -> answer_probe_on_new_path(Addr, Via, Datas, State1, DCID, Seq);
-        none -> State0
+        none -> evict_oldest_probed_path(State0)
+    end.
+
+%% A probe from another port at the same IP carrying the same CID of ours as
+%% an earlier probe on the same local socket may continue using that path's
+%% peer CID (RFC 9000 Section 9.5), rather than consuming a fresh CID per port.
+same_ip_probed_on_via(
+    {IP, _Port}, Via, #state{mig = #mig{alt_paths = Paths, pass_dcid = Pass}}
+) when Pass =/= undefined ->
+    lists:any(
+        fun(#path_state{remote_addr = {A, _}, via = V, peer_dcid = U}) ->
+            A =:= IP andalso V =:= Via andalso U =:= Pass
+        end,
+        Paths
+    );
+same_ip_probed_on_via(_Addr, _Via, _State) ->
+    false.
+
+%% When a new probe or migration needs a peer CID and none is spare, drop
+%% the oldest non-failed probed path (never the path in use) and retire its
+%% CID so the peer can replenish the pool instead of waiting forever.
+evict_oldest_probed_path(#state{mig = #mig{alt_paths = Paths} = Mig} = State) ->
+    case
+        lists:partition(
+            fun(#path_state{remote_addr = A, via = V, dcid = D, status = St}) ->
+                St =/= failed andalso not on_path(A, V, State) andalso
+                    D =/= undefined andalso D =/= <<>>
+            end,
+            Paths
+        )
+    of
+        {[], _} ->
+            State;
+        {Probed, Keep} ->
+            {Newer, [Oldest]} = lists:split(length(Probed) - 1, Probed),
+            retire_abandoned_path_cid(
+                cancel_probe_timer(Oldest),
+                State#state{mig = Mig#mig{alt_paths = Newer ++ Keep}}
+            )
     end.
 
 answer_probe_on_new_path(Addr, Via, Datas, #state{mig = Mig} = State, DCID, Seq) ->
@@ -18211,7 +18269,7 @@ initiate_peer_path_validation(NewAddr, Via, IsNATRebinding, DataSize, State) ->
     {Probed, Others} = lists:partition(fun(P) -> is_path(NewAddr, Via, P) end, alt_paths(State)),
     case cid_to_follow_with(Probed, Others, NewAddr, Via, IsNATRebinding, State) of
         none ->
-            State;
+            evict_oldest_probed_path(State);
         {ok, DCID, Seq, State0} ->
             %% The entry of the new path goes first: it can share its CID with the
             %% path that is replaced, which is then the last to have it.

@@ -1550,6 +1550,74 @@ the_id_of_a_replaced_path_is_retired_test() ->
     ?assertNotEqual(ID(S1), ID(S2)),
     gen_udp:close(Via).
 
+%% A client that probes the preferred address from many ports under the same
+%% server CID reuses its preferred-address peer CID instead of burning one per
+%% port, so even with active_connection_id_limit = 2 it is answered from every
+%% port and followed on the very first non-probing packet.
+probing_preferred_address_from_many_ports_same_cid_test() ->
+    {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
+    Ports = [{{127, 0, 0, 1}, 42000 + N} || N <- lists:seq(1, 8)],
+    S1 = lists:foldl(
+        fun({PN, Addr}, S) ->
+            quic_connection:server_recv_pass(
+                [packet(PN, [{path_challenge, <<PN:64>>}], <<"own-cid1">>, S)], Addr, Via, S
+            )
+        end,
+        connected(server(2, 1)),
+        lists:zip(lists:seq(1, 8), Ports)
+    ),
+    LastPort = lists:last(Ports),
+    ?assertEqual([], retired(S1)),
+    S2 = quic_connection:server_recv_pass(
+        [packet(9, [ping], <<"own-cid1">>, S1)], LastPort, Via, S1
+    ),
+    #path_state{remote_addr = LastPort, via = Via, challenge_data = Data} =
+        quic_connection_test_support:pending_peer_path(S2),
+    S3 = quic_connection:server_recv_pass(
+        [packet(10, [{path_response, Data}], <<"own-cid1">>, S2)], LastPort, Via, S2
+    ),
+    gen_udp:close(Via),
+    ?assertEqual({Via, LastPort}, {S3#state.socket, S3#state.remote_addr}).
+
+%% When a client probes from many ports using distinct server CIDs and runs
+%% out of peer CIDs, the server retires the oldest probed path's CID instead
+%% of leaving it pinned forever, and still remembers the preferred address was
+%% probed so the client is followed on its first non-probing packet once it
+%% provides a fresh CID.
+probing_preferred_address_evicts_and_follows_without_delay_test() ->
+    {ok, Via} = gen_udp:open(0, [binary, {ip, {127, 0, 0, 1}}]),
+    S0 = connected(server(2, 1)),
+    %% Port 1 probes under own-cid1 and pins spare-c1 in alt_paths.
+    S1 = quic_connection:server_recv_pass(
+        [packet(1, [{path_challenge, <<1:64>>}], <<"own-cid1">>, S0)],
+        {{127, 0, 0, 1}, 43001},
+        Via,
+        S0
+    ),
+    ?assertEqual([], retired(S1)),
+    %% Port 2 probes under own-cid2 with no spare CID left: Port 1 is evicted
+    %% and spare-c1 is retired so the client can issue a replacement.
+    S2 = quic_connection:server_recv_pass(
+        [packet(2, [{path_challenge, <<2:64>>}], <<"own-cid2">>, S1)],
+        {{127, 0, 0, 1}, 43002},
+        Via,
+        S1
+    ),
+    ?assertEqual([<<"spare-c1">>], retired(S2)),
+    ?assertEqual([], quic_connection_test_support:alt_paths(S2)),
+    %% Client gives a fresh CID and sends its first non-probing packet under
+    %% own-cid3 to the preferred address: followed immediately (no 3-packet
+    %% HOME_MOVES_AFTER delay).
+    S3 = new_id(2, 0, S2),
+    S4 = quic_connection:server_recv_pass(
+        [packet(3, [ping], <<"own-cid3">>, S3)], {{127, 0, 0, 1}, 43003}, Via, S3
+    ),
+    ?assertMatch(
+        #path_state{remote_addr = {{127, 0, 0, 1}, 43003}, via = Via, dcid = <<"spare-c2">>},
+        quic_connection_test_support:pending_peer_path(S4)
+    ),
+    gen_udp:close(Via).
+
 %%====================================================================
 %% Estimates (Section 9.4)
 %%====================================================================
