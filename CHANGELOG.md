@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [3.7.0] - 2027-01-01
 
 ### Changed
 - Erlang distribution now frames handshake messages on stream 0 with a

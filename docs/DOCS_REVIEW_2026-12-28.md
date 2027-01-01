@@ -6,6 +6,41 @@ Scope: `main` at `5963c736`. This plan gates the release that follows
 3.4.0. It updates the review of 2026-12-12 (`DOCS_REVIEW_2026-12-12.md`);
 the next review should update this file instead of starting over.
 
+## Update of 2027-01-01, for 3.7.0
+
+Scope: `main` at `b42c9ad3` (#726), which frames Erlang distribution
+handshake messages on stream 0 with a 16-bit length prefix, splits
+Handshake CRYPTO data to fit an unvalidated address's remaining
+amplification budget, and raises the default `active_connection_id_limit`
+on preferred-address servers from 2 to 6 while reusing same-IP probed-path
+CIDs and evicting idle probed paths. It adds no option. The rest of this
+page still holds.
+
+**Fixed with this release, docs only:**
+
+1. `docs/features.md`: documents the default `active_connection_id_limit`
+   of 6 when `preferred_ipv4` or `preferred_ipv6` is set.
+2. `docs/MODULE_MAP.md`: updates `quic_connection.erl` to 20,281 lines and
+   aligns `quic_listener.erl` to 2,227 lines.
+3. `AGENTS.md`, `CONTRIBUTING.md`, `.agents/skills/protocol-change-review/SKILL.md`:
+   keeps PR descriptions short and conversational without diff or test dumps,
+   and updates the specification last-checked date to 2027-01-01.
+
+**Can wait:**
+
+- `quic_connection` is 20,281 lines (20,118 before). The migration state
+  machine (`#mig{}`) remains the clearest extraction candidate. Primary
+  problem: **module organisation**.
+- The long-certificate-chain Known issue from 3.6.2 is resolved by
+  Handshake CRYPTO splitting in this release.
+
+**Specifications:** no RFC in the tables is newly obsoleted or updated, and
+every draft is at the revision the code follows (`draft-ietf-happy-happyeyeballs-v3-06`
+stays under Pending updates).
+
+**Version: 3.7.0** (the maintainer's choice, for the breaking distribution
+handshake framing change).
+
 ## Update of 2026-12-31, for 3.6.2
 
 Scope: the `fix/address-changes` branch (#725), which follows RFC 9000 when a
