@@ -2007,18 +2007,19 @@ deliver_complete_messages(DHandle, Buffer, Remaining, Deliver, Sid) ->
 %%   - `framed' mode decodes one 2-byte length-prefixed message (`{packet, 2}')
 %%     and fails fast if the first stream-0 bytes are raw `$N'/`$n' from an
 %%     unframed <= 3.6.2 peer instead of stalling until `net_setuptime'.
-%%   - `legacy' mode returns all buffered bytes (stripping leading `<<0:32>>'
-%%     handshaking ticks), matching <= 3.6.2.
+%%   - `legacy' mode delimits one OTP distribution handshake message using the
+%%     `dist_util' wire grammar (skipping `<<0:32>>' handshaking ticks only at
+%%     message boundaries), so coalesced or fragmented stream-0 chunks are
+%%     delivered one complete message per read without relying on packet
+%%     boundaries or timing.
 %% When Length > 0, return that many raw bytes.
-try_recv(
-    0,
-    #state{hs_framing = legacy, recv_buffer = <<0:32/big-unsigned, Rest/binary>>} = State
-) ->
-    try_recv(0, State#state{recv_buffer = Rest});
-try_recv(0, #state{hs_framing = legacy, recv_buffer = <<>>} = State) ->
-    {need_more, State};
-try_recv(0, #state{hs_framing = legacy, recv_buffer = Buffer} = State) ->
-    {ok, Buffer, State#state{recv_buffer = <<>>, hs_first_recv = false}};
+try_recv(0, #state{hs_framing = legacy, role = Role, recv_buffer = Buffer} = State) ->
+    case parse_legacy_handshake_msg(Role, Buffer) of
+        {ok, Msg, Rest} ->
+            {ok, Msg, State#state{recv_buffer = Rest, hs_first_recv = false}};
+        {need_more, CleanBuffer} ->
+            {need_more, State#state{recv_buffer = CleanBuffer}}
+    end;
 try_recv(0, #state{hs_framing = framed, recv_buffer = <<0:16, Rest/binary>>} = State) ->
     %% Ignore empty keep-alive frames at a message boundary.
     try_recv(0, State#state{recv_buffer = Rest});
@@ -2050,6 +2051,157 @@ try_recv(Length, #state{recv_buffer = Buffer} = State) when
     {ok, Data, State#state{recv_buffer = Rest, hs_first_recv = false}};
 try_recv(_Length, State) ->
     {need_more, State}.
+
+%% @private
+%% Delimit a single OTP distribution handshake message from an unframed
+%% `<= 3.6.2' stream-0 byte stream (see OTP `kernel/src/dist_util.erl').
+%% Leading `<<0:32>>' legacy handshaking ticks are stripped only here, at a
+%% message boundary, never mid-message.
+parse_legacy_handshake_msg(Role, <<0:32/big-unsigned, Rest/binary>>) ->
+    parse_legacy_handshake_msg(Role, Rest);
+parse_legacy_handshake_msg(_Role, <<>>) ->
+    {need_more, <<>>};
+parse_legacy_handshake_msg(_Role, Buffer) when
+    Buffer =:= <<0>>; Buffer =:= <<0, 0>>; Buffer =:= <<0, 0, 0>>
+->
+    {need_more, Buffer};
+parse_legacy_handshake_msg(client, Buffer) ->
+    parse_legacy_client_msg(Buffer);
+parse_legacy_handshake_msg(server, Buffer) ->
+    parse_legacy_server_msg(Buffer).
+
+%% @private
+%% Client reads: send_status ($s), send_challenge ($N), send_challenge_ack ($a).
+parse_legacy_client_msg(<<$s, _/binary>> = Buffer) ->
+    parse_legacy_status(Buffer);
+parse_legacy_client_msg(
+    <<$N, _Flags:64, _Challenge:32, _Creation:32, NameLen:16/big-unsigned, Rest/binary>> = Buffer
+) ->
+    case byte_size(Rest) >= NameLen of
+        true ->
+            MsgLen = 19 + NameLen,
+            <<Msg:MsgLen/binary, Tail/binary>> = Buffer,
+            {ok, Msg, Tail};
+        false when 19 + NameLen > ?QUIC_DIST_HANDSHAKE_BUFFER_MAX ->
+            {ok, Buffer, <<>>};
+        false ->
+            {need_more, Buffer}
+    end;
+parse_legacy_client_msg(<<$N, _/binary>> = Buffer) ->
+    {need_more, Buffer};
+parse_legacy_client_msg(<<$a, _Digest:16/binary, Tail/binary>> = Buffer) ->
+    <<Msg:17/binary, _/binary>> = Buffer,
+    {ok, Msg, Tail};
+parse_legacy_client_msg(<<$a, _/binary>> = Buffer) ->
+    {need_more, Buffer};
+parse_legacy_client_msg(Buffer) ->
+    {ok, Buffer, <<>>}.
+
+%% @private
+%% Server -> client status messages (dist_util:send_status/2, recv_status/1):
+%%   "sok_simultaneous" (16 bytes)
+%%   "sok"              (3 bytes; disambiguated from "sok_simultaneous" by
+%%                       byte 4 =/= $_ because send_challenge always follows)
+%%   "snok"             (4 bytes)
+%%   "snot_allowed"     (12 bytes)
+%%   "salive"           (6 bytes)
+%%   "snamed:" ++ <<NameLen:16, NodeName:NameLen/binary, Creation:32>>
+parse_legacy_status(<<"sok_simultaneous", Rest/binary>>) ->
+    {ok, <<"sok_simultaneous">>, Rest};
+parse_legacy_status(<<"sok", Next, Rest/binary>>) when Next =/= $_ ->
+    {ok, <<"sok">>, <<Next, Rest/binary>>};
+parse_legacy_status(<<"snok", Rest/binary>>) ->
+    {ok, <<"snok">>, Rest};
+parse_legacy_status(<<"snot_allowed", Rest/binary>>) ->
+    {ok, <<"snot_allowed">>, Rest};
+parse_legacy_status(<<"salive", Rest/binary>>) ->
+    {ok, <<"salive">>, Rest};
+parse_legacy_status(<<"snamed:", NameLen:16/big-unsigned, Rest/binary>> = Buffer) ->
+    Need = NameLen + 4,
+    case byte_size(Rest) >= Need of
+        true ->
+            MsgLen = 9 + Need,
+            <<Msg:MsgLen/binary, Tail/binary>> = Buffer,
+            {ok, Msg, Tail};
+        false when 9 + Need > ?QUIC_DIST_HANDSHAKE_BUFFER_MAX ->
+            {ok, Buffer, <<>>};
+        false ->
+            {need_more, Buffer}
+    end;
+parse_legacy_status(Buffer) ->
+    case
+        is_binary_prefix(Buffer, [
+            <<"sok_simultaneous">>,
+            <<"snok">>,
+            <<"snot_allowed">>,
+            <<"salive">>,
+            <<"snamed:">>
+        ])
+    of
+        true ->
+            {need_more, Buffer};
+        false ->
+            case Buffer of
+                <<"snamed:", _/binary>> -> {need_more, Buffer};
+                _ -> {ok, Buffer, <<>>}
+            end
+    end.
+
+%% @private
+%% Server reads: send_name ($N / $n), status_reply ($s: "strue" | "sfalse"),
+%% send_complement ($c), send_challenge_reply ($r).
+parse_legacy_server_msg(
+    <<$N, _Flags:64, _Creation:32, NameLen:16/big-unsigned, Rest/binary>> = Buffer
+) ->
+    case byte_size(Rest) >= NameLen of
+        true ->
+            MsgLen = 15 + NameLen,
+            <<Msg:MsgLen/binary, Tail/binary>> = Buffer,
+            {ok, Msg, Tail};
+        false when 15 + NameLen > ?QUIC_DIST_HANDSHAKE_BUFFER_MAX ->
+            {ok, Buffer, <<>>};
+        false ->
+            {need_more, Buffer}
+    end;
+parse_legacy_server_msg(<<$N, _/binary>> = Buffer) ->
+    {need_more, Buffer};
+parse_legacy_server_msg(<<$n, _/binary>> = Buffer) when byte_size(Buffer) < 7 ->
+    {need_more, Buffer};
+parse_legacy_server_msg(<<$n, _/binary>> = Buffer) ->
+    %% Old OTP <= 22 send_name has no wire length field.
+    {ok, Buffer, <<>>};
+parse_legacy_server_msg(<<"strue", Rest/binary>>) ->
+    {ok, <<"strue">>, Rest};
+parse_legacy_server_msg(<<"sfalse", Rest/binary>>) ->
+    {ok, <<"sfalse">>, Rest};
+parse_legacy_server_msg(<<$s, _/binary>> = Buffer) ->
+    case is_binary_prefix(Buffer, [<<"strue">>, <<"sfalse">>]) of
+        true -> {need_more, Buffer};
+        false -> {ok, Buffer, <<>>}
+    end;
+parse_legacy_server_msg(<<$c, _FlagsHigh:32, _Creation:32, Tail/binary>> = Buffer) ->
+    <<Msg:9/binary, _/binary>> = Buffer,
+    {ok, Msg, Tail};
+parse_legacy_server_msg(<<$c, _/binary>> = Buffer) ->
+    {need_more, Buffer};
+parse_legacy_server_msg(<<$r, _Challenge:32, _Digest:16/binary, Tail/binary>> = Buffer) ->
+    <<Msg:21/binary, _/binary>> = Buffer,
+    {ok, Msg, Tail};
+parse_legacy_server_msg(<<$r, _/binary>> = Buffer) ->
+    {need_more, Buffer};
+parse_legacy_server_msg(Buffer) ->
+    {ok, Buffer, <<>>}.
+
+%% @private
+%% True when Buffer is a strict prefix of at least one binary in Targets.
+is_binary_prefix(Buffer, Targets) ->
+    Len = byte_size(Buffer),
+    lists:any(
+        fun(Full) ->
+            byte_size(Full) > Len andalso binary:part(Full, 0, Len) =:= Buffer
+        end,
+        Targets
+    ).
 
 %% @private
 %% Handle data received on control stream.
@@ -2087,9 +2239,10 @@ handle_control_data(
 handle_control_data(
     <<0:32/big-unsigned, Rest/binary>>,
     StateName,
-    #state{hs_framing = legacy} = State
+    #state{hs_framing = legacy, recv_buffer = <<>>} = State
 ) when StateName =/= connected ->
-    %% Legacy tick frame during handshake - just consume, don't respond
+    %% Legacy tick frame at a message boundary during handshake - consume
+    %% without disturbing zero bytes inside a fragmented handshake message.
     handle_control_data(Rest, StateName, State);
 handle_control_data(
     Data,

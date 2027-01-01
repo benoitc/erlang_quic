@@ -567,7 +567,9 @@ a certificate without its key) all fail `listen` with
   Connections that negotiate `erlang-dist-2` use `{packet, 2}` framing
   and QUIC PING handshaking ticks; connections that fall back to
   `erlang-dist` use the legacy unframed stream 0 and `<<0:32>>`
-  handshaking ticks in both directions and log
+  handshaking ticks in both directions, delimiting coalesced and
+  fragmented OTP handshake messages by the `dist_util` wire grammar
+  (and stripping `<<0:32>>` ticks only at message boundaries), and log
   `dist_legacy_handshake_framing`.
 - `strict`: offers and accepts `[<<"erlang-dist-2">>]` only. Peers that
   only support `erlang-dist` are rejected during TLS ALPN negotiation.

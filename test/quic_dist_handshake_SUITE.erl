@@ -31,7 +31,9 @@
     framed_compatible_with_370_alpn/1,
     legacy_compat_upgrades_new_peers_to_v2/1,
     legacy_compat_server_accepts_unframed_peer/1,
+    legacy_compat_server_accepts_fragmented_unframed_peer/1,
     legacy_compat_client_dials_unframed_peer/1,
+    legacy_compat_client_dials_fragmented_unframed_peer/1,
     framed_server_fails_fast_on_unframed_peer/1,
     strict_mode_v2_only/1,
     mixed_modes_negotiate_alpn_v2/1
@@ -65,7 +67,9 @@ all() ->
         framed_compatible_with_370_alpn,
         legacy_compat_upgrades_new_peers_to_v2,
         legacy_compat_server_accepts_unframed_peer,
+        legacy_compat_server_accepts_fragmented_unframed_peer,
         legacy_compat_client_dials_unframed_peer,
+        legacy_compat_client_dials_fragmented_unframed_peer,
         framed_server_fails_fast_on_unframed_peer,
         strict_mode_v2_only,
         mixed_modes_negotiate_alpn_v2
@@ -112,7 +116,11 @@ init_per_testcase(Case, Config) ->
                 ["-quic_dist_handshake_framing", "legacy_compat"];
             legacy_compat_server_accepts_unframed_peer ->
                 ["-quic_dist_handshake_framing", "legacy_compat"];
+            legacy_compat_server_accepts_fragmented_unframed_peer ->
+                ["-quic_dist_handshake_framing", "legacy_compat"];
             legacy_compat_client_dials_unframed_peer ->
+                ["-quic_dist_handshake_framing", "legacy_compat"];
+            legacy_compat_client_dials_fragmented_unframed_peer ->
                 ["-quic_dist_handshake_framing", "legacy_compat"];
             strict_mode_v2_only ->
                 ["-quic_dist_handshake_framing", "strict"];
@@ -241,22 +249,73 @@ legacy_compat_server_accepts_unframed_peer(Config) ->
     ?assertMatch(<<"sok", _/binary>>, Reply),
     quic:close(Conn, normal).
 
-%% A `legacy_compat' client dialing a simulated <= 3.6.2 server that only
-%% accepts `erlang-dist' sends raw unframed send_name and reads raw unframed
-%% status + challenge, replying with raw unframed challenge_reply ($r).
+%% A `legacy_compat' server accepts a simulated <= 3.6.2 client sending
+%% fragmented stream-0 messages (split inside header, before <<0:32>>
+%% flag bytes, and mid-name) and still rejects an invalid cookie digest.
+legacy_compat_server_accepts_fragmented_unframed_peer(Config) ->
+    [#{peer := SrvPeer, port := Port}, _] = ?config(peers, Config),
+    {ok, _} = application:ensure_all_started(quic),
+    {ok, Conn} = quic:connect(
+        "127.0.0.1", Port, #{alpn => [?QUIC_DIST_ALPN], verify => false}, self()
+    ),
+    receive
+        {quic, Conn, {connected, #{alpn := ?QUIC_DIST_ALPN}}} -> ok
+    after 5000 ->
+        ct:fail(legacy_client_connect_timeout)
+    end,
+    {ok, 0} = quic:open_stream(Conn),
+    Name = <<"legacy_frag@127.0.0.1">>,
+    Flags =
+        ?MANDATORY_DFLAGS_25 bor ?DFLAG_MANDATORY_25_DIGEST bor ?DFLAG_V4_NC bor ?DFLAG_UNLINK_ID,
+    SendName = <<$N, Flags:64, 1:32, (byte_size(Name)):16, Name/binary>>,
+    %% Split across header, name length, and payload.
+    <<P1:5/binary, P2:11/binary, P3/binary>> = SendName,
+    ok = quic:send_data(Conn, 0, P1, false),
+    ok = quic:send_data(Conn, 0, P2, false),
+    ok = quic:send_data(Conn, 0, P3, false),
+    Reply = recv_stream0(Conn, <<>>, 5000),
+    ?assertMatch(<<"sok", _/binary>>, Reply),
+    %% Send a fragmented challenge_reply with an invalid cookie digest;
+    %% server must reject it and close the connection.
+    BadReply = <<$r, 42:32, 0:128>>,
+    <<R1:7/binary, R2/binary>> = BadReply,
+    ok = quic:send_data(Conn, 0, R1, false),
+    ok = quic:send_data(Conn, 0, R2, false),
+    receive
+        {quic, Conn, {closed, _}} -> ok;
+        {quic, Conn, {transport_error, _, _}} -> ok
+    after 5000 ->
+        quic:close(Conn, normal),
+        ct:fail(invalid_cookie_not_rejected)
+    end,
+    ?assertEqual([], peer:call(SrvPeer, erlang, nodes, [], ?CALL_MS)).
+
+%% A `legacy_compat' client dialing a simulated <= 3.6.2 server that sends
+%% coalesced <<"sok", Challenge/binary>> in a single stream write (no pause)
+%% parses both messages cleanly and still rejects an invalid challenge ack.
 legacy_compat_client_dials_unframed_peer(Config) ->
+    run_legacy_unframed_server_case(Config, coalesced).
+
+%% A `legacy_compat' client dialing a simulated <= 3.6.2 server that sends
+%% fragmented <<"sok_simultaneous", Challenge/binary>> (split right after
+%% "sok" and mid-challenge header/payload) parses both cleanly and rejects
+%% a fragmented challenge ack carrying a bad cookie digest.
+legacy_compat_client_dials_fragmented_unframed_peer(Config) ->
+    run_legacy_unframed_server_case(Config, fragmented).
+
+run_legacy_unframed_server_case(Config, Mode) ->
     [#{peer := A}, _] = ?config(peers, Config),
     Certs = ?config(certs, Config),
     {ok, _} = application:ensure_all_started(quic),
     {CertDer, KeyDer} = load_pem_creds(Certs),
     Parent = self(),
-    ServerName = legacy_unframed_srv,
+    ServerName = list_to_atom("legacy_unframed_srv_" ++ atom_to_list(Mode)),
     {ok, _} = quic:start_server(ServerName, 0, #{
         cert => CertDer,
         key => KeyDer,
         alpn => [?QUIC_DIST_ALPN],
         connection_handler => fun(Conn) ->
-            Pid = spawn(fun() -> legacy_unframed_server_loop(Conn, Parent) end),
+            Pid = spawn(fun() -> legacy_unframed_server_loop(Conn, Parent, Mode) end),
             {ok, Pid}
         end
     }),
@@ -266,23 +325,22 @@ legacy_compat_client_dials_unframed_peer(Config) ->
         ok = peer:call(
             A, quic_discovery_static, register, [LegacyNode, {"127.0.0.1", Port}], ?CALL_MS
         ),
-        %% Drive net_adm:ping asynchronously; our mock server answers up
-        %% through raw $r challenge_reply and then closes.
         Pinger = spawn(fun() ->
             Parent ! {ping_res, peer:call(A, net_adm, ping, [LegacyNode], ?CALL_MS)}
         end),
         receive
             {legacy_srv_verified, SendName, ChallengeReply} ->
                 ?assertMatch(<<$N, _/binary>>, SendName),
-                ?assertMatch(<<$r, _/binary>>, ChallengeReply)
+                ?assertMatch(<<$r, _Challenge:32, _Digest:16/binary>>, ChallengeReply)
         after 10000 ->
-            ct:fail(legacy_server_handshake_timeout)
+            ct:fail({legacy_server_handshake_timeout, Mode})
         end,
         receive
             {ping_res, pang} -> ok
         after 10000 ->
-            ct:fail(ping_did_not_finish)
+            ct:fail({ping_did_not_finish, Mode})
         end,
+        ?assertEqual([], peer:call(A, erlang, nodes, [], ?CALL_MS)),
         _ = Pinger
     after
         _ = quic:stop_server(ServerName)
@@ -400,33 +458,52 @@ recv_stream0(Conn, Acc, Timeout) ->
         ct:fail({stream0_recv_timeout, Acc})
     end.
 
-legacy_unframed_server_loop(Conn, Parent) ->
+legacy_unframed_server_loop(Conn, Parent, Mode) ->
     receive
         {quic, Conn, {connected, #{alpn := ?QUIC_DIST_ALPN}}} ->
-            legacy_unframed_server_wait_name(Conn, Parent)
+            legacy_unframed_server_wait_name(Conn, Parent, Mode)
     after 5000 ->
         quic:close(Conn, normal)
     end.
 
-legacy_unframed_server_wait_name(Conn, Parent) ->
+legacy_unframed_server_wait_name(Conn, Parent, Mode) ->
     receive
         {quic, Conn, {stream_data, 0, SendName, _}} ->
-            %% Reply with raw unframed "sok", then raw unframed challenge ($N).
-            ok = quic:send_data(Conn, 0, <<"sok">>, false),
-            timer:sleep(20),
             SrvName = <<"legacy_srv@127.0.0.1">>,
-            %% Echo back flags from client send_name (bytes 1..8) if present.
             Flags =
                 case SendName of
                     <<$N, F:64, _/binary>> -> F;
                     _ -> 0
                 end,
             Challenge = <<$N, Flags:64, 12345:32, 1:32, (byte_size(SrvName)):16, SrvName/binary>>,
-            ok = quic:send_data(Conn, 0, Challenge, false),
+            case Mode of
+                coalesced ->
+                    %% Send status and challenge coalesced in a single write
+                    %% with no sleep, reproducing the real QUIC stream behavior.
+                    ok = quic:send_data(Conn, 0, <<"sok", Challenge/binary>>, false);
+                fragmented ->
+                    %% Split "sok_simultaneous" right after "sok", and split
+                    %% Challenge across its header and node name payload.
+                    <<C1:7/binary, C2:15/binary, C3/binary>> = Challenge,
+                    lists:foreach(
+                        fun(Chunk) -> ok = quic:send_data(Conn, 0, Chunk, false) end,
+                        [<<"sok">>, <<"_simult">>, <<"aneous">>, C1, C2, C3]
+                    )
+            end,
             receive
                 {quic, Conn, {stream_data, 0, Reply, _}} ->
                     Parent ! {legacy_srv_verified, SendName, Reply},
-                    quic:close(Conn, normal)
+                    %% Send a bad challenge ack digest (fragmented in
+                    %% fragmented mode) so dist_util rejects the invalid cookie.
+                    BadAck = <<$a, 0:128>>,
+                    case Mode of
+                        coalesced ->
+                            ok = quic:send_data(Conn, 0, BadAck, false);
+                        fragmented ->
+                            <<A1:6/binary, A2/binary>> = BadAck,
+                            ok = quic:send_data(Conn, 0, A1, false),
+                            ok = quic:send_data(Conn, 0, A2, false)
+                    end
             after 5000 ->
                 quic:close(Conn, normal)
             end
