@@ -14,7 +14,11 @@
 %% Distribution Constants
 %%====================================================================
 
-%% ALPN protocol identifier for Erlang distribution
+%% ALPN protocol identifiers for Erlang distribution.
+%% `erlang-dist-2' carries 2-byte length-prefixed handshake messages on stream 0
+%% ({packet, 2}) and QUIC PING ticks during handshaking.
+%% `erlang-dist' is the original ALPN (unframed on <= 3.6.2, framed on 3.7.0).
+-define(QUIC_DIST_ALPN_V2, <<"erlang-dist-2">>).
 -define(QUIC_DIST_ALPN, <<"erlang-dist">>).
 
 %% Stream types
@@ -159,7 +163,14 @@
     external_psk = undefined ::
         undefined
         | {binary(), binary()}
-        | {binary(), binary(), [psk_dhe_ke | psk_ke]}
+        | {binary(), binary(), [psk_dhe_ke | psk_ke]},
+
+    %% Stream-0 handshake framing mode for ALPN negotiation:
+    %%   framed (default): advertise [erlang-dist-2, erlang-dist], frame both
+    %%   legacy_compat: advertise [erlang-dist-2, erlang-dist], frame erlang-dist-2
+    %%                  and use legacy unframed stream 0 on erlang-dist
+    %%   strict: advertise [erlang-dist-2] only
+    handshake_framing = framed :: framed | legacy_compat | strict
 }).
 
 %% Listener state

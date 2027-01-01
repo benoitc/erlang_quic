@@ -59,7 +59,8 @@
     "auth_callback",
     "auth_handshake_timeout",
     "register_with_epmd",
-    "psk_callback"
+    "psk_callback",
+    "handshake_framing"
 ]).
 
 -define(QUIC_LOG_META, #{
@@ -507,7 +508,13 @@ load_config() ->
         psk_callback = parse_psk_callback(
             get_init_arg(psk_callback, get_opt(psk_callback, DistOpts))
         ),
-        external_psk = validate_external_psk(get_opt(external_psk, DistOpts))
+        external_psk = validate_external_psk(get_opt(external_psk, DistOpts)),
+        %% Stream-0 handshake framing mode (framed | legacy_compat | strict)
+        handshake_framing = get_handshake_framing_opt(
+            get_init_arg(
+                handshake_framing, get_opt(handshake_framing, DistOpts, framed)
+            )
+        )
     },
     validate_pairs(Config).
 
@@ -700,6 +707,23 @@ get_verify_opt("verify_none") -> verify_none;
 get_verify_opt(Other) -> error({bad_config, {verify, Other}}).
 
 %% @private
+get_handshake_framing_opt(framed) -> framed;
+get_handshake_framing_opt(legacy_compat) -> legacy_compat;
+get_handshake_framing_opt(strict) -> strict;
+get_handshake_framing_opt("framed") -> framed;
+get_handshake_framing_opt("legacy_compat") -> legacy_compat;
+get_handshake_framing_opt("strict") -> strict;
+get_handshake_framing_opt(Other) -> error({bad_config, {handshake_framing, Other}}).
+
+%% @private
+%% ALPN list offered/accepted for the configured handshake framing mode.
+%% `erlang-dist-2' is listed first so 3.7.1+ peers prefer it over `erlang-dist'.
+dist_alpn_list(#quic_dist_config{handshake_framing = strict}) ->
+    [?QUIC_DIST_ALPN_V2];
+dist_alpn_list(#quic_dist_config{}) ->
+    [?QUIC_DIST_ALPN_V2, ?QUIC_DIST_ALPN].
+
+%% @private
 get_opt(Key, Opts) ->
     get_opt(Key, Opts, undefined).
 
@@ -759,7 +783,7 @@ start_quic_server(Name, Port, Config, _ExtraOpts) ->
             CongestionThreshold = Config#quic_dist_config.congestion_threshold,
             VerifyHost = verifies_client_cert(Config, Cert),
             BaseOpts0 = #{
-                alpn => [?QUIC_DIST_ALPN],
+                alpn => dist_alpn_list(Config),
                 idle_timeout => ?QUIC_DIST_IDLE_TIMEOUT,
                 %% QUIC-level keep-alive via PING frames (bypasses flow control).
                 %% Paced off net_ticktime so net_kernel never sees a stale
@@ -1040,7 +1064,12 @@ start_server_controller(Conn, Config, VerifyHost) ->
             undefined -> undefined;
             Callback -> {Callback, Config#quic_dist_config.auth_handshake_timeout}
         end,
-    case quic_dist_controller:start_link(Conn, server, Auth, VerifyHost) of
+    CtrlOpts = #{
+        auth => Auth,
+        verify_host => VerifyHost,
+        handshake_framing => Config#quic_dist_config.handshake_framing
+    },
+    case quic_dist_controller:start_link(Conn, server, CtrlOpts) of
         {ok, ControllerPid} ->
             case Auth of
                 undefined -> notify_acceptor(ControllerPid);
@@ -1290,7 +1319,7 @@ connect_to_node(Kernel, Node, IP, Port, MyNode, Type, Timer, Config) ->
         {ok, Cert, Key, CACert} ->
             CongestionThreshold = Config#quic_dist_config.congestion_threshold,
             BaseOpts0 = #{
-                alpn => [?QUIC_DIST_ALPN],
+                alpn => dist_alpn_list(Config),
                 idle_timeout => ?QUIC_DIST_IDLE_TIMEOUT,
                 %% QUIC-level keep-alive via PING frames (bypasses flow control).
                 %% Paced off net_ticktime so net_kernel never sees a stale
@@ -1357,12 +1386,15 @@ connect_to_node(Kernel, Node, IP, Port, MyNode, Type, Timer, Config) ->
 %% @private
 wait_for_connection(Kernel, Node, Conn, MyNode, Type, Timer, Config) ->
     receive
-        {quic, Conn, {connected, _Info}} ->
+        {quic, Conn, {connected, Info}} ->
+            Alpn = maps:get(alpn, Info, undefined),
             %% Optional auth handshake before the dist controller
             %% takes ownership.
             case maybe_run_client_auth(Conn, Node, Config) of
                 ok ->
-                    start_client_controller(Kernel, Node, Conn, MyNode, Type, Timer);
+                    start_client_controller(
+                        Kernel, Node, Conn, MyNode, Type, Timer, Config, Alpn
+                    );
                 {error, AuthReason} ->
                     quic:safe_close(Conn, normal),
                     ?shutdown2(Node, {auth_failed, AuthReason})
@@ -1430,8 +1462,12 @@ check_dialed_node(AuthNode, Node, Conn) ->
     {error, {auth_identity_mismatch, AuthNode, Node}}.
 
 %% @private
-start_client_controller(Kernel, Node, Conn, MyNode, Type, Timer) ->
-    case quic_dist_controller:start_link(Conn, client) of
+start_client_controller(Kernel, Node, Conn, MyNode, Type, Timer, Config, Alpn) ->
+    CtrlOpts = #{
+        handshake_framing => Config#quic_dist_config.handshake_framing,
+        alpn => Alpn
+    },
+    case quic_dist_controller:start_link(Conn, client, CtrlOpts) of
         {ok, DistCtrl} ->
             %% The controller took ownership inside its init/1, so this
             %% mailbox holds exactly what the connection delivered before

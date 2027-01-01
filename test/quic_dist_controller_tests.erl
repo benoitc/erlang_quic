@@ -8,6 +8,8 @@
 
 -module(quic_dist_controller_tests).
 
+-export([log/2]).
+
 -include_lib("eunit/include/eunit.hrl").
 -include("quic_dist.hrl").
 
@@ -1256,3 +1258,349 @@ parse_all_messages(<<Len:32/big-unsigned, Rest/binary>> = Buffer, Acc) when byte
 parse_all_messages(<<Len:32/big-unsigned, Rest/binary>>, Acc) ->
     <<Msg:Len/binary, Remaining/binary>> = Rest,
     parse_all_messages(Remaining, [Msg | Acc]).
+
+%%====================================================================
+%% ALPN-negotiated stream-0 handshake framing tests
+%%====================================================================
+
+%% barrel_p2p_path_stats reads #state.conn via element(2, State); keep
+%% conn at field 2 of quic_dist_controller's state record.
+state_conn_field_position_test() ->
+    Conn = spawn_fake_conn(self()),
+    {ok, Ctrl} = quic_dist_controller:start_link(Conn, server, #{handshake_framing => framed}),
+    handshaking = wait_ctrl_state(Ctrl, handshaking, 40),
+    {handshaking, State} = sys:get_state(Ctrl),
+    ?assertEqual(Conn, element(2, State)),
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
+%% Server in legacy_compat with auth = undefined stays in init_state
+%% until {connected, Info} delivers the negotiated ALPN, postponing early
+%% send/recv calls, then uses unframed stream 0 + <<0:32>> ticks on
+%% <<"erlang-dist">> and logs dist_legacy_handshake_framing.
+server_legacy_compat_erlang_dist_test() ->
+    with_log_capture(fun() ->
+        Conn = spawn_fake_conn(self()),
+        {ok, Ctrl} = quic_dist_controller:start_link(
+            Conn, server, #{handshake_framing => legacy_compat}
+        ),
+        timer:sleep(50),
+        ?assertEqual(init_state, ctrl_state(Ctrl)),
+
+        %% Issue recv while still in init_state: must be postponed until
+        %% {connected, Info} resolves framing.
+        Parent = self(),
+        Reader = spawn_link(fun() ->
+            Parent ! {recv_res, quic_dist_controller:recv(Ctrl, 0, 2000)}
+        end),
+        timer:sleep(30),
+        ?assertEqual(init_state, ctrl_state(Ctrl)),
+
+        %% Negotiate legacy ALPN.
+        Ctrl ! {quic, Conn, {connected, #{alpn => ?QUIC_DIST_ALPN}}},
+        ?assertEqual(handshaking, wait_ctrl_state(Ctrl, handshaking, 40)),
+
+        %% Send a legacy <<0:32>> tick followed by raw unframed send_name.
+        RawName = <<$N, 0:64, 1:32, 6:16, "a@host">>,
+        Ctrl !
+            {quic, Conn, {stream_data, ?QUIC_DIST_CONTROL_STREAM, <<0:32, RawName/binary>>, false}},
+        receive
+            {recv_res, Res} -> ?assertEqual({ok, binary_to_list(RawName)}, Res)
+        after 1000 ->
+            ?assert(false)
+        end,
+        _ = Reader,
+
+        %% Sends are raw (no 2-byte length prefix).
+        ?assertEqual(ok, quic_dist_controller:send(Ctrl, "sok")),
+        receive
+            {fake_call, {send_data, ?QUIC_DIST_CONTROL_STREAM, Wire, false}} ->
+                ?assertEqual(<<"sok">>, Wire)
+        after 1000 ->
+            ?assert(false)
+        end,
+
+        %% Handshaking tick in legacy mode sends QUIC PING + <<0:32>> on stream 0.
+        ok = quic_dist_controller:tick(Ctrl),
+        receive
+            {fake_call, {send_data, ?QUIC_DIST_CONTROL_STREAM, TickWire, false}} ->
+                ?assertEqual(<<0:32/big-unsigned>>, TickWire)
+        after 1000 ->
+            ?assert(false)
+        end,
+
+        %% Logged once at warning level.
+        ?assertEqual(1, count_logged(dist_legacy_handshake_framing)),
+        gen_statem:stop(Ctrl),
+        Conn ! stop
+    end).
+
+%% Server in legacy_compat negotiating <<"erlang-dist-2">> uses framed
+%% {packet, 2} + QUIC PING ticks and does NOT log legacy framing.
+server_legacy_compat_erlang_dist_2_test() ->
+    with_log_capture(fun() ->
+        Conn = spawn_fake_conn(self()),
+        {ok, Ctrl} = quic_dist_controller:start_link(
+            Conn, server, #{handshake_framing => legacy_compat}
+        ),
+        Ctrl ! {quic, Conn, {connected, #{alpn => ?QUIC_DIST_ALPN_V2}}},
+        ?assertEqual(handshaking, wait_ctrl_state(Ctrl, handshaking, 40)),
+
+        ?assertEqual(ok, quic_dist_controller:send(Ctrl, "sok")),
+        receive
+            {fake_call, {send_data, ?QUIC_DIST_CONTROL_STREAM, Wire, false}} ->
+                ?assertEqual(<<3:16/big-unsigned, "sok">>, Wire)
+        after 1000 ->
+            ?assert(false)
+        end,
+
+        %% Handshaking tick in framed mode sends QUIC PING only (no <<0:32>>).
+        ok = quic_dist_controller:tick(Ctrl),
+        receive
+            {fake_call, {send_data, ?QUIC_DIST_CONTROL_STREAM, Unexpected, false}} ->
+                ?assertEqual(no_stream_tick_expected, Unexpected)
+        after 50 ->
+            ok
+        end,
+
+        ?assertEqual(0, count_logged(dist_legacy_handshake_framing)),
+        gen_statem:stop(Ctrl),
+        Conn ! stop
+    end).
+
+%% Server in legacy_compat with auth_callback resolves framing from
+%% {connected, Info} and keeps auth_node / claim_node intact.
+server_legacy_compat_with_auth_test() ->
+    with_log_capture(fun() ->
+        Conn = spawn_fake_conn(self()),
+        Cb = fun(_C, server, _T) -> {ok, {authenticated_node, 'peer@host'}} end,
+        {ok, Ctrl} = quic_dist_controller:start_link(
+            Conn,
+            server,
+            #{auth => {Cb, 5000}, handshake_framing => legacy_compat}
+        ),
+        Ctrl ! {quic, Conn, {connected, #{alpn => ?QUIC_DIST_ALPN}}},
+        ?assertEqual(handshaking, wait_ctrl_state(Ctrl, handshaking, 40)),
+
+        ?assertEqual(ok, quic_dist_controller:claim_node(Ctrl, {static, "peer@host"})),
+        ?assertEqual(ok, quic_dist_controller:send(Ctrl, "sok")),
+        receive
+            {fake_call, {send_data, ?QUIC_DIST_CONTROL_STREAM, Wire, false}} ->
+                ?assertEqual(<<"sok">>, Wire)
+        after 1000 ->
+            ?assert(false)
+        end,
+        ?assertEqual(1, count_logged(dist_legacy_handshake_framing)),
+        gen_statem:stop(Ctrl),
+        Conn ! stop
+    end).
+
+%% Client in legacy_compat uses unframed stream 0 on <<"erlang-dist">>
+%% and framed {packet, 2} on <<"erlang-dist-2">>.
+client_legacy_compat_alpn_selection_test() ->
+    with_log_capture(fun() ->
+        Conn1 = spawn_fake_conn(self()),
+        {ok, Ctrl1} = quic_dist_controller:start_link(
+            Conn1,
+            client,
+            #{handshake_framing => legacy_compat, alpn => ?QUIC_DIST_ALPN}
+        ),
+        ?assertEqual(handshaking, wait_ctrl_state(Ctrl1, handshaking, 40)),
+        ?assertEqual(ok, quic_dist_controller:send(Ctrl1, "hello")),
+        receive
+            {fake_call, {send_data, ?QUIC_DIST_CONTROL_STREAM, Wire1, false}} ->
+                ?assertEqual(<<"hello">>, Wire1)
+        after 1000 ->
+            ?assert(false)
+        end,
+        Ctrl1 ! {quic, Conn1, {stream_data, ?QUIC_DIST_CONTROL_STREAM, <<"sok">>, false}},
+        ?assertEqual({ok, "sok"}, quic_dist_controller:recv(Ctrl1, 0, 1000)),
+        ok = quic_dist_controller:tick(Ctrl1),
+        receive
+            {fake_call, {send_data, ?QUIC_DIST_CONTROL_STREAM, TickWire, false}} ->
+                ?assertEqual(<<0:32/big-unsigned>>, TickWire)
+        after 1000 ->
+            ?assert(false)
+        end,
+        ?assertEqual(1, count_logged(dist_legacy_handshake_framing)),
+        gen_statem:stop(Ctrl1),
+        Conn1 ! stop,
+
+        Conn2 = spawn_fake_conn(self()),
+        {ok, Ctrl2} = quic_dist_controller:start_link(
+            Conn2,
+            client,
+            #{handshake_framing => legacy_compat, alpn => ?QUIC_DIST_ALPN_V2}
+        ),
+        ?assertEqual(handshaking, wait_ctrl_state(Ctrl2, handshaking, 40)),
+        ?assertEqual(ok, quic_dist_controller:send(Ctrl2, "hello")),
+        receive
+            {fake_call, {send_data, ?QUIC_DIST_CONTROL_STREAM, Wire2, false}} ->
+                ?assertEqual(<<5:16/big-unsigned, "hello">>, Wire2)
+        after 1000 ->
+            ?assert(false)
+        end,
+        ?assertEqual(0, count_logged(dist_legacy_handshake_framing)),
+        gen_statem:stop(Ctrl2),
+        Conn2 ! stop
+    end).
+
+%% Default `framed' mode stays framed on both <<"erlang-dist">> (3.7.0)
+%% and <<"erlang-dist-2">> (3.7.1+).
+framed_mode_frames_legacy_alpn_for_370_compat_test() ->
+    Conn = spawn_fake_conn(self()),
+    {ok, Ctrl} = quic_dist_controller:start_link(
+        Conn, client, #{handshake_framing => framed, alpn => ?QUIC_DIST_ALPN}
+    ),
+    ?assertEqual(handshaking, wait_ctrl_state(Ctrl, handshaking, 40)),
+    ?assertEqual(ok, quic_dist_controller:send(Ctrl, "hello")),
+    receive
+        {fake_call, {send_data, ?QUIC_DIST_CONTROL_STREAM, Wire, false}} ->
+            ?assertEqual(<<5:16/big-unsigned, "hello">>, Wire)
+    after 1000 ->
+        ?assert(false)
+    end,
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
+%% In `framed' mode, raw unframed $N or $n on stream 0 fails fast with
+%% {error, legacy_unframed_peer}, stops the controller normally, and logs
+%% dist_legacy_unframed_peer (both when data arrives before recv and when
+%% recv is already waiting).
+framed_mode_fails_fast_on_unframed_send_name_test_() ->
+    [
+        {"unframed $N before recv", fun() ->
+            check_fail_fast(<<$N, 0:64, 1:32, 6:16, "a@host">>, data_first)
+        end},
+        {"unframed $n while recv waits", fun() ->
+            check_fail_fast(<<$n, 0, 5, 0:32, "a@host">>, recv_first)
+        end},
+        {"split unframed $N while recv waits", fun() ->
+            check_fail_fast_split(<<$N, 0:64, 1:32, 6:16, "a@host">>)
+        end}
+    ].
+
+check_fail_fast(RawMsg, Order) ->
+    with_log_capture(fun() ->
+        Conn = spawn_fake_conn(self()),
+        {ok, Ctrl} = quic_dist_controller:start_link(Conn, server, #{handshake_framing => framed}),
+        true = unlink(Ctrl),
+        ?assertEqual(handshaking, wait_ctrl_state(Ctrl, handshaking, 40)),
+        MRef = erlang:monitor(process, Ctrl),
+        case Order of
+            data_first ->
+                Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_CONTROL_STREAM, RawMsg, false}},
+                ?assertEqual(
+                    {error, legacy_unframed_peer}, quic_dist_controller:recv(Ctrl, 0, 1000)
+                );
+            recv_first ->
+                Parent = self(),
+                _ = spawn(fun() ->
+                    Parent ! {recv_res, quic_dist_controller:recv(Ctrl, 0, 1000)}
+                end),
+                timer:sleep(30),
+                Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_CONTROL_STREAM, RawMsg, false}},
+                receive
+                    {recv_res, Res} -> ?assertEqual({error, legacy_unframed_peer}, Res)
+                after 1000 ->
+                    ?assert(false)
+                end
+        end,
+        receive
+            {'DOWN', MRef, process, Ctrl, Reason} -> ?assertEqual(normal, Reason)
+        after 1000 ->
+            ?assert(false)
+        end,
+        ?assertEqual(1, count_logged(dist_legacy_unframed_peer)),
+        Conn ! stop
+    end).
+
+check_fail_fast_split(<<First:1/binary, Rest/binary>>) ->
+    with_log_capture(fun() ->
+        Conn = spawn_fake_conn(self()),
+        {ok, Ctrl} = quic_dist_controller:start_link(Conn, server, #{handshake_framing => framed}),
+        true = unlink(Ctrl),
+        ?assertEqual(handshaking, wait_ctrl_state(Ctrl, handshaking, 40)),
+        MRef = erlang:monitor(process, Ctrl),
+        Parent = self(),
+        _ = spawn(fun() ->
+            Parent ! {recv_res, quic_dist_controller:recv(Ctrl, 0, 1000)}
+        end),
+        timer:sleep(30),
+        Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_CONTROL_STREAM, First, false}},
+        Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_CONTROL_STREAM, Rest, false}},
+        receive
+            {recv_res, Res} -> ?assertEqual({error, legacy_unframed_peer}, Res)
+        after 1000 ->
+            ?assert(false)
+        end,
+        receive
+            {'DOWN', MRef, process, Ctrl, Reason} -> ?assertEqual(normal, Reason)
+        after 1000 ->
+            ?assert(false)
+        end,
+        ?assertEqual(1, count_logged(dist_legacy_unframed_peer)),
+        Conn ! stop
+    end).
+
+%% Fake connection helper for controller framing tests.
+spawn_fake_conn(Watcher) ->
+    spawn(fun() -> fake_conn_loop(Watcher, 0) end).
+
+fake_conn_loop(Watcher, NextStream) ->
+    receive
+        {'$gen_call', From, {set_owner, _Owner}} ->
+            gen_statem:reply(From, ok),
+            fake_conn_loop(Watcher, NextStream);
+        {'$gen_call', From, open_stream} ->
+            gen_statem:reply(From, {ok, NextStream}),
+            fake_conn_loop(Watcher, NextStream + 4);
+        {'$gen_call', From, Other} ->
+            Watcher ! {fake_call, Other},
+            gen_statem:reply(From, ok),
+            fake_conn_loop(Watcher, NextStream);
+        {'$gen_cast', Other} ->
+            Watcher ! {fake_cast, Other},
+            fake_conn_loop(Watcher, NextStream);
+        stop ->
+            ok;
+        _ ->
+            fake_conn_loop(Watcher, NextStream)
+    end.
+
+ctrl_state(Ctrl) ->
+    {State, _} = sys:get_state(Ctrl),
+    State.
+
+wait_ctrl_state(Ctrl, _Target, 0) ->
+    ctrl_state(Ctrl);
+wait_ctrl_state(Ctrl, Target, N) ->
+    case ctrl_state(Ctrl) of
+        Target ->
+            Target;
+        _ ->
+            timer:sleep(10),
+            wait_ctrl_state(Ctrl, Target, N - 1)
+    end.
+
+with_log_capture(Fun) ->
+    Id = list_to_atom(
+        "quic_dist_ctrl_log_" ++ integer_to_list(erlang:unique_integer([positive]))
+    ),
+    ok = logger:add_handler(Id, ?MODULE, #{config => self(), level => warning}),
+    try
+        Fun()
+    after
+        ok = logger:remove_handler(Id)
+    end.
+
+log(#{msg := {report, #{what := What}}}, #{config := Pid}) ->
+    Pid ! {ctrl_logged, What};
+log(_Event, _Config) ->
+    ok.
+
+count_logged(What) ->
+    receive
+        {ctrl_logged, What} -> 1 + count_logged(What)
+    after 0 -> 0
+    end.

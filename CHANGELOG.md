@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- ALPN-negotiated stream-0 handshake framing (`erlang-dist-2` alongside
+  `erlang-dist`) and the `{handshake_framing, framed | legacy_compat | strict}`
+  distribution option (and `-quic_dist_handshake_framing` boot flag) so
+  clusters on `<= 3.6.2` can perform a zero-downtime rolling upgrade.
+  Default `framed` stays compatible with 3.7.0 while upgrading newer
+  pairs to `erlang-dist-2`; `legacy_compat` uses legacy unframed stream 0
+  on `erlang-dist` and logs `dist_legacy_handshake_framing`; `strict`
+  restricts ALPN to `erlang-dist-2`.
+
+### Changed
+- In default `framed` mode, a distribution listener now fails fast and
+  logs `dist_legacy_unframed_peer` when an unframed `<= 3.6.2` peer sends
+  a raw handshake message on stream 0, instead of stalling until
+  `net_setuptime`.
+
 ## [3.7.0] - 2027-01-01
 
 ### Changed
