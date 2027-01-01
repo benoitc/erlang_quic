@@ -99,6 +99,9 @@ All notable changes to this project will be documented in this file.
   there although the client had not moved. The server now follows only a client
   that answers from there, under a connection ID that it does not use at the
   original address (RFC 9000 Sections 9.5 and 9.6.2).
+- Packets in one datagram that were sent to different connection IDs were all
+  read. Those with another ID than the first are now ignored (RFC 9000 Section
+  12.2).
 - A server kept every path challenge of a packet before it answered the first
   64. It now drops the excess as it reads (RFC 9000 Section 21.9).
 - The answer to a path challenge was not padded during the handshake, and

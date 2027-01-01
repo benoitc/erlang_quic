@@ -6173,7 +6173,7 @@ by_dcid([First | Rest] = Packets, State) ->
     end.
 
 %% The CID of ours a datagram was sent to. The packets coalesced in it have the
-%% same one (RFC 9000 Section 12.2).
+%% same one (handle_coalesced/3).
 datagram_dcid(<<1:1, _:7, _:32, Len, DCID:Len/binary, _/binary>>, _State) ->
     DCID;
 datagram_dcid(<<0:1, Rest/bits>>, #state{cfg = #conn_cfg{scid = SCID}}) ->
@@ -6313,7 +6313,7 @@ handle_packet_loop(Data, State) ->
                 )
             ),
             %% Continue with remaining coalesced packets
-            handle_packet_loop(RemainingData, State2);
+            handle_coalesced(Data, RemainingData, State2);
         {ok, Type, Frames, RemainingData, NewState} ->
             %% Legacy path - frames need to be processed
             ?QLOG_EMIT_PACKET_RECEIVED((NewState#state.cfg)#conn_cfg.qlog_ctx, #{
@@ -6330,9 +6330,9 @@ handle_packet_loop(Data, State) ->
                     Type, amp_mark_validated(Type, maybe_send_ack(Type, Frames, State1))
                 )
             ),
-            handle_packet_loop(RemainingData, State2);
+            handle_coalesced(Data, RemainingData, State2);
         {duplicate, RemainingData} ->
-            handle_packet_loop(RemainingData, State);
+            handle_coalesced(Data, RemainingData, State);
         {error, stateless_reset} ->
             %% RFC 9000 Section 10.3: Stateless reset received
             %% Immediately close the connection
@@ -6374,7 +6374,7 @@ handle_packet_loop(Data, State) ->
             %% Section 4.9 says to drop: a late Initial or Handshake packet,
             %% or a 0-RTT packet without 0-RTT keys. The packets coalesced
             %% after it are still read (RFC 9000 Section 12.2).
-            handle_packet_loop(next_coalesced_packet(Data), State);
+            handle_coalesced(Data, next_coalesced_packet(Data), State);
         {error, Reason} ->
             %% Log decryption failure for debugging. Include the packet
             %% source, our CID expectation and the datagram head/tail so
@@ -6409,8 +6409,18 @@ handle_packet_loop(Data, State) ->
                     maybe_reenable_socket(State1),
                     State1;
                 {ok, State1} ->
-                    handle_packet_loop(next_coalesced_packet(Data), State1)
+                    handle_coalesced(Data, next_coalesced_packet(Data), State1)
             end
+    end.
+
+%% The rest of a datagram after its packet at the head of Data. RFC 9000 Section
+%% 12.2: what was sent to another CID than the first packet is ignored.
+handle_coalesced(_Data, <<>>, State) ->
+    handle_packet_loop(<<>>, State);
+handle_coalesced(Data, Rest, State) ->
+    case datagram_dcid(Rest, State) =:= datagram_dcid(Data, State) of
+        true -> handle_packet_loop(Rest, State);
+        false -> handle_packet_loop(<<>>, State)
     end.
 
 %% A parser exception's term can hold the rest of the datagram.

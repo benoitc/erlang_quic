@@ -607,7 +607,11 @@ handshake_with_timeouts(Role, Idle, Disconnect) ->
     }.
 
 state_for_client(RemoteAddr) ->
-    #state{app_keys = undefined, remote_addr = RemoteAddr, cfg = #conn_cfg{role = client}}.
+    #state{
+        app_keys = undefined,
+        remote_addr = RemoteAddr,
+        cfg = #conn_cfg{role = client, scid = <<"own-cid0">>}
+    }.
 
 -spec state_for_server(
     {inet:ip_address(), inet:port_number()},
@@ -620,6 +624,7 @@ state_for_server(RemoteAddr, Secret, ODCID) ->
         remote_addr = RemoteAddr,
         cfg = #conn_cfg{
             role = server,
+            scid = <<"own-cid0">>,
             stateless_reset_secret = Secret,
             original_dcid = ODCID
         }

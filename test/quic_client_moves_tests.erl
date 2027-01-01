@@ -573,6 +573,31 @@ a_retired_id_belongs_nowhere_test() ->
     }),
     ?assertEqual(#{}, (S1#state.mig)#mig.homes).
 
+%% A packet coalesced after one that was sent to another ID is ignored (Section
+%% 12.2), so what is put in front of a packet does not change what its ID says.
+a_coalesced_packet_for_another_id_is_ignored_test() ->
+    S0 = connected(server(2, 0)),
+    Header = fun(DCID) ->
+        %% A Handshake packet, for keys that are gone.
+        <<16#E0, ?QUIC_VERSION_1:32, 8, DCID/binary, 8, "peer-cid", 20, 0:(8 * 20)>>
+    end,
+    Read = fun(First, Then) ->
+        #state{hs = Hs} = S0,
+        S = S0#state{hs = Hs#hs{handshake_keys = undefined}},
+        Datagram = <<(Header(First))/binary, (packet(1, [ping], Then, S))/binary>>,
+        quic_connection:server_recv_pass([Datagram], ?OTHER_PORT, undefined, S)
+    end,
+    Ignored = Read(<<"own-cid0">>, <<"own-cid1">>),
+    ?assertEqual(
+        {undefined, ?FIRST}, {
+            (Ignored#state.pn_app)#pn_space.largest_recv, Ignored#state.remote_addr
+        }
+    ),
+    Same = Read(<<"own-cid0">>, <<"own-cid0">>),
+    ?assertEqual(
+        {1, ?OTHER_PORT}, {(Same#state.pn_app)#pn_space.largest_recv, Same#state.remote_addr}
+    ).
+
 %% In the handshake the client can give no spare ID. It goes from the ID it
 %% made up to the one it was told to use (Section 7.2), and may be moved by a
 %% NAT at the same time; any other change of ID is one of its own.
