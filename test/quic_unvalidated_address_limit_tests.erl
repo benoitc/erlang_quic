@@ -173,9 +173,63 @@ handshake_packets_to_a_new_address_stay_within_three_times_received_test() ->
         S1 = hs_recv(1, 100, Peer, hs_sending(handshaking())),
         S2 = send_crypto(S1),
         ?assertEqual(Peer, S2#state.remote_addr),
-        ?assert(lists:sum([byte_size(D) || D <- recv_all(Sock)]) =< 300),
-        _ = hs_recv(2, 1200, Peer, S2),
-        ?assert(lists:any(fun(D) -> byte_size(D) > 1000 end, recv_all(Sock)))
+        First = lists:sum([byte_size(D) || D <- recv_all(Sock)]),
+        ?assert(First > 0 andalso First =< 300),
+        S3 = hs_recv(2, 1200, Peer, S2),
+        Rest = lists:sum([byte_size(D) || D <- recv_all(Sock)]),
+        ?assert(First + Rest > 1000),
+        ?assertEqual([], quic_connection_test_support:pending_hs(S3, handshake))
+    end).
+
+%% A large queued Handshake CRYPTO chunk is split to fit small client
+%% packets (such as unpadded Handshake ACKs) while staying strictly within
+%% three times what arrived, and leaves the contiguous tail queued until
+%% drained.
+handshake_crypto_splits_across_small_budgets_test() ->
+    unvalidated(60, fun(Sock, #state{remote_addr = Peer} = S0) ->
+        Payload = iolist_to_binary([<<(N rem 256)>> || N <- lists:seq(1, 600)]),
+        %% First packet gives 3 * 60 = 180 bytes of budget: not enough for
+        %% the whole 600-byte chunk, enough for a split prefix.
+        Frame = {crypto, 0, Payload},
+        S1 = quic_connection:send_handshake_packet(quic_frame:encode(Frame), [Frame], S0),
+        FirstSent = lists:sum([byte_size(D) || D <- recv_all(Sock)]),
+        ?assert(FirstSent > 0 andalso FirstSent =< 180),
+        [{_, [{crypto, Off1, Tail1}]}] = quic_connection_test_support:pending_hs(S1, handshake),
+        ?assert(Off1 >= 16 andalso Off1 < byte_size(Payload)),
+        ?assertEqual(binary:part(Payload, Off1, byte_size(Payload) - Off1), Tail1),
+        %% Keep feeding 60-byte packets until the whole CRYPTO payload has
+        %% drained; every step stays within its 3x limit.
+        {Final, TotalSent, TotalRx} = lists:foldl(
+            fun(_, {AccS, AccSent, AccRx}) ->
+                case quic_connection_test_support:pending_hs(AccS, handshake) of
+                    [] ->
+                        {AccS, AccSent, AccRx};
+                    _ ->
+                        Next = quic_connection:handle_packet(Peer, binary:copy(<<0>>, 60), AccS),
+                        Sent = lists:sum([byte_size(D) || D <- recv_all(Sock)]),
+                        ?assert(Sent > 0),
+                        ?assert(AccSent + Sent =< 3 * (AccRx + 60)),
+                        {Next, AccSent + Sent, AccRx + 60}
+                end
+            end,
+            {S1, FirstSent, 60},
+            lists:seq(2, 12)
+        ),
+        ?assertEqual([], quic_connection_test_support:pending_hs(Final, handshake)),
+        ?assert(TotalSent > byte_size(Payload)),
+        ?assert(TotalSent =< 3 * TotalRx)
+    end).
+
+%% When the remaining budget cannot fit even the minimum split slice,
+%% nothing is sent and the queued CRYPTO frame stays intact.
+handshake_crypto_does_not_split_below_minimum_budget_test() ->
+    unvalidated(20, fun(Sock, S0) ->
+        %% 3 * 20 = 60 bytes of room, less than header + 16-byte minimum slice.
+        Frame = {crypto, 0, binary:copy(<<"c">>, 400)},
+        S1 = quic_connection:send_handshake_packet(quic_frame:encode(Frame), [Frame], S0),
+        ?assertEqual([], recv_all(Sock)),
+        ?assertMatch([{_, [Frame]}], quic_connection_test_support:pending_hs(S1, handshake)),
+        ?assertEqual(0, (S1#state.hs)#hs.amp_tx)
     end).
 
 budget_from_the_first_address_does_not_cover_a_new_one_test() ->

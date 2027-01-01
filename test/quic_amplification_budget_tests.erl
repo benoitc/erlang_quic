@@ -111,14 +111,15 @@ blocked_with_flight_outstanding() ->
         binary:copy(<<0>>, 400), [{crypto, 0, binary:copy(<<0>>, 400)}], S2
     ).
 
-%% Two Initials spend 2400 of the 3600-byte budget, so the Handshake
-%% packet after them does not fit and waits in the queue.
+%% Three Initials spend all 3600 bytes of the budget, so the Handshake
+%% packet after them has no room at all and waits in the queue.
 with_queued_handshake() ->
     {_Sink, S0} = capturing(unvalidated_server()),
     S1 = quic_connection:send_initial_packet(crypto_payload(), crypto_frames(), S0),
     S2 = quic_connection:send_initial_packet(crypto_payload(), crypto_frames(), S1),
+    S2b = quic_connection:send_initial_packet(crypto_payload(), crypto_frames(), S2),
     S3 = quic_connection:send_handshake_packet(
-        quic_frame:encode(queued_crypto()), [queued_crypto()], S2
+        quic_frame:encode(queued_crypto()), [queued_crypto()], S2b
     ),
     [_] = quic_connection_test_support:pending_hs(S3, handshake),
     S3.

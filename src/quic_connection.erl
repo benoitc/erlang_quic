@@ -65,6 +65,12 @@
 %% A PATH_RESPONSE and a PATH_CHALLENGE in an unpadded 1-RTT packet.
 -define(SHORT_PROBE_ANSWER_SIZE, 60).
 
+%% Minimum CRYPTO payload bytes to split out when the anti-amplification
+%% limit leaves less room than a full Handshake packet (RFC 9000 §8.1).
+%% Small enough that a single unpadded Handshake ACK (~45 B -> ~135 B
+%% budget) advances the flight, large enough to avoid tiny-packet churn.
+-define(MIN_CRYPTO_SPLIT_BYTES, 16).
+
 %% Paths a server keeps for addresses that probed it.
 -define(MAX_PROBED_PATHS, 4).
 
@@ -4497,7 +4503,97 @@ send_handshake_packet(
     #state{cfg = #conn_cfg{role = client}, hs = #hs{initial_keys = InitialKeys}} = State
 ) when InitialKeys =/= undefined ->
     send_handshake_packet(Payload, Frames, discard_initial(State));
+send_handshake_packet(Payload, [{crypto, Offset, Data}] = Frames, State) when
+    byte_size(Data) > ?MIN_CRYPTO_SPLIT_BYTES
+->
+    case split_handshake_crypto_for_amp(Offset, Data, State) of
+        {split, Head, Tail} ->
+            HeadFrame = {crypto, Offset, Head},
+            TailFrame = {crypto, Offset + byte_size(Head), Tail},
+            State1 = send_handshake_packet_fit(
+                quic_frame:encode(HeadFrame), [HeadFrame], State
+            ),
+            case State1#state.close_reason of
+                undefined ->
+                    enqueue_hs(handshake, quic_frame:encode(TailFrame), [TailFrame], State1);
+                _ ->
+                    State1
+            end;
+        fit ->
+            send_handshake_packet_fit(Payload, Frames, State)
+    end;
 send_handshake_packet(Payload, Frames, State) ->
+    send_handshake_packet_fit(Payload, Frames, State).
+
+%% When an unvalidated server's anti-amplification budget (RFC 9000 §8.1)
+%% leaves less room than a queued or outgoing Handshake CRYPTO chunk,
+%% split out the prefix that fits so small Handshake packets from the
+%% client keep a long certificate chain moving instead of stalling.
+split_handshake_crypto_for_amp(
+    Offset,
+    Data,
+    #state{
+        dcid = DCID,
+        cfg = #conn_cfg{role = server, scid = SCID},
+        hs = #hs{pn_handshake = PNSpace, dgram = Dgram, pending_hs = Pending}
+    } = State
+) ->
+    case {amp_room(State), queue:is_empty(maps:get(handshake, Pending, queue:new()))} of
+        {Room, true} when is_integer(Room) ->
+            PNLen = send_pn_length(handshake, PNSpace#pn_space.next_pn, State),
+            DataLen = byte_size(Data),
+            OffLen = byte_size(quic_varint:encode(Offset)),
+            FrameLen = 1 + OffLen + byte_size(quic_varint:encode(DataLen)) + DataLen,
+            PaddedLen = max(4, FrameLen),
+            HeaderBase = 7 + byte_size(DCID) + byte_size(SCID),
+            FullSize =
+                HeaderBase + byte_size(quic_varint:encode(PaddedLen + PNLen + 16)) +
+                    PNLen + PaddedLen + 16,
+            FullCost = handshake_dgram_cost(FullSize, Dgram),
+            case FullCost =< Room of
+                true ->
+                    fit;
+                false ->
+                    FreeInOpen =
+                        case Dgram of
+                            {_, _, Size, true} when Size > 0, Size < 1200 -> 1200 - Size;
+                            _ -> 0
+                        end,
+                    PeerMax = maps:get(
+                        max_udp_payload_size,
+                        State#state.transport_params,
+                        ?DEFAULT_MAX_UDP_PAYLOAD_SIZE
+                    ),
+                    Avail = min(max(Room, FreeInOpen), min(PeerMax, ?DEFAULT_MAX_UDP_PAYLOAD_SIZE)),
+                    %% Worst-case overhead for a split chunk <= 1200 bytes
+                    %% (2-byte packet length varint, 2-byte CRYPTO length varint).
+                    Overhead = HeaderBase + 2 + PNLen + 16 + 1 + OffLen + 2,
+                    Take = min(DataLen - 1, Avail - Overhead),
+                    case Take >= ?MIN_CRYPTO_SPLIT_BYTES of
+                        true ->
+                            <<Head:Take/binary, Tail/binary>> = Data,
+                            {split, Head, Tail};
+                        false ->
+                            fit
+                    end
+            end;
+        _ ->
+            fit
+    end;
+split_handshake_crypto_for_amp(_Offset, _Data, _State) ->
+    fit.
+
+handshake_dgram_cost(Size, undefined) ->
+    Size;
+handshake_dgram_cost(New, {_, _, Size, Pad0}) when Size =:= 0; Size + New > 1200 ->
+    _ = Pad0,
+    New;
+handshake_dgram_cost(_New, {_, _, _Size, true}) ->
+    0;
+handshake_dgram_cost(New, {_, _, _Size, false}) ->
+    New.
+
+send_handshake_packet_fit(Payload, Frames, State) ->
     #state{
         dcid = DCID,
         version = Version,
@@ -15782,20 +15878,24 @@ send_pending_hs_probe(
             Held = max(0, maps:get(Space, Bytes, 0) - iolist_size(Payload)),
             State1 = State#state{
                 hs = (State#state.hs)#hs{
-                    pending_hs = Pending#{Space => Rest},
+                    pending_hs = Pending#{Space => queue:new()},
                     pending_hs_bytes = Bytes#{Space => Held}
                 }
             },
             State2 = send_at_level(Space, Payload, Frames, State1),
-            {sent, keep_unsent_probe(Space, next_hs_pn(Space, State), State, State2)}
+            {sent, restore_pending_hs_probe(Space, next_hs_pn(Space, State), Rest, State, State2)}
     end.
 
 %% A refused probe from the queue was never sent, so nothing else would
 %% resend it: it goes back to the head of the queue (RFC 9000 Section 13.3).
-keep_unsent_probe(Space, PN, #state{hs = #hs{pending_hs = Pending, pending_hs_bytes = Bytes}}, S) ->
+%% When the probe sent a split prefix and queued the tail, keep that tail
+%% ahead of the untouched rest of the queue.
+restore_pending_hs_probe(
+    Space, PN, Rest, #state{hs = #hs{pending_hs = Pending, pending_hs_bytes = Bytes}}, S
+) ->
+    #state{hs = #hs{pending_hs = Pending1, pending_hs_bytes = Bytes1} = HS} = S,
     case next_hs_pn(Space, S) of
         PN ->
-            #state{hs = #hs{pending_hs = Pending1, pending_hs_bytes = Bytes1} = HS} = S,
             S#state{
                 hs = HS#hs{
                     pending_hs = Pending1#{Space => maps:get(Space, Pending)},
@@ -15803,7 +15903,12 @@ keep_unsent_probe(Space, PN, #state{hs = #hs{pending_hs = Pending, pending_hs_by
                 }
             };
         _ ->
-            S
+            Requeued = maps:get(Space, Pending1, queue:new()),
+            S#state{
+                hs = HS#hs{
+                    pending_hs = Pending1#{Space => queue:join(Requeued, Rest)}
+                }
+            }
     end.
 
 next_hs_pn(initial, #state{hs = #hs{pn_initial = #pn_space{next_pn = PN}}}) -> PN;
