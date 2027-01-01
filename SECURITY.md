@@ -6,8 +6,8 @@ Security fixes are applied to the latest minor release on the `main` branch.
 
 | Version | Supported |
 | ------- | --------- |
-| 3.6.x   | yes       |
-| < 3.6   | no        |
+| 3.7.x   | yes       |
+| < 3.7   | no        |
 
 ## What is a security issue
 
