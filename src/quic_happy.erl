@@ -80,8 +80,10 @@ happy(Name, Port, Opts, Owner, Family) ->
             race(Addrs, Port, Opts, Owner)
     end.
 
-%% Start a supervised coordinator and block until it reports a winner,
-%% all attempts fail, or the overall timeout elapses.
+%% Start a coordinator (supervised under quic_happy_sup when the quic
+%% application is running, or unlinked via proc_lib during early boot)
+%% and block until it reports a winner, all attempts fail, or the
+%% overall timeout elapses.
 race(Addrs, Port, Opts, Owner) ->
     Timeout = maps:get(connect_timeout, Opts, ?DEFAULT_CONNECT_TIMEOUT),
     Args = #{
@@ -93,7 +95,7 @@ race(Addrs, Port, Opts, Owner) ->
         delay => maps:get(connection_attempt_delay, Opts, ?DEFAULT_ATTEMPT_DELAY),
         timeout => Timeout
     },
-    case quic_happy_sup:start_child([Args]) of
+    case start_happy_coordinator(Args) of
         {ok, Coord} ->
             MRef = erlang:monitor(process, Coord),
             receive
@@ -109,6 +111,14 @@ race(Addrs, Port, Opts, Owner) ->
             end;
         {error, _} = Error ->
             Error
+    end.
+
+start_happy_coordinator(Args) ->
+    try
+        quic_happy_sup:start_child([Args])
+    catch
+        exit:{noproc, _} ->
+            proc_lib:start(?MODULE, coordinator_entry, [Args])
     end.
 
 %%====================================================================
@@ -127,12 +137,15 @@ coordinator_entry(Args) ->
     %% not kill us; failures are observed through monitors instead.
     process_flag(trap_exit, true),
     proc_lib:init_ack({ok, self()}),
+    Caller = maps:get(caller, Args),
+    CallerMon = erlang:monitor(process, Caller),
     St = #{
         remaining => maps:get(addrs, Args),
         port => maps:get(port, Args),
         opts => maps:get(opts, Args),
         owner => maps:get(owner, Args),
-        caller => maps:get(caller, Args),
+        caller => Caller,
+        caller_mon => CallerMon,
         delay => maps:get(delay, Args),
         attempts => #{},
         backlog => #{},
@@ -146,36 +159,39 @@ coordinator_entry(Args) ->
 loop(St) ->
     #{remaining := Remaining, attempts := Attempts} = St,
     case (map_size(Attempts) =:= 0) andalso (Remaining =:= []) of
-        true ->
-            finish(St, {error, exhausted_reason(St)});
-        false ->
-            receive
-                {timeout, _Ref, next_attempt} ->
-                    loop(start_head(St));
-                {timeout, _Ref, overall_timeout} ->
-                    finish(St, {error, connect_timeout});
-                {quic, Pid, {connected, Info}} ->
-                    case maps:is_key(Pid, Attempts) of
-                        true -> on_connected(St, Pid, Info);
-                        false -> loop(St)
-                    end;
-                %% Before the generic buffer clause: a failure belongs to the
-                %% attempt that reported it, not to the winner's owner.
-                {quic, Pid, {error, Reason}} ->
-                    loop(note_error(St, Pid, Reason));
-                {quic, Pid, {closed, Reason}} ->
-                    loop(note_error(St, Pid, Reason));
-                {quic, Pid, _} = Msg ->
-                    loop(buffer_owner_msg(St, Pid, Msg));
-                {'DOWN', _MRef, process, Pid, _Reason} ->
-                    loop(drop_attempt(St, Pid));
-                _Other ->
-                    loop(St)
-            after infinity ->
-                %% The overall deadline is delivered as an `overall_timeout'
-                %% timer message above; this clause only satisfies the linter.
-                finish(St, {error, connect_timeout})
-            end
+        true -> finish(St, {error, exhausted_reason(St)});
+        false -> await_event(St)
+    end.
+
+await_event(#{attempts := Attempts, caller := Caller, caller_mon := CallerMon} = St) ->
+    receive
+        {timeout, _Ref, next_attempt} ->
+            loop(start_head(St));
+        {timeout, _Ref, overall_timeout} ->
+            finish(St, {error, connect_timeout});
+        {quic, Pid, {connected, Info}} ->
+            case maps:is_key(Pid, Attempts) of
+                true -> on_connected(St, Pid, Info);
+                false -> loop(St)
+            end;
+        %% Before the generic buffer clause: a failure belongs to the
+        %% attempt that reported it, not to the winner's owner.
+        {quic, Pid, {error, Reason}} ->
+            loop(note_error(St, Pid, Reason));
+        {quic, Pid, {closed, Reason}} ->
+            loop(note_error(St, Pid, Reason));
+        {quic, Pid, _} = Msg ->
+            loop(buffer_owner_msg(St, Pid, Msg));
+        {'DOWN', CallerMon, process, Caller, _Reason} ->
+            ok;
+        {'DOWN', _MRef, process, Pid, _Reason} ->
+            loop(drop_attempt(St, Pid));
+        _Other ->
+            loop(St)
+    after infinity ->
+        %% The overall deadline is delivered as an `overall_timeout'
+        %% timer message above; this clause only satisfies the linter.
+        finish(St, {error, connect_timeout})
     end.
 
 %% Start the next pending address and, if more remain, arm the staggered
@@ -193,7 +209,7 @@ start_head(#{remaining := [Addr | Rest], delay := Delay} = St) ->
     end.
 
 start_attempt({IP, _Fam}, #{port := Port, opts := Opts, attempts := Attempts} = St) ->
-    case quic_conn_sup:start_child(IP, Port, Opts, self()) of
+    case start_attempt_conn(IP, Port, Opts, self()) of
         {ok, Pid} ->
             MRef = erlang:monitor(process, Pid),
             St#{attempts := maps:put(Pid, MRef, Attempts)};
@@ -201,6 +217,14 @@ start_attempt({IP, _Fam}, #{port := Port, opts := Opts, attempts := Attempts} = 
             %% Immediate start failure (no process): just don't track it; the
             %% termination check / next timer handles progress.
             St
+    end.
+
+start_attempt_conn(IP, Port, Opts, Coord) ->
+    try
+        quic_conn_sup:start_child(IP, Port, Opts, Coord)
+    catch
+        exit:{noproc, _} ->
+            quic_connection:start(IP, Port, Opts#{monitor_owner => true}, Coord)
     end.
 
 %% Why an attempt gave up, kept so the caller sees the real reason (a bad
@@ -241,7 +265,15 @@ buffer_owner_msg(#{attempts := Attempts, backlog := Backlog} = St, Pid, Msg) ->
 %% First attempt to finish its handshake wins. Hand it to the real owner
 %% (re-delivers {connected}); the remaining attempts are still owned by this
 %% coordinator and self-close on owner-DOWN when we exit below.
-on_connected(#{owner := Owner, caller := Caller, backlog := Backlog} = St, Pid, _Info) ->
+on_connected(#{caller := Caller, caller_mon := CallerMon} = St, Pid, Info) ->
+    receive
+        {'DOWN', CallerMon, process, Caller, _Reason} ->
+            ok
+    after 0 ->
+        do_hand_over(St, Pid, Info)
+    end.
+
+do_hand_over(#{owner := Owner, caller := Caller, backlog := Backlog} = St, Pid, _Info) ->
     %% hand_over is a gen_statem:call. A winner that crashed between
     %% {connected} and here raises, and the race goes on. One the server
     %% closed returns an error, and the race is over. What the winner

@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- `quic:connect/4` against a hostname resolving to multiple addresses
+  crashed with `noproc` on `quic_happy_sup` or `quic_conn_sup` when the
+  `quic` application was not started (for example during early
+  `-proto_dist quic` boot). Happy Eyeballs now falls back to unlinked
+  coordinator and connection processes with caller and owner monitoring
+  so early-boot connects succeed and clean up if the caller exits.
+
 ## [3.7.1] - 2027-01-02
 
 ### Added

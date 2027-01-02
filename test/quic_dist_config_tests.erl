@@ -12,7 +12,7 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
--export([run_setup/0]).
+-export([run_setup/0, run_early_multi_addr_setup/0]).
 
 -define(SERVER, quic_dist_cfgtest).
 
@@ -363,9 +363,38 @@ setup_bad_config_test_() ->
                     setup_exit(Base ++ [{handshake_framing, bogus}])
                 )},
             {"well-formed settings get past the config",
-                ?_assertNotMatch({bad_config, _}, setup_exit(Base))}
+                ?_assertNotMatch({bad_config, _}, setup_exit(Base))},
+            {"early-boot multi-address hostname does not crash with noproc", fun() ->
+                Nodes = {nodes, [{'nobody@dual.test', {"dual.test", 9}}]},
+                Exit = with_peer(early, Base ++ [Nodes], [], fun(Peer) ->
+                    call(Peer, ?MODULE, run_early_multi_addr_setup, [])
+                end),
+                ?assertNotMatch({noproc, _}, Exit),
+                ?assertMatch({connect_failed, _}, Exit)
+            end}
         ]
     end).
+
+%% Early-boot distribution setup dialing a hostname that resolves to two
+%% addresses while quic_happy_sup / quic_conn_sup are not started.
+run_early_multi_addr_setup() ->
+    undefined = whereis(quic_sup),
+    undefined = whereis(quic_happy_sup),
+    undefined = whereis(quic_conn_sup),
+    ok = inet_db:set_lookup([file]),
+    ok = inet_db:add_host({127, 0, 0, 1}, ["dual.test"]),
+    ok = inet_db:add_host({127, 0, 0, 2}, ["dual.test"]),
+    ok = quic_dist:set_connect_options(
+        'nobody@dual.test', #{connect_timeout => 400, connection_attempt_delay => 50}
+    ),
+    process_flag(trap_exit, true),
+    Pid = spawn_link(quic_dist, do_setup, [
+        self(), 'nobody@dual.test', normal, node(), longnames, 2000
+    ]),
+    receive
+        {'EXIT', Pid, Reason} -> Reason
+    after 20000 -> no_exit
+    end.
 
 %% Exit reason of quic_dist:do_setup/6 dialling a node nothing answers
 %% for.
