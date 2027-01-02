@@ -11,8 +11,10 @@ All notable changes to this project will be documented in this file.
   clusters on `<= 3.6.2` can perform a zero-downtime rolling upgrade.
   Default `framed` stays compatible with 3.7.0 while upgrading newer
   pairs to `erlang-dist-2`; `legacy_compat` uses legacy unframed stream 0
-  on `erlang-dist` and logs `dist_legacy_handshake_framing`; `strict`
-  restricts ALPN to `erlang-dist-2`.
+  on `erlang-dist` (delimiting coalesced and fragmented OTP handshake
+  messages by the `dist_util` wire grammar) and logs
+  `dist_legacy_handshake_framing`; `strict` restricts ALPN to
+  `erlang-dist-2`.
 
 ### Changed
 - In default `framed` mode, a distribution listener now fails fast and

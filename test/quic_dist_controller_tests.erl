@@ -1413,8 +1413,17 @@ client_legacy_compat_alpn_selection_test() ->
         after 1000 ->
             ?assert(false)
         end,
-        Ctrl1 ! {quic, Conn1, {stream_data, ?QUIC_DIST_CONTROL_STREAM, <<"sok">>, false}},
+        Challenge = <<$N, 0:64, 42:32, 1:32, 6:16, "s@host">>,
+        Ctrl1 !
+            {
+                quic,
+                Conn1,
+                {stream_data, ?QUIC_DIST_CONTROL_STREAM, <<"sok", Challenge/binary>>, false}
+            },
         ?assertEqual({ok, "sok"}, quic_dist_controller:recv(Ctrl1, 0, 1000)),
+        ?assertEqual(
+            {ok, binary_to_list(Challenge)}, quic_dist_controller:recv(Ctrl1, 0, 1000)
+        ),
         ok = quic_dist_controller:tick(Ctrl1),
         receive
             {fake_call, {send_data, ?QUIC_DIST_CONTROL_STREAM, TickWire, false}} ->
@@ -1542,6 +1551,222 @@ check_fail_fast_split(<<First:1/binary, Rest/binary>>) ->
         ?assertEqual(1, count_logged(dist_legacy_unframed_peer)),
         Conn ! stop
     end).
+
+%% Legacy mode client receive: coalesced status + challenge (including
+%% "sok", "sok_simultaneous", "snamed:" dynamic node name, and interleaved
+%% <<0:32>> ticks) must be delivered one complete message per recv(0).
+legacy_client_coalesced_status_and_challenge_test_() ->
+    SrvName = <<"srv@127.0.0.1">>,
+    Challenge = <<$N, 0:64, 12345:32, 1:32, (byte_size(SrvName)):16, SrvName/binary>>,
+    DynName = <<"dyn_123@127.0.0.1">>,
+    NamedStatus = <<"snamed:", (byte_size(DynName)):16/big-unsigned, DynName/binary, 9:32>>,
+    [
+        {"sok + challenge coalesced", fun() ->
+            check_legacy_client_reads(
+                [<<"sok", Challenge/binary>>],
+                [<<"sok">>, Challenge]
+            )
+        end},
+        {"sok_simultaneous + challenge coalesced", fun() ->
+            check_legacy_client_reads(
+                [<<"sok_simultaneous", Challenge/binary>>],
+                [<<"sok_simultaneous">>, Challenge]
+            )
+        end},
+        {"snamed: + challenge coalesced", fun() ->
+            check_legacy_client_reads(
+                [<<NamedStatus/binary, Challenge/binary>>],
+                [NamedStatus, Challenge]
+            )
+        end},
+        {"sok + <<0:32>> tick + challenge coalesced", fun() ->
+            check_legacy_client_reads(
+                [<<"sok", 0:32, Challenge/binary>>],
+                [<<"sok">>, Challenge]
+            )
+        end},
+        {"terminal and alive statuses return without lookahead", fun() ->
+            lists:foreach(
+                fun(Status) ->
+                    check_legacy_client_reads([Status], [Status])
+                end,
+                [<<"snok">>, <<"snot_allowed">>, <<"salive">>]
+            )
+        end}
+    ].
+
+%% Legacy mode client receive: fragmented messages split inside headers,
+%% right after "sok" in "sok_simultaneous", across <<0:32>> zero bytes
+%% inside Flags/Creation, and across challenge_ack digest.
+legacy_client_fragmented_messages_test_() ->
+    Name = <<"legacy_srv@127.0.0.1">>,
+    %% Flags upper 32 bits = 0 so bytes 1..4 of Challenge are <<0:32>>.
+    Challenge = <<$N, 0:32, 16#05000000:32, 777:32, 1:32, (byte_size(Name)):16, Name/binary>>,
+    DynName = <<"dyn_node@127.0.0.1">>,
+    NamedStatus = <<"snamed:", (byte_size(DynName)):16/big-unsigned, DynName/binary, 0:32>>,
+    Ack = <<$a, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16>>,
+    [
+        {"sok_simultaneous split after sok + 1-byte chunks", fun() ->
+            Wire = <<"sok_simultaneous", Challenge/binary, Ack/binary>>,
+            Chunks = [<<B>> || <<B>> <= Wire],
+            check_legacy_client_reads(Chunks, [<<"sok_simultaneous">>, Challenge, Ack])
+        end},
+        {"snamed: + challenge split at header/payload/zero-word boundaries", fun() ->
+            <<N1:8/binary, N2:5/binary, N3/binary>> = NamedStatus,
+            %% Split Challenge right before <<0:32>> in Flags and mid-Name.
+            <<C1:1/binary, C2:10/binary, C3:12/binary, C4/binary>> = Challenge,
+            <<A1:5/binary, A2/binary>> = Ack,
+            check_legacy_client_reads(
+                [N1, N2, N3, C1, C2, C3, C4, A1, A2],
+                [NamedStatus, Challenge, Ack]
+            )
+        end},
+        {"partial <<0:32>> tick split before challenge_ack", fun() ->
+            check_legacy_client_reads(
+                [<<0, 0>>, <<0, 0>>, binary:part(Ack, 0, 7), binary:part(Ack, 7, 10)],
+                [Ack]
+            )
+        end},
+        {"blocking recv waits until fragmented challenge is complete", fun() ->
+            Conn = spawn_fake_conn(self()),
+            {ok, Ctrl} = quic_dist_controller:start_link(
+                Conn, client, #{handshake_framing => legacy_compat, alpn => ?QUIC_DIST_ALPN}
+            ),
+            ?assertEqual(handshaking, wait_ctrl_state(Ctrl, handshaking, 40)),
+            Parent = self(),
+            _ = spawn_link(fun() ->
+                Parent ! {recv_res, quic_dist_controller:recv(Ctrl, 0, 2000)}
+            end),
+            <<P1:10/binary, P2:12/binary, P3/binary>> = Challenge,
+            Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_CONTROL_STREAM, P1, false}},
+            Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_CONTROL_STREAM, P2, false}},
+            receive
+                {recv_res, Early} -> ?assertEqual(unexpected_early_read, Early)
+            after 40 ->
+                ok
+            end,
+            Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_CONTROL_STREAM, P3, false}},
+            receive
+                {recv_res, Res} -> ?assertEqual({ok, binary_to_list(Challenge)}, Res)
+            after 1000 ->
+                ?assert(false)
+            end,
+            gen_statem:stop(Ctrl),
+            Conn ! stop
+        end}
+    ].
+
+%% Legacy mode server receive: fragmented and coalesced send_name (static
+%% and dynamic with Creation = <<0:32>>), status replies, complement, and
+%% challenge_reply; plus invalid-tag passthrough and buffer bound.
+legacy_server_fragmented_and_coalesced_test_() ->
+    StaticName = <<"client@127.0.0.1">>,
+    StaticSendName = <<
+        $N, 0:32, 16#05000000:32, 2:32, (byte_size(StaticName)):16, StaticName/binary
+    >>,
+    DynHost = <<"127.0.0.1">>,
+    %% Dynamic send_name has Creation = 0 (<<0:32>>).
+    DynSendName = <<$N, (1 bsl 33):64, 0:32, (byte_size(DynHost)):16, DynHost/binary>>,
+    Complement = <<$c, 16#00000005:32, 3:32>>,
+    Reply = <<$r, 999:32, 16:128>>,
+    [
+        {"static send_name split before <<0:32>> and mid-name + fragmented reply", fun() ->
+            %% Split right before <<0:32>> in Flags, then mid-header, then mid-name.
+            <<S1:1/binary, S2:8/binary, S3:10/binary, S4/binary>> = StaticSendName,
+            <<R1:4/binary, R2:10/binary, R3/binary>> = Reply,
+            check_legacy_server_reads(
+                [S1, S2, S3, S4, R1, R2, R3],
+                [StaticSendName, Reply]
+            )
+        end},
+        {"dynamic send_name split right before Creation = <<0:32>>", fun() ->
+            %% Bytes 9..12 are Creation = <<0:32>>: must NOT be stripped as a tick.
+            <<D1:9/binary, D2:8/binary, D3/binary>> = DynSendName,
+            check_legacy_server_reads([D1, D2, D3], [DynSendName])
+        end},
+        {"status replies strue/sfalse and complement split 1 byte at a time", fun() ->
+            Wire = <<"strue", Complement/binary, Reply/binary>>,
+            Chunks = [<<B>> || <<B>> <= Wire],
+            check_legacy_server_reads(Chunks, [<<"strue">>, Complement, Reply]),
+            check_legacy_server_reads([<<B>> || <<B>> <= <<"sfalse">>], [<<"sfalse">>])
+        end},
+        {"coalesced send_name + <<0:32>> tick + challenge_reply", fun() ->
+            check_legacy_server_reads(
+                [<<StaticSendName/binary, 0:32, Reply/binary>>],
+                [StaticSendName, Reply]
+            )
+        end},
+        {"unknown status does not stall", fun() ->
+            check_legacy_client_reads([<<"sunknown">>], [<<"sunknown">>])
+        end},
+        {"legacy mode enforces handshake buffer limit", fun() ->
+            Conn = spawn_fake_conn(self()),
+            {ok, Ctrl} = quic_dist_controller:start_link(
+                Conn, server, #{handshake_framing => legacy_compat}
+            ),
+            true = unlink(Ctrl),
+            Ctrl ! {quic, Conn, {connected, #{alpn => ?QUIC_DIST_ALPN}}},
+            ?assertEqual(handshaking, wait_ctrl_state(Ctrl, handshaking, 40)),
+            MRef = erlang:monitor(process, Ctrl),
+            Big = <<$N, 0:64, 1:32, 65000:16, (binary:copy(<<$a>>, 65600))/binary>>,
+            Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_CONTROL_STREAM, Big, false}},
+            receive
+                {'DOWN', MRef, process, Ctrl, Reason} -> ?assertEqual(normal, Reason)
+            after 1000 ->
+                ?assert(false)
+            end,
+            Conn ! stop
+        end}
+    ].
+
+check_legacy_client_reads(Chunks, ExpectedMsgs) ->
+    Conn = spawn_fake_conn(self()),
+    {ok, Ctrl} = quic_dist_controller:start_link(
+        Conn,
+        client,
+        #{handshake_framing => legacy_compat, alpn => ?QUIC_DIST_ALPN}
+    ),
+    ?assertEqual(handshaking, wait_ctrl_state(Ctrl, handshaking, 40)),
+    lists:foreach(
+        fun(Chunk) ->
+            Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_CONTROL_STREAM, Chunk, false}}
+        end,
+        Chunks
+    ),
+    lists:foreach(
+        fun(Expected) ->
+            ?assertEqual(
+                {ok, binary_to_list(Expected)}, quic_dist_controller:recv(Ctrl, 0, 1000)
+            )
+        end,
+        ExpectedMsgs
+    ),
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
+
+check_legacy_server_reads(Chunks, ExpectedMsgs) ->
+    Conn = spawn_fake_conn(self()),
+    {ok, Ctrl} = quic_dist_controller:start_link(
+        Conn, server, #{handshake_framing => legacy_compat}
+    ),
+    Ctrl ! {quic, Conn, {connected, #{alpn => ?QUIC_DIST_ALPN}}},
+    ?assertEqual(handshaking, wait_ctrl_state(Ctrl, handshaking, 40)),
+    lists:foreach(
+        fun(Chunk) ->
+            Ctrl ! {quic, Conn, {stream_data, ?QUIC_DIST_CONTROL_STREAM, Chunk, false}}
+        end,
+        Chunks
+    ),
+    lists:foreach(
+        fun(Expected) ->
+            ?assertEqual(
+                {ok, binary_to_list(Expected)}, quic_dist_controller:recv(Ctrl, 0, 1000)
+            )
+        end,
+        ExpectedMsgs
+    ),
+    gen_statem:stop(Ctrl),
+    Conn ! stop.
 
 %% Fake connection helper for controller framing tests.
 spawn_fake_conn(Watcher) ->
