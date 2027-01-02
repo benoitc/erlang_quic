@@ -6,6 +6,33 @@ Scope: `main` at `5963c736`. This plan gates the release that follows
 3.4.0. It updates the review of 2026-12-12 (`DOCS_REVIEW_2026-12-12.md`);
 the next review should update this file instead of starting over.
 
+## Update of 2027-01-02, for 3.7.2
+
+Scope: `main` at `3dd4eea5` (#731), which adds an unsupervised fallback
+in `quic_happy` when `quic_happy_sup` or `quic_conn_sup` is not running
+(for example during early `-proto_dist quic` boot on multi-address
+hostnames), adds unlinked `quic_connection:start/4` with owner
+monitoring, and monitors the caller in the Happy Eyeballs coordinator so
+in-flight attempts clean up on caller exit. It adds no option. The rest
+of this page still holds.
+
+**Fixed with this release, docs only:**
+
+1. `docs/MODULE_MAP.md`: updates `quic_connection.erl` to 20,296 lines.
+2. `docs/DEVELOPER_GUIDE.md`, `docs/GETTING_STARTED.md`, `Makefile`,
+   `src/quic.app.src`: bump version references to `3.7.2`.
+
+**Can wait:**
+
+- `quic_connection` is 20,296 lines (20,281 before). Primary problem
+  remains **module organisation**.
+
+**Specifications:** no RFC in the tables is newly obsoleted or updated,
+and every draft is at the revision the code follows
+(`draft-ietf-happy-happyeyeballs-v3-06` stays under Pending updates).
+
+**Version: 3.7.2** (bug fix for early-boot multi-address connects).
+
 ## Update of 2027-01-02, for 3.7.1
 
 Scope: `main` at `a1ff614f` (#728 and #729), which adds ALPN-negotiated
