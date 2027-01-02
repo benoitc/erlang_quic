@@ -6,6 +6,37 @@ Scope: `main` at `5963c736`. This plan gates the release that follows
 3.4.0. It updates the review of 2026-12-12 (`DOCS_REVIEW_2026-12-12.md`);
 the next review should update this file instead of starting over.
 
+## Update of 2027-01-02, for 3.7.1
+
+Scope: `main` at `a1ff614f` (#728 and #729), which adds ALPN-negotiated
+stream-0 handshake framing (`erlang-dist-2` alongside `erlang-dist`),
+the `{handshake_framing, framed | legacy_compat | strict}` distribution
+option (and `-quic_dist_handshake_framing` boot flag), fail-fast
+rejection of unframed `<= 3.6.2` peers in `framed` mode, and OTP
+`dist_util` grammar-based delimiting of coalesced and fragmented
+unframed messages in `legacy_compat` mode. The rest of this page still
+holds.
+
+**Fixed with this release, docs only:**
+
+1. `docs/QUIC_DIST.md`: documents `handshake_framing`, the three modes,
+   `-quic_dist_handshake_framing`, grammar-based legacy delimiting, and
+   the two-step rolling upgrade from `<= 3.6.2`.
+2. `docs/DEVELOPER_GUIDE.md`, `docs/GETTING_STARTED.md`, `Makefile`,
+   `src/quic.app.src`: bump version references to `3.7.1`.
+
+**Can wait:**
+
+- `quic_connection` is unchanged at 20,281 lines; `quic_dist_controller`
+  is 2,889 lines. Primary problem remains **module organisation**.
+
+**Specifications:** no RFC in the tables is newly obsoleted or updated, and
+every draft is at the revision the code follows (`draft-ietf-happy-happyeyeballs-v3-06`
+stays under Pending updates).
+
+**Version: 3.7.1** (backwards-compatible rolling-upgrade addition for
+3.7.0).
+
 ## Update of 2027-01-01, for 3.7.0
 
 Scope: `main` at `b42c9ad3` (#726), which frames Erlang distribution
