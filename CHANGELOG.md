@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [3.7.2] - 2027-01-02
 
 ### Fixed
 - `quic:connect/4` against a hostname resolving to multiple addresses
