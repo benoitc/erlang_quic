@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [3.7.1] - 2027-01-02
 
 ### Added
 - ALPN-negotiated stream-0 handshake framing (`erlang-dist-2` alongside
