@@ -7,6 +7,12 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
+%% Remote helpers invoked on unsupervised peer nodes.
+-export([
+    run_unsupervised_connect/1,
+    run_unsupervised_caller_death/0
+]).
+
 %%====================================================================
 %% Pure helpers
 %%====================================================================
@@ -289,3 +295,145 @@ unset_server_name_keeps_the_host_name_test() ->
         #{server_name => <<"other.example">>},
         quic_happy:with_sni(#{server_name => <<"other.example">>}, "example.com")
     ).
+
+%%====================================================================
+%% Unsupervised fallback (quic application / supervisors not started)
+%%====================================================================
+
+%% When quic_happy_sup and quic_conn_sup are not running (early-boot
+%% -proto_dist quic or standalone quic:connect/4), racing a multi-address
+%% hostname succeeds without crashing with noproc, and the winning
+%% connection still closes when its owner dies.
+unsupervised_multi_addr_connect_test_() ->
+    {timeout, 60, fun unsupervised_multi_addr_connect/0}.
+
+unsupervised_multi_addr_connect() ->
+    {ok, Srv} = quic_test_echo_server:start(#{
+        extra_socket_opts => [{ip, {127, 0, 0, 1}}]
+    }),
+    try
+        #{port := Port} = Srv,
+        with_unsupervised_peer(fun(Peer) ->
+            ?assertEqual(
+                ok, peer:call(Peer, ?MODULE, run_unsupervised_connect, [Port], 30000)
+            )
+        end)
+    after
+        quic_test_echo_server:stop(Srv)
+    end.
+
+%% If the caller dies mid-race in unsupervised fallback mode, the
+%% coordinator and all in-flight connection attempts must exit promptly
+%% instead of leaking until connect_timeout.
+unsupervised_caller_death_cleans_up_test_() ->
+    {timeout, 60, fun unsupervised_caller_death_cleans_up/0}.
+
+unsupervised_caller_death_cleans_up() ->
+    with_unsupervised_peer(fun(Peer) ->
+        ?assertEqual(
+            ok, peer:call(Peer, ?MODULE, run_unsupervised_caller_death, [], 30000)
+        )
+    end).
+
+run_unsupervised_connect(Port) ->
+    undefined = whereis(quic_sup),
+    undefined = whereis(quic_happy_sup),
+    undefined = whereis(quic_conn_sup),
+    register_dual_host("dual.test"),
+    Opts = #{
+        verify => false,
+        alpn => [<<"echo">>],
+        connection_attempt_delay => 50,
+        connect_timeout => 5000
+    },
+    Parent = self(),
+    Owner = spawn(fun() ->
+        {ok, Conn} = quic:connect("dual.test", Port, Opts, self()),
+        receive
+            {quic, Conn, {connected, _}} -> ok
+        after 5000 -> exit(connect_timeout)
+        end,
+        Parent ! {connected_conn, self(), Conn},
+        receive
+            stop -> ok
+        end
+    end),
+    Conn =
+        receive
+            {connected_conn, Owner, C} -> C
+        after 10000 -> error(no_conn)
+        end,
+    true = is_process_alive(Conn),
+    MRef = erlang:monitor(process, Conn),
+    exit(Owner, kill),
+    receive
+        {'DOWN', MRef, process, Conn, _} -> ok
+    after 5000 ->
+        error(unsupervised_winner_not_closed_on_owner_down)
+    end.
+
+run_unsupervised_caller_death() ->
+    undefined = whereis(quic_sup),
+    undefined = whereis(quic_happy_sup),
+    undefined = whereis(quic_conn_sup),
+    register_dual_host("dual.test"),
+    Opts = #{
+        verify => false,
+        alpn => [<<"echo">>],
+        connection_attempt_delay => 50,
+        connect_timeout => 30000
+    },
+    Caller = spawn(fun() ->
+        _ = quic:connect("dual.test", 1, Opts, self()),
+        ok
+    end),
+    {Coords, Conns} = wait_for_race_procs(100),
+    true = (Coords =/= []),
+    true = (Conns =/= []),
+    Mons = [{P, erlang:monitor(process, P)} || P <- Coords ++ Conns],
+    exit(Caller, kill),
+    lists:foreach(
+        fun({P, Ref}) ->
+            receive
+                {'DOWN', Ref, process, P, _} -> ok
+            after 2000 ->
+                error({leaked_process, P})
+            end
+        end,
+        Mons
+    ),
+    ok.
+
+register_dual_host(Name) ->
+    ok = inet_db:set_lookup([file]),
+    ok = inet_db:add_host({127, 0, 0, 1}, [Name]),
+    ok = inet_db:add_host({127, 0, 0, 2}, [Name]),
+    {ok, [_, _]} = inet:getaddrs(Name, inet),
+    ok.
+
+wait_for_race_procs(0) ->
+    {procs_by_init({quic_happy, coordinator_entry, 1}), procs_by_init({quic_connection, init, 1})};
+wait_for_race_procs(N) ->
+    Coords = procs_by_init({quic_happy, coordinator_entry, 1}),
+    Conns = procs_by_init({quic_connection, init, 1}),
+    case {Coords, Conns} of
+        {[_ | _], [_ | _]} ->
+            {Coords, Conns};
+        _ ->
+            timer:sleep(20),
+            wait_for_race_procs(N - 1)
+    end.
+
+procs_by_init(MFA) ->
+    [P || P <- processes(), proc_lib:translate_initial_call(P) =:= MFA].
+
+with_unsupervised_peer(Fun) ->
+    Lib = code:lib_dir(quic),
+    Idna = filename:dirname(code:which(idna)),
+    Args = ["-pa", filename:join(Lib, "ebin"), "-pa", Idna, "-pa", filename:join(Lib, "test")],
+    {ok, Peer, _} = peer:start(#{connection => standard_io, args => Args}),
+    try
+        Fun(Peer)
+    after
+        peer:stop(Peer)
+    end.

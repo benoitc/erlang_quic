@@ -125,6 +125,7 @@
 
 %% API
 -export([
+    start/4,
     start_link/4,
     start_link/5,
     connect/4,
@@ -314,6 +315,20 @@
 %%====================================================================
 %% API
 %%====================================================================
+
+%% @doc Start an unlinked QUIC connection process.
+%% Used by `quic_happy' when `quic_conn_sup' is not running (for example
+%% during early `-proto_dist quic' boot before the `quic' application
+%% starts). Pass `monitor_owner => true' so the connection closes when
+%% its owner exits.
+-spec start(
+    binary() | inet:hostname() | inet:ip_address(),
+    inet:port_number(),
+    map(),
+    pid()
+) -> {ok, pid()} | {error, term()}.
+start(Host, Port, Opts, Owner) ->
+    gen_statem:start(?MODULE, [Host, Port, Opts, Owner, undefined], statem_opts(Opts)).
 
 %% @doc Start a QUIC connection process.
 -spec start_link(
